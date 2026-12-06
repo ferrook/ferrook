@@ -1,0 +1,6 @@
+# Every machine builds Ferrook with the same compiler. Bump the version in a
+# commit of its own: a compiler update can change the engine's speed.
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

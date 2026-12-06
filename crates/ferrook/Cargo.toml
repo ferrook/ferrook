@@ -1,0 +1,12 @@
+[package]
+name = "ferrook"
+description = "A UCI chess engine written in Rust"
+readme = "../../README.md"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

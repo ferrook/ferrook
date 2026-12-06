@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Lint (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      # Also fails on Cargo's own lints, such as unused dependencies, which
+      # `-D warnings` does not reach.
+      CARGO_BUILD_WARNINGS: deny
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: x86-64 Linux, os: ubuntu-24.04 }
+          - { platform: arm64 Linux, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Check formatting
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: x86-64 Linux, os: ubuntu-24.04 }
+          - { platform: arm64 Linux, os: ubuntu-24.04-arm }
+          - { platform: arm64 macOS, os: macos-15 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Test (debug)
+        run: cargo test --workspace --locked
+      # Release mode is fast enough to also run the quick perft suite, once
+      # there is one.
+      - name: Test (release)
+        run: cargo test --workspace --locked --release
+      - name: Build the release binary
+        run: cargo build --workspace --locked --release
+      - name: Bench
+        env:
+          OS: ${{ matrix.os }}
+        run: |
+          ./target/release/ferrook bench | tee bench.out
+          nodes=$(sed -nE 's/^([0-9]+) nodes [0-9]+ nps$/\1/p' bench.out | tail -n 1)
+          if [[ -z $nodes ]]; then
+            echo "::error::bench printed no '<nodes> nodes <nps> nps' line"
+            exit 1
+          fi
+          case $(uname -m) in
+            x86_64 | amd64) arch=x86-64 ;;
+            aarch64 | arm64) arch=arm64 ;;
+            *) arch=$(uname -m) ;;
+          esac
+          echo "$nodes $arch $OS" > "bench-$OS.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.os }}
+          path: bench-${{ matrix.os }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
+  # The bench node count identifies the search; it must be the same on every
+  # machine (OpenBench requires this too).
+  bench:
+    name: Bench agreement
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: bench-*
+          merge-multiple: true
+      - name: Compare node counts
+        run: |
+          shopt -s nullglob
+          results=(bench-*.txt)
+          if (( ${#results[@]} == 0 )); then
+            echo "::error::no bench results were uploaded"
+            exit 1
+          fi
+          echo "nodes arch runner"
+          cat "${results[@]}"
+          archs=$(cut -d ' ' -f 2 "${results[@]}" | sort -u | wc -l)
+          counts=$(cut -d ' ' -f 1 "${results[@]}" | sort -u | wc -l)
+          if (( archs < 2 )); then
+            echo "::error::bench results cover fewer than two architectures"
+            exit 1
+          fi
+          if (( counts != 1 )); then
+            echo "::error::bench node counts differ between machines"
+            exit 1
+          fi
+
+  miri:
+    name: Miri (ferrook-core)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Miri needs a nightly compiler, pinned like the stable one.
+      MIRI_TOOLCHAIN: nightly-2026-12-05
+      MIRIFLAGS: -Zmiri-strict-provenance
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Miri
+        run: rustup toolchain install "$MIRI_TOOLCHAIN" --no-self-update --profile minimal --component miri,rust-src
+      - name: Set up Miri
+        run: cargo "+$MIRI_TOOLCHAIN" miri setup
+      - name: Run the tests under Miri
+        run: cargo "+$MIRI_TOOLCHAIN" miri test --locked -p ferrook-core

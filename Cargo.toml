@@ -1,10 +1,24 @@
-[package]
-name = "ferrook"
+[workspace]
+members = ["crates/ferrook", "crates/ferrook-core"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "A UCI chess engine written in Rust"
+rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ferrook/ferrook"
-readme = "README.md"
 
-[dependencies]
+# `unsafe` is confined to a few audited modules (SIMD, transposition table,
+# allocation). Such a module opts in with `#[allow(unsafe_code)]`, and every
+# unsafe block carries a `// SAFETY:` comment.
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
