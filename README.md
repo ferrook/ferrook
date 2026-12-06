@@ -1,6 +1,15 @@
-# Ferrook
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <img src="assets/logo.svg" alt="Ferrook logo" width="120">
+  </picture>
+</p>
 
-Ferrook is a UCI chess engine written in Rust. The name joins *ferrum*, Latin for iron, and *rook*.
+<h1 align="center">Ferrook</h1>
+
+<p align="center">A UCI chess engine, written in Rust.</p>
+
+The name joins *ferrum*, Latin for iron, and *rook*.
 
 Status: early setup. There is no playable engine yet.
 
