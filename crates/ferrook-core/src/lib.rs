@@ -41,6 +41,7 @@ mod proofs;
 pub mod rng;
 mod sliders;
 mod square;
+mod unmake;
 mod zobrist;
 
 pub use bitboard::{Bitboard, Squares};
@@ -50,3 +51,4 @@ pub use perft::{divide, perft};
 pub use piece::{Color, Piece, PieceKind};
 pub use position::{CastlingRights, Position};
 pub use square::Square;
+pub use unmake::{Undo, perft_unmake};
