@@ -10,13 +10,13 @@
 //! - The half-move clock and the move number may be left out; they default
 //!   to 0 and 1, as in EPD.
 //! - The standard records the en passant square after every double pawn
-//!   push. Ferrook keeps it only when a pawn of the side to move attacks it,
-//!   and writes it back the same way.
+//!   push. Ferrook keeps it only when an en passant capture is legal, as
+//!   FIDE's rule on repeated positions implies (see [`Position`]), and
+//!   writes it back the same way.
 
 use std::error::Error;
 use std::fmt;
 
-use crate::attacks;
 use crate::bitboard::Bitboard;
 use crate::piece::{Color, Piece, PieceKind};
 use crate::position::{CastlingRights, Position};
@@ -113,7 +113,7 @@ impl Position {
     }
 
     /// Checks the parsed pieces and rights, and records the en passant
-    /// square if a pawn of the side to move can capture there.
+    /// square if the side to move can legally capture there.
     fn validate(&mut self, en_passant: Option<Square>) -> Result<(), FenError> {
         for color in Color::ALL {
             if self.pieces(color, PieceKind::King).count() != 1 {
@@ -165,7 +165,7 @@ impl Position {
             {
                 return Err(FenError::EnPassant);
             }
-            if (attacks::pawn_attacks(!us, square) & self.pieces(us, PieceKind::Pawn)).any() {
+            if self.en_passant_capturers(square).any() {
                 self.en_passant = Some(square);
             }
         }
@@ -295,7 +295,11 @@ mod tests {
     }
 
     #[test]
-    fn keeps_en_passant_only_when_a_pawn_can_capture() {
+    fn keeps_en_passant_only_when_a_capture_is_legal() {
+        // The pawn on e5 attacks d6, but taking en passant would leave the
+        // white king on a5 facing the rook on h5.
+        let position = Position::from_fen("8/8/8/K2pP2r/8/8/8/7k w - d6 0 1").unwrap();
+        assert_eq!(position.en_passant(), None);
         // After 1. e4 no black pawn attacks e3.
         let position =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1")

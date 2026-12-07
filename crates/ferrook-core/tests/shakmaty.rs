@@ -107,9 +107,9 @@ fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<Stri
     their_moves.sort_unstable();
     assert_eq!(our_moves, their_moves, "legal moves differ in {fen}");
     assert_eq!(ours.in_check(), theirs.is_check(), "check differs in {fen}");
-    // Ferrook records the en passant square only when a pawn of the side to
-    // move attacks it, as shakmaty's pseudo-legal mode does.
-    let their_fen = Fen::from_position(theirs, EnPassantMode::PseudoLegal).to_string();
+    // Ferrook records the en passant square only when the capture is legal,
+    // as shakmaty's legal mode does.
+    let their_fen = Fen::from_position(theirs, EnPassantMode::Legal).to_string();
     assert_eq!(fen, their_fen, "the FEN differs");
     assert_eq!(ours.check_invariants(), Ok(()), "in {fen}");
     assert_eq!(

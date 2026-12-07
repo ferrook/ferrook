@@ -116,9 +116,10 @@ impl fmt::Debug for CastlingRights {
 /// en passant square and the move counters.
 ///
 /// It also keeps, up to date, its Zobrist key and the pieces giving check.
-/// The en passant square is recorded only when a pawn of the side to move
-/// attacks it, so that positions which differ only by an en passant capture
-/// that cannot be made have the same key.
+/// The en passant square is recorded only when an en passant capture is
+/// legal. FIDE's Laws of Chess (article 9.2.3) count two positions as the
+/// same when the same moves are possible in both, so a capture that cannot
+/// be made must not make positions, or their keys, differ.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Position {
     pub(crate) by_color: [Bitboard; 2],
@@ -166,9 +167,8 @@ impl Position {
         self.castling
     }
 
-    /// The square a pawn of the side to move can capture en passant, if
-    /// any. It is recorded only when such a pawn exists; the capture may
-    /// still be illegal, for instance if that pawn is pinned.
+    /// The square where the side to move can legally capture en passant, if
+    /// there is one.
     pub fn en_passant(&self) -> Option<Square> {
         self.en_passant
     }
@@ -269,6 +269,7 @@ impl Position {
             self.key ^= zobrist::en_passant(square.file());
         }
         self.halfmove_clock = self.halfmove_clock.saturating_add(1);
+        let mut passed = None;
 
         if mv.is_castling() {
             // The move goes from the king to the rook; both end up on the
@@ -300,11 +301,7 @@ impl Position {
                 self.halfmove_clock = 0;
             }
             if flag == Move::DOUBLE_PUSH {
-                let passed = Square::from_index((from.index() + to.index()) as u32 / 2);
-                if (attacks::pawn_attacks(us, passed) & self.pieces(them, PieceKind::Pawn)).any() {
-                    self.en_passant = Some(passed);
-                    self.key ^= zobrist::en_passant(passed.file());
-                }
+                passed = Some(Square::from_index((from.index() + to.index()) as u32 / 2));
             }
         }
 
@@ -321,6 +318,17 @@ impl Position {
         self.side_to_move = them;
         self.key ^= zobrist::black_to_move();
         self.checkers = self.attackers_to(self.king(them), self.occupied()) & self.by_color(us);
+
+        // After a double push, the square passed over becomes the en passant
+        // square if the opponent, now to move, can legally capture there. A
+        // pawn must attack it first, which rules most double pushes out.
+        if let Some(passed) = passed
+            && (attacks::pawn_attacks(us, passed) & self.pieces(them, PieceKind::Pawn)).any()
+            && self.en_passant_capturers(passed).any()
+        {
+            self.en_passant = Some(passed);
+            self.key ^= zobrist::en_passant(passed.file());
+        }
     }
 
     pub(crate) fn put_piece(&mut self, piece: Piece, square: Square) {
@@ -447,10 +455,11 @@ impl Position {
                 || self.piece_at(square).is_some()
                 || above.and_then(|s| self.piece_at(s)).is_some()
                 || below.and_then(|s| self.piece_at(s)) != Some(Piece::new(!us, PieceKind::Pawn))
-                || (attacks::pawn_attacks(!us, square) & self.pieces(us, PieceKind::Pawn))
-                    .is_empty()
             {
-                return Err("an en passant square that no pawn can capture on");
+                return Err("an en passant square where no pawn just moved two squares");
+            }
+            if self.en_passant_capturers(square).is_empty() {
+                return Err("an en passant square without a legal capture");
             }
         }
         if self.key != self.compute_key() {
@@ -466,5 +475,38 @@ impl Position {
 impl fmt::Debug for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Position(\"{self}\")")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after(fen: &str, uci: &str) -> Position {
+        let mut position = Position::from_fen(fen).unwrap();
+        position.play(position.parse_move(uci).unwrap());
+        assert_eq!(position.check_invariants(), Ok(()));
+        position
+    }
+
+    #[test]
+    fn a_double_push_records_en_passant_only_when_the_capture_is_legal() {
+        // The pawn on e5 can take d5 en passant.
+        let open = after("3k4/3p4/8/K3P3/8/8/8/8 b - - 0 1", "d7d5");
+        assert_eq!(open.en_passant(), Some(Square::D6));
+        // With a rook on h5 that capture would expose the king on a5, so the
+        // square is not recorded, and the position, key included, equals one
+        // where it never was.
+        let pinned = after("3k4/3p4/8/K3P2r/8/8/8/8 b - - 0 1", "d7d5");
+        assert_eq!(pinned.en_passant(), None);
+        assert_eq!(
+            pinned,
+            Position::from_fen("3k4/8/8/K2pP2r/8/8/8/8 w - - 0 2").unwrap()
+        );
+        // No pawn beside d5: nothing to record.
+        assert_eq!(
+            after("3k4/3p4/8/K7/8/8/8/8 b - - 0 1", "d7d5").en_passant(),
+            None
+        );
     }
 }

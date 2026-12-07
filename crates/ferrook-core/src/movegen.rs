@@ -84,7 +84,7 @@ impl Position {
         for from in self.pieces(us, PieceKind::Pawn) {
             self.pawn_moves(&mut moves, from, targets & pin_line(from), occupied);
         }
-        self.en_passant_moves(&mut moves, king, occupied);
+        self.en_passant_moves(&mut moves);
         if checkers.is_empty() {
             self.castling_moves(&mut moves, occupied);
         }
@@ -150,20 +150,38 @@ impl Position {
         }
     }
 
-    fn en_passant_moves(&self, moves: &mut MoveList, king: Square, occupied: Bitboard) {
-        let Some(target) = self.en_passant() else {
-            return;
-        };
-        let us = self.side_to_move();
-        let them = !us;
-        let captured = step_forward(target, them);
-        let enemy_after = self.by_color(them).without(captured);
-        for from in attacks::pawn_attacks(them, target) & self.pieces(us, PieceKind::Pawn) {
-            let occupied_after = occupied.without(from).without(captured).with(target);
-            if (self.attackers_to(king, occupied_after) & enemy_after).is_empty() {
+    fn en_passant_moves(&self, moves: &mut MoveList) {
+        if let Some(target) = self.en_passant() {
+            for from in self.en_passant_capturers(target) {
                 moves.push(Move::new(from, target, Move::EN_PASSANT));
             }
         }
+    }
+
+    /// The pawns of the side to move that can legally capture en passant on
+    /// `target`, the square just passed by an enemy pawn's double push. The
+    /// capture is played on the occupancy and kept only if the king is then
+    /// not attacked: it empties two squares of one rank, which can expose
+    /// the king along that rank, and it may also remove a checking pawn.
+    ///
+    /// Move generation, [`Position::play`] and FEN parsing all use this one
+    /// test, so the en passant square, and with it the key, is recorded the
+    /// same way however a position was reached.
+    pub(crate) fn en_passant_capturers(&self, target: Square) -> Bitboard {
+        let us = self.side_to_move();
+        let them = !us;
+        let king = self.king(us);
+        let captured = step_forward(target, them);
+        let occupied = self.occupied();
+        let enemy_after = self.by_color(them).without(captured);
+        let mut capturers = Bitboard::EMPTY;
+        for from in attacks::pawn_attacks(them, target) & self.pieces(us, PieceKind::Pawn) {
+            let occupied_after = occupied.without(from).without(captured).with(target);
+            if (self.attackers_to(king, occupied_after) & enemy_after).is_empty() {
+                capturers = capturers.with(from);
+            }
+        }
+        capturers
     }
 
     fn castling_moves(&self, moves: &mut MoveList, occupied: Bitboard) {
