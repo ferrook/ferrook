@@ -10,7 +10,6 @@
 //! from and tested against.
 
 use crate::bitboard::Bitboard;
-use crate::magic;
 use crate::piece::Color;
 use crate::sliders;
 use crate::square::Square;
@@ -70,16 +69,37 @@ pub fn pawn_attacks(color: Color, square: Square) -> Bitboard {
 /// The squares a bishop on `square` attacks when `occupied` holds the
 /// occupied squares: each diagonal up to and including the first occupied
 /// square.
+///
+/// Magic bitboards, indexed by PEXT on x86-64 builds with BMI2 (see
+/// [`crate::magic`]). Two switches exist for comparing methods, not for
+/// use: `--cfg ferrook_sliders="hq"` selects hyperbola quintessence
+/// ([`crate::hq`]), and `--cfg ferrook_sliders="magic"` keeps magic
+/// multiplication even with BMI2.
 #[inline]
 pub fn bishop_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic::bishop_attacks(square, occupied)
+    #[cfg(ferrook_sliders = "hq")]
+    {
+        crate::hq::bishop_attacks(square, occupied)
+    }
+    #[cfg(not(ferrook_sliders = "hq"))]
+    {
+        crate::magic::bishop_attacks(square, occupied)
+    }
 }
 
 /// The squares a rook on `square` attacks when `occupied` holds the
-/// occupied squares.
+/// occupied squares. The implementation is chosen as for
+/// [`bishop_attacks`].
 #[inline]
 pub fn rook_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    magic::rook_attacks(square, occupied)
+    #[cfg(ferrook_sliders = "hq")]
+    {
+        crate::hq::rook_attacks(square, occupied)
+    }
+    #[cfg(not(ferrook_sliders = "hq"))]
+    {
+        crate::magic::rook_attacks(square, occupied)
+    }
 }
 
 /// The squares a queen on `square` attacks when `occupied` holds the

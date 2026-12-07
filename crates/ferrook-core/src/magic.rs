@@ -19,6 +19,14 @@
 //! fills the table from the same geometry and numbers (see `build.rs`) and
 //! stops the build if a magic maps two occupancies with different attacks to
 //! one entry.
+//!
+//! On x86-64 builds with BMI2 enabled (for example `-C target-cpu=native`
+//! on a CPU that has it), the BMI2 instruction PEXT computes the index
+//! instead of the multiplication, with a table laid out to match (CPW,
+//! "BMI2", section "PEXT Bitboards"). The choice is made at compile time.
+//! Builds for AMD's Zen and Zen 2 should leave BMI2 off: PEXT is very slow
+//! there (see the forum threads that page lists, such as Gian-Carlo
+//! Pascutto's "PEXT/PDEP are even slower than you think on Zen", 2019).
 
 use crate::bitboard::Bitboard;
 use crate::rng::SplitMix64;
@@ -31,18 +39,71 @@ pub const SEED: u64 = 0x4645_5252_4F4F_4B00;
 
 static ROOK: [MagicEntry; 64] = ROOK_ENTRIES;
 static BISHOP: [MagicEntry; 64] = BISHOP_ENTRIES;
-static ATTACKS: [u64; TABLE_SIZE] = include!(concat!(env!("OUT_DIR"), "/slider_attacks.rs"));
+
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "bmi2",
+    not(ferrook_sliders = "magic")
+)))]
+static ATTACKS: [u64; TABLE_SIZE] = include!(concat!(env!("OUT_DIR"), "/slider_attacks_magic.rs"));
+
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "bmi2",
+    not(ferrook_sliders = "magic")
+))]
+static ATTACKS: [u64; TABLE_SIZE] = include!(concat!(env!("OUT_DIR"), "/slider_attacks_pext.rs"));
+
+/// Whether this build finds slider attacks with PEXT rather than magic
+/// multiplication: on x86-64 with BMI2 enabled, unless the benchmarking
+/// switch `--cfg ferrook_sliders="magic"` is set.
+pub const USES_PEXT: bool = cfg!(all(
+    target_arch = "x86_64",
+    target_feature = "bmi2",
+    not(ferrook_sliders = "magic")
+));
+
+/// The index of `occupied`'s attacks in [`ATTACKS`], by PEXT.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "bmi2",
+    not(ferrook_sliders = "magic")
+))]
+#[inline]
+#[allow(unsafe_code)]
+fn index(entry: &MagicEntry, occupied: Bitboard) -> usize {
+    // SAFETY: `_pext_u64` is unsafe to call only because it needs a CPU with
+    // BMI2. This function is compiled only when BMI2 is enabled for the whole
+    // build, which lets the compiler emit BMI2 instructions anywhere, so the
+    // build cannot run correctly on a CPU without it in any case. Rust 1.100
+    // does not count a build-wide target feature as the caller's, hence the
+    // unsafe block.
+    let hash = unsafe { core::arch::x86_64::_pext_u64(occupied.0, entry.mask) };
+    entry.offset + hash as usize
+}
+
+/// The index of `occupied`'s attacks in [`ATTACKS`], by magic
+/// multiplication.
+#[cfg(not(all(
+    target_arch = "x86_64",
+    target_feature = "bmi2",
+    not(ferrook_sliders = "magic")
+)))]
+#[inline]
+fn index(entry: &MagicEntry, occupied: Bitboard) -> usize {
+    entry.index(occupied.0)
+}
 
 /// The squares a rook on `square` attacks, given the occupied squares.
 #[inline]
-pub(crate) fn rook_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    Bitboard(ATTACKS[ROOK[square.index()].index(occupied.0)])
+pub fn rook_attacks(square: Square, occupied: Bitboard) -> Bitboard {
+    Bitboard(ATTACKS[index(&ROOK[square.index()], occupied)])
 }
 
 /// The squares a bishop on `square` attacks, given the occupied squares.
 #[inline]
-pub(crate) fn bishop_attacks(square: Square, occupied: Bitboard) -> Bitboard {
-    Bitboard(ATTACKS[BISHOP[square.index()].index(occupied.0)])
+pub fn bishop_attacks(square: Square, occupied: Bitboard) -> Bitboard {
+    Bitboard(ATTACKS[index(&BISHOP[square.index()], occupied)])
 }
 
 /// The squares whose occupancy decides a slider's attacks from `square`:
@@ -166,6 +227,75 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Both table layouts, whichever this build uses, checked through the
+    /// software index functions on every subset of every square's relevant
+    /// squares. Skipped under Miri, where the exhaustive test above already
+    /// checks the layout in use.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow under Miri")]
+    fn both_table_layouts_match_ray_walking() {
+        static MAGIC: [u64; TABLE_SIZE] =
+            include!(concat!(env!("OUT_DIR"), "/slider_attacks_magic.rs"));
+        static PEXT: [u64; TABLE_SIZE] =
+            include!(concat!(env!("OUT_DIR"), "/slider_attacks_pext.rs"));
+        for (entries, directions) in [
+            (&ROOK_ENTRIES, &ROOK_DIRECTIONS),
+            (&BISHOP_ENTRIES, &BISHOP_DIRECTIONS),
+        ] {
+            for (square, entry) in (0u8..).zip(entries) {
+                let mut subset = 0u64;
+                loop {
+                    let expected = sliders::ray_attacks(square, subset, directions);
+                    assert_eq!(MAGIC[entry.index(subset)], expected);
+                    assert_eq!(PEXT[entry.pext_index(subset)], expected);
+                    subset = subset.wrapping_sub(entry.mask) & entry.mask;
+                    if subset == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// CI's BMI2 job sets `FERROOK_EXPECT_PEXT` so that a build which
+    /// silently fell back to magic multiplication fails.
+    #[test]
+    fn pext_is_used_when_expected() {
+        let expected = std::env::var_os("FERROOK_EXPECT_PEXT").is_some();
+        assert!(
+            USES_PEXT || !expected,
+            "FERROOK_EXPECT_PEXT is set, but this build does not use PEXT"
+        );
+    }
+
+    #[test]
+    fn software_pext_packs_the_masked_bits() {
+        assert_eq!(sliders::pext(0b1011_0110, 0b1111_0000), 0b1011);
+        assert_eq!(sliders::pext(0b1011_0110, 0b0101_0101), 0b0110);
+        assert_eq!(sliders::pext(0xDEAD_BEEF, 0), 0);
+        assert_eq!(
+            sliders::pext(0xDEAD_BEEF_0123_4567, u64::MAX),
+            0xDEAD_BEEF_0123_4567
+        );
+        assert_eq!(sliders::pext(u64::MAX, 0x8000_0000_0000_0001), 0b11);
+    }
+
+    /// The software PEXT that lays out the table agrees with the instruction
+    /// the lookups use.
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn software_pext_matches_the_instruction() {
+        let mut rng = SplitMix64::new(2);
+        for _ in 0..10_000 {
+            let (value, mask) = (rng.next_u64(), rng.next_u64() & rng.next_u64());
+            // SAFETY: compiled only with BMI2 enabled for the whole build;
+            // see `index`.
+            let hardware = unsafe { core::arch::x86_64::_pext_u64(value, mask) };
+            assert_eq!(sliders::pext(value, mask), hardware);
         }
     }
 

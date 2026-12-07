@@ -93,6 +93,34 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # With BMI2 enabled at compile time, slider attacks are indexed by the PEXT
+  # instruction instead of magic multiplication; this job lints and tests
+  # that build.
+  test-bmi2:
+    name: Test (x86-64 Linux, BMI2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: -C target-feature=+bmi2
+      CARGO_BUILD_WARNINGS: deny
+      FERROOK_EXPECT_PEXT: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check that the CPU has BMI2
+        run: |
+          if ! grep -qw bmi2 /proc/cpuinfo; then
+            echo "::error::this runner's CPU lacks BMI2"
+            exit 1
+          fi
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test (release)
+        run: cargo test --workspace --locked --release
+
   # The bench node count identifies the search; it must be the same on every
   # machine (OpenBench requires this too).
   bench:

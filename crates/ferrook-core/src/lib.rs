@@ -29,6 +29,7 @@
 pub mod attacks;
 mod bitboard;
 mod fen;
+pub mod hq;
 pub mod magic;
 mod movegen;
 mod moves;

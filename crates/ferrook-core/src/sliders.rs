@@ -128,11 +128,44 @@ pub struct MagicEntry {
 }
 
 impl MagicEntry {
-    /// The table index of the attacks for `occupied`.
+    /// The table index of the attacks for `occupied`, by magic
+    /// multiplication.
+    // Used by build.rs and the tests, and by the library unless BMI2 is on.
+    #[allow(dead_code)]
     pub const fn index(&self, occupied: u64) -> usize {
         let hash = (occupied & self.mask).wrapping_mul(self.magic) >> self.shift;
         self.offset + hash as usize
     }
+
+    /// The table index of the attacks for `occupied` in the table laid out
+    /// for PEXT, computed here in software.
+    // Used by build.rs and the tests; the library uses the instruction.
+    #[allow(dead_code)]
+    pub const fn pext_index(&self, occupied: u64) -> usize {
+        self.offset + pext(occupied, self.mask) as usize
+    }
+}
+
+/// Parallel bit extract, as the BMI2 instruction PEXT does it: the bits of
+/// `value` at the positions of `mask`'s set bits, packed into the low bits in
+/// the same order. On a mask's subsets it is a bijection onto
+/// `0..2^popcount(mask)`, so a table indexed by it has no collisions (CPW,
+/// "BMI2").
+// Used by build.rs and the tests; the library uses the instruction.
+#[allow(dead_code)]
+pub const fn pext(value: u64, mask: u64) -> u64 {
+    let mut packed = 0;
+    let mut next_bit = 1;
+    let mut remaining = mask;
+    while remaining != 0 {
+        let lowest = remaining.isolate_lowest_one();
+        if value & lowest != 0 {
+            packed |= next_bit;
+        }
+        next_bit <<= 1;
+        remaining &= remaining - 1;
+    }
+    packed
 }
 
 /// The squares' entries, with slices laid out one after another from
