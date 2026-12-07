@@ -154,6 +154,27 @@ jobs:
             exit 1
           fi
 
+  # Kani proves that the bishop and rook lookups equal ray-walking for every
+  # square and every occupancy (crates/ferrook-core/src/proofs.rs).
+  kani:
+    name: Kani (ferrook-core)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      KANI_VERSION: 0.68.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Install Kani
+        run: |
+          cargo install --locked kani-verifier --version "$KANI_VERSION"
+          cargo kani setup
+      - name: Prove the slider lookups
+        run: cargo kani -p ferrook-core --jobs 2 --output-format terse
+
   miri:
     name: Miri (ferrook-core)
     runs-on: ubuntu-24.04

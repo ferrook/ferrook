@@ -40,6 +40,8 @@ fn main() {
     // `--cfg ferrook_sliders="magic"` or `"hq"` chooses how slider attacks
     // are computed, for comparing the methods (see `src/attacks.rs`).
     println!("cargo::rustc-check-cfg=cfg(ferrook_sliders, values(\"magic\", \"hq\"))");
+    // Kani, the model checker, compiles with `cfg(kani)` (see `src/proofs.rs`).
+    println!("cargo::rustc-check-cfg=cfg(kani)");
 
     let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR for build scripts");
     let layouts: [(&str, Index); 2] = [
