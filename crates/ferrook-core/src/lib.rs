@@ -2,8 +2,48 @@
 // Copyright (C) 2026 The Ferrook developers
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The rules of chess for the Ferrook engine.
+//! The rules of chess for the Ferrook engine: the board, legal move
+//! generation, making moves, Zobrist keys, FEN and perft.
 //!
-//! This crate is to hold the board: bitboards and attack tables, legal move
-//! generation, make and unmake, Zobrist keys, FEN and perft, with no
-//! allocation on hot paths. None of it is written yet.
+//! The board is a set of bitboards, one per colour and one per kind of
+//! piece, plus a square-indexed array of pieces. Attack sets come from
+//! tables computed at compile time, with magic bitboards for bishops and
+//! rooks. [`Position::legal_moves`] generates legal moves directly, and
+//! [`Position::play`] updates the position, its Zobrist key and its checkers
+//! in place; to keep the old position, play on a clone.
+//!
+//! Nothing here allocates on the hot paths: move lists live on the stack.
+//!
+//! ```
+//! use ferrook_core::{Position, perft};
+//!
+//! let start = Position::startpos();
+//! assert_eq!(start.legal_moves().len(), 20);
+//! assert_eq!(perft(&start, 3), 8902);
+//!
+//! let mut position = start.clone();
+//! position.play(position.parse_move("e2e4").unwrap());
+//! assert_eq!(position.to_fen(), "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1");
+//! ```
+
+pub mod attacks;
+mod bitboard;
+mod fen;
+pub mod magic;
+mod movegen;
+mod moves;
+mod perft;
+mod piece;
+mod position;
+pub mod rng;
+mod sliders;
+mod square;
+mod zobrist;
+
+pub use bitboard::{Bitboard, Squares};
+pub use fen::{FenError, STARTPOS_FEN};
+pub use moves::{Move, MoveList};
+pub use perft::{divide, perft};
+pub use piece::{Color, Piece, PieceKind};
+pub use position::{CastlingRights, Position};
+pub use square::Square;

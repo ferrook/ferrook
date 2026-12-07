@@ -63,8 +63,9 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Test (debug)
         run: cargo test --workspace --locked
-      # Release mode is fast enough to also run the quick perft suite, once
-      # there is one.
+      # Release mode also runs the quick perft suite against the reference
+      # counts and compares move generation with shakmaty on a million
+      # positions.
       - name: Test (release)
         run: cargo test --workspace --locked --release
       - name: Build the release binary

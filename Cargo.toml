@@ -9,6 +9,9 @@ rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/ferrook/ferrook"
 
+[workspace.dependencies]
+ferrook-core = { path = "crates/ferrook-core" }
+
 # `unsafe` is confined to a few audited modules (SIMD, transposition table,
 # allocation). Such a module opts in with `#[allow(unsafe_code)]`, and every
 # unsafe block carries a `// SAFETY:` comment.
