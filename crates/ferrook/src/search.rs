@@ -4,7 +4,10 @@
 
 //! The search: iterative deepening over a negamax alpha-beta search, with a
 //! quiescence search at the leaves and a transposition table (CPW,
-//! "Iterative Deepening", "Alpha-Beta", "Quiescence Search").
+//! "Iterative Deepening", "Alpha-Beta", "Quiescence Search"). From depth
+//! [`ASPIRATION_MIN_DEPTH`] on, each iteration starts with a narrow window
+//! around the previous score, widened on the side that fails until the
+//! score falls inside (CPW, "Aspiration Windows").
 //!
 //! Moves are tried in this order: the transposition table's move, then
 //! captures by most valuable victim and least valuable attacker (CPW,
@@ -179,12 +182,14 @@ impl<'a> Search<'a> {
             .clamp(1, MAX_PLY as u32 - 1);
         let mut last_end = Duration::ZERO;
         let mut last_length = None;
+        let mut previous = DRAW;
         for depth in 1..=max_depth {
             self.seldepth = 0;
-            let score = self.negamax(root, depth as i32, 0, -INFINITY, INFINITY);
+            let score = self.aspiration(root, depth as i32, previous);
             if self.aborted {
                 break;
             }
+            previous = score;
             self.completed_depth = depth;
             outcome = Outcome {
                 best_move: Some(self.pv[0][0]),
@@ -219,6 +224,35 @@ impl<'a> Search<'a> {
             println!("info nodes {} nps {nps} time {millis}", self.nodes);
         }
         outcome
+    }
+
+    /// Searches the root to `depth` in a window around `guess`, the previous
+    /// iteration's score. A score at or below the window's lower end moves
+    /// that end down past it, and the upper end halfway towards it; a score
+    /// at or above the upper end moves that end up past it. Each failure
+    /// widens the next step by half, until the score lies inside.
+    fn aspiration(&mut self, root: &Position, depth: i32, guess: Score) -> Score {
+        if depth < ASPIRATION_MIN_DEPTH || guess.abs() >= MATE_BOUND {
+            return self.negamax(root, depth, 0, -INFINITY, INFINITY);
+        }
+        let mut delta = ASPIRATION_WINDOW;
+        let mut alpha = (guess - delta).max(-INFINITY);
+        let mut beta = (guess + delta).min(INFINITY);
+        loop {
+            let score = self.negamax(root, depth, 0, alpha, beta);
+            if self.aborted {
+                return score;
+            }
+            if score <= alpha {
+                beta = (alpha + beta) / 2;
+                alpha = (score - delta).max(-INFINITY);
+            } else if score >= beta {
+                beta = (score + delta).min(INFINITY);
+            } else {
+                return score;
+            }
+            delta += delta / 2;
+        }
     }
 
     fn negamax(
@@ -587,6 +621,11 @@ pub fn uci_score(score: Score) -> String {
         format!("cp {score}")
     }
 }
+
+/// The least depth searched with an aspiration window.
+const ASPIRATION_MIN_DEPTH: i32 = 4;
+/// Half the width of the first aspiration window, in centipawns.
+const ASPIRATION_WINDOW: Score = 20;
 
 /// The least depth at which late moves are reduced.
 const LMR_MIN_DEPTH: i32 = 3;
