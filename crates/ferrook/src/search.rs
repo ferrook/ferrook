@@ -25,6 +25,9 @@
 //! precedence) and insufficient material apply everywhere, quiescence
 //! search included: its evasions of check can repeat positions too.
 //!
+//! Quiet moves late in the order are searched less deep at first, and at
+//! full depth only if they beat alpha (CPW, "Late Move Reductions").
+//!
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
 //! score below beta in a reduced search, the node fails high at once (CPW,
@@ -324,6 +327,7 @@ impl<'a> Search<'a> {
             &self.history[side],
         );
         let mut quiets_tried = MoveList::new();
+        let in_check = position.in_check();
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
@@ -340,7 +344,26 @@ impl<'a> Search<'a> {
             let mut score = if i == 0 {
                 -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha)
             } else {
-                -self.negamax(&child, depth - 1, ply + 1, -alpha - 1, -alpha)
+                // Late-move reductions, for quiet moves other than the
+                // killers, neither out of check nor giving check.
+                let reduction = if depth >= LMR_MIN_DEPTH
+                    && i >= LMR_MIN_INDEX
+                    && is_quiet(mv)
+                    && !self.killers[ply].contains(&Some(mv))
+                    && !in_check
+                    && !child.in_check()
+                {
+                    let reduction = late_move_reduction(depth, i) - i32::from(pv_node);
+                    reduction.clamp(0, depth - 2)
+                } else {
+                    0
+                };
+                let mut score =
+                    -self.negamax(&child, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
+                if reduction > 0 && score > alpha && !self.aborted {
+                    score = -self.negamax(&child, depth - 1, ply + 1, -alpha - 1, -alpha);
+                }
+                score
             };
             if i > 0 && pv_node && score > alpha && score < beta && !self.aborted {
                 score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
@@ -565,6 +588,29 @@ pub fn uci_score(score: Score) -> String {
     }
 }
 
+/// The least depth at which late moves are reduced.
+const LMR_MIN_DEPTH: i32 = 3;
+/// The index, counting from 0, of the first move that may be reduced.
+const LMR_MIN_INDEX: usize = 3;
+
+/// round(1024 · ln n) for n below 64, written out so that reductions come
+/// out the same on every machine, whatever its maths library.
+const LN_1024: [i32; 64] = [
+    0, 0, 710, 1125, 1420, 1648, 1835, 1993, 2129, 2250, 2358, 2455, 2545, 2627, 2702, 2773, 2839,
+    2901, 2960, 3015, 3068, 3118, 3165, 3211, 3254, 3296, 3336, 3375, 3412, 3448, 3483, 3516, 3549,
+    3580, 3611, 3641, 3670, 3698, 3725, 3751, 3777, 3803, 3827, 3851, 3875, 3898, 3921, 3943, 3964,
+    3985, 4006, 4026, 4046, 4066, 4085, 4104, 4122, 4140, 4158, 4175, 4193, 4210, 4226, 4243,
+];
+
+/// The reduction of the move at `index` (from 0) at `depth`, before
+/// adjustments: 0.5 + ln(depth) · ln(index + 1) / 2.5, rounded down. It grows
+/// slowly with both, so that a late move at a deep node loses a few plies.
+fn late_move_reduction(depth: i32, index: usize) -> i32 {
+    let depth = LN_1024[depth.clamp(1, 63) as usize];
+    let number = LN_1024[(index + 1).min(63)];
+    ((1 << 19) + depth * number * 2 / 5) >> 20
+}
+
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
@@ -761,6 +807,19 @@ mod tests {
         assert!(!is_repetition(&keys[..5], 0, 0, 4));
         // Only positions since the last capture or pawn move count.
         assert!(!is_repetition(&keys, 0, 0, 3));
+    }
+
+    #[test]
+    fn the_logarithms_are_right() {
+        for (n, &value) in LN_1024.iter().enumerate().skip(1) {
+            assert!(
+                (f64::from(value) - 1024.0 * (n as f64).ln()).abs() <= 0.5,
+                "{n}"
+            );
+        }
+        assert_eq!(late_move_reduction(3, 3), 1);
+        assert_eq!(late_move_reduction(10, 19), 3);
+        assert_eq!(late_move_reduction(63, 200), 7);
     }
 
     #[test]
