@@ -1,0 +1,872 @@
+// Ferrook, a UCI chess engine.
+// Copyright (C) 2026 The Ferrook developers
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The search: iterative deepening over a negamax alpha-beta search, with a
+//! quiescence search at the leaves and a transposition table (CPW,
+//! "Iterative Deepening", "Alpha-Beta", "Quiescence Search").
+//!
+//! Moves are tried in this order: the transposition table's move, then
+//! captures by most valuable victim and least valuable attacker (CPW,
+//! "MVV-LVA"), then queen promotions, then the rest. Scores are fail-soft:
+//! a node may return a value outside its window.
+//!
+//! Draws follow the rules of chess, with one exception that is usual in
+//! search (CPW, "Repetitions"): a position that repeats one reached after
+//! the root scores as a draw at once, since either side could repeat it
+//! again, while a position from the game before the root needs its third
+//! occurrence. These rules, the fifty-move rule (checkmate takes
+//! precedence) and insufficient material apply everywhere, quiescence
+//! search included: its evasions of check can repeat positions too.
+//!
+//! Nothing here is pruned or reduced yet. Each such technique is to be added
+//! on its own, kept only if it passes an SPRT test.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use ferrook_core::{Move, MoveList, PieceKind, Position};
+
+use crate::eval::{Score, evaluate, is_insufficient_material};
+use crate::time::{Budget, Limits};
+use crate::tt::{Bound, TranspositionTable};
+
+/// The deepest ply the search reaches, quiescence included.
+pub const MAX_PLY: usize = 128;
+/// The score of mating now; mating in `n` plies scores `MATE - n`.
+pub const MATE: Score = 32_000;
+/// Scores this far from zero are mates.
+pub const MATE_BOUND: Score = MATE - MAX_PLY as Score;
+const INFINITY: Score = MATE + 1;
+const DRAW: Score = 0;
+
+/// The outcome of a search.
+#[derive(Clone, Debug)]
+pub struct Outcome {
+    /// The move to play; `None` only if there is no legal move.
+    pub best_move: Option<Move>,
+    /// Its score, from the side to move's point of view.
+    // Read by the tests for now; data generation will record it.
+    #[allow(dead_code)]
+    pub score: Score,
+    /// The expected line of play, starting with `best_move`.
+    // Read by the tests for now.
+    #[allow(dead_code)]
+    pub pv: Vec<Move>,
+    pub nodes: u64,
+}
+
+pub struct Search<'a> {
+    table: &'a mut TranspositionTable,
+    stop: &'a AtomicBool,
+    limits: &'a Limits,
+    budget: Option<Budget>,
+    start: Instant,
+    /// Print `info` lines.
+    verbose: bool,
+    nodes: u64,
+    seldepth: usize,
+    completed_depth: u32,
+    aborted: bool,
+    /// The keys of the game's positions, root and search path included.
+    keys: Vec<u64>,
+    /// The index of the root's key in `keys`.
+    root_index: usize,
+    root_moves: Vec<Move>,
+    pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
+    pv_length: [usize; MAX_PLY],
+}
+
+impl<'a> Search<'a> {
+    /// A search of `root` within `limits`, whose clock started at `start`.
+    /// `history` holds the keys of the game's earlier positions, oldest
+    /// first, for spotting repetitions.
+    pub fn new(
+        table: &'a mut TranspositionTable,
+        stop: &'a AtomicBool,
+        limits: &'a Limits,
+        root: &Position,
+        history: &[u64],
+        start: Instant,
+        verbose: bool,
+    ) -> Search<'a> {
+        let legal = root.legal_moves();
+        let chosen: Vec<Move> = legal
+            .iter()
+            .copied()
+            .filter(|mv| {
+                limits
+                    .search_moves
+                    .iter()
+                    .any(|text| *text == mv.to_string())
+            })
+            .collect();
+        let root_moves = if chosen.is_empty() {
+            legal.to_vec()
+        } else {
+            chosen
+        };
+        let mut keys = history.to_vec();
+        keys.push(root.key());
+        Search {
+            table,
+            stop,
+            limits,
+            budget: limits.budget(root.side_to_move()),
+            start,
+            verbose,
+            nodes: 0,
+            seldepth: 0,
+            completed_depth: 0,
+            aborted: false,
+            keys,
+            root_index: history.len(),
+            root_moves,
+            pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
+            pv_length: [0; MAX_PLY],
+        }
+    }
+
+    /// Searches deeper and deeper until a limit is reached, and returns the
+    /// best move of the last completed iteration.
+    pub fn run(&mut self, root: &Position) -> Outcome {
+        self.table.new_search();
+        let mut outcome = Outcome {
+            best_move: self.root_moves.first().copied(),
+            score: if self.root_moves.is_empty() && root.in_check() {
+                -MATE
+            } else {
+                DRAW
+            },
+            pv: Vec::new(),
+            nodes: 0,
+        };
+        if self.root_moves.is_empty() {
+            if self.verbose {
+                // Nothing to search: report the result of the game.
+                let score = if root.in_check() { "mate 0" } else { "cp 0" };
+                println!("info depth 0 score {score}");
+            }
+            return outcome;
+        }
+        let max_depth = self
+            .limits
+            .depth
+            .unwrap_or(u32::MAX)
+            .clamp(1, MAX_PLY as u32 - 1);
+        for depth in 1..=max_depth {
+            self.seldepth = 0;
+            let score = self.negamax(root, depth as i32, 0, -INFINITY, INFINITY);
+            if self.aborted {
+                break;
+            }
+            self.completed_depth = depth;
+            outcome = Outcome {
+                best_move: Some(self.pv[0][0]),
+                score,
+                pv: self.pv[0][..self.pv_length[0]].to_vec(),
+                nodes: self.nodes,
+            };
+            if self.verbose {
+                self.report(depth, score);
+            }
+            if let Some(mate) = self.limits.mate
+                && score >= MATE_BOUND
+                && (MATE - score + 1) / 2 <= mate as Score
+            {
+                break;
+            }
+            if let Some(budget) = self.budget
+                && self.start.elapsed() >= budget.soft
+            {
+                break;
+            }
+        }
+        outcome.nodes = self.nodes;
+        if self.verbose {
+            // The protocol asks for the final statistics before bestmove.
+            let millis = self.start.elapsed().as_millis();
+            let nps = (u128::from(self.nodes) * 1000) / millis.max(1);
+            println!("info nodes {} nps {nps} time {millis}", self.nodes);
+        }
+        outcome
+    }
+
+    fn negamax(
+        &mut self,
+        position: &Position,
+        depth: i32,
+        ply: usize,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
+        self.pv_length[ply] = ply;
+        if depth <= 0 {
+            return self.quiescence(position, ply, alpha, beta);
+        }
+        self.nodes += 1;
+        if self.should_abort() {
+            return 0;
+        }
+        let root = ply == 0;
+        if !root && (self.is_repetition(position) || is_insufficient_material(position)) {
+            return DRAW;
+        }
+        if ply >= MAX_PLY - 1 {
+            return evaluate(position);
+        }
+
+        let key = position.key();
+        let hit = self.table.probe(key, ply);
+        if let Some(hit) = hit
+            && !root
+            && i32::from(hit.depth) >= depth
+        {
+            // An exact score inside the window would put this node on the
+            // principal variation, and the table does not hold the moves
+            // that follow; such a node is searched again so that the
+            // variation stays whole. Every other cutoff fails high or low,
+            // off the principal variation.
+            let cutoff = match hit.bound {
+                Bound::Exact => hit.score <= alpha || hit.score >= beta,
+                Bound::Lower => hit.score >= beta,
+                Bound::Upper => hit.score <= alpha,
+            };
+            if cutoff {
+                return hit.score;
+            }
+        }
+
+        let mut moves = if root {
+            let mut list = MoveList::new();
+            for &mv in &self.root_moves {
+                list.push(mv);
+            }
+            list
+        } else {
+            position.legal_moves()
+        };
+        if moves.is_empty() {
+            return if position.in_check() {
+                -MATE + ply as Score
+            } else {
+                DRAW
+            };
+        }
+        // Fifty moves without a capture or pawn move draw, unless the last
+        // of them mated, which the empty move list above has caught.
+        if !root && position.halfmove_clock() >= 100 {
+            return DRAW;
+        }
+
+        let mut scores = order(position, &moves, hit.and_then(|hit| hit.best_move));
+        let original_alpha = alpha;
+        let mut best_score = -INFINITY;
+        let mut best_move = None;
+        for i in 0..moves.len() {
+            let mv = pick(&mut moves, &mut scores, i);
+            let mut child = position.clone();
+            child.play(mv);
+            self.keys.push(child.key());
+            let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+            self.keys.pop();
+            if self.aborted {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                best_move = Some(mv);
+                if score > alpha {
+                    alpha = score;
+                    self.update_pv(ply, mv);
+                    if score >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else if best_score > original_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        self.table
+            .store(key, best_move, best_score, depth as u8, bound, ply);
+        best_score
+    }
+
+    /// Searches captures and queen promotions until the position is quiet,
+    /// or every move when in check, so that the evaluation is taken only in
+    /// quiet positions. The side to move may also stand pat on the static
+    /// evaluation when not in check.
+    fn quiescence(
+        &mut self,
+        position: &Position,
+        ply: usize,
+        mut alpha: Score,
+        beta: Score,
+    ) -> Score {
+        self.pv_length[ply] = ply;
+        self.nodes += 1;
+        self.seldepth = self.seldepth.max(ply);
+        if self.should_abort() {
+            return 0;
+        }
+        if self.is_repetition(position) || is_insufficient_material(position) {
+            return DRAW;
+        }
+        if ply >= MAX_PLY - 1 {
+            return evaluate(position);
+        }
+        let in_check = position.in_check();
+        let fifty_moves = position.halfmove_clock() >= 100;
+        let mut best_score = -INFINITY;
+        if !in_check {
+            if fifty_moves {
+                return DRAW;
+            }
+            let stand_pat = evaluate(position);
+            if stand_pat >= beta {
+                return stand_pat;
+            }
+            alpha = alpha.max(stand_pat);
+            best_score = stand_pat;
+        }
+        let all = position.legal_moves();
+        if all.is_empty() {
+            return if in_check { -MATE + ply as Score } else { DRAW };
+        }
+        if fifty_moves {
+            // In check, and not mated.
+            return DRAW;
+        }
+        let mut moves = MoveList::new();
+        for &mv in &all {
+            if in_check || mv.is_capture() || mv.promotion() == Some(PieceKind::Queen) {
+                moves.push(mv);
+            }
+        }
+        let mut scores = order(position, &moves, None);
+        for i in 0..moves.len() {
+            let mv = pick(&mut moves, &mut scores, i);
+            let mut child = position.clone();
+            child.play(mv);
+            self.keys.push(child.key());
+            let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
+            self.keys.pop();
+            if self.aborted {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                if score > alpha {
+                    alpha = score;
+                    self.update_pv(ply, mv);
+                    if score >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+        best_score
+    }
+
+    fn update_pv(&mut self, ply: usize, mv: Move) {
+        self.pv[ply][ply] = mv;
+        let end = self.pv_length[ply + 1].max(ply + 1);
+        for i in ply + 1..end {
+            self.pv[ply][i] = self.pv[ply + 1][i];
+        }
+        self.pv_length[ply] = end;
+    }
+
+    /// Whether the position at the end of the search path draws by
+    /// repetition; see [`is_repetition`].
+    fn is_repetition(&self, position: &Position) -> bool {
+        is_repetition(&self.keys, self.root_index, position.halfmove_clock())
+    }
+
+    /// Checks the stop flag, the node limit and, every 1,024 nodes, the
+    /// clock. The clock cannot stop the first iteration, so that there is
+    /// always a searched move to play.
+    fn should_abort(&mut self) -> bool {
+        if self.aborted {
+            return true;
+        }
+        if self.limits.nodes.is_some_and(|limit| self.nodes >= limit) {
+            self.aborted = true;
+        } else if self.nodes.is_multiple_of(1024) {
+            let out_of_time = self.completed_depth >= 1
+                && self
+                    .budget
+                    .is_some_and(|budget| self.start.elapsed() >= budget.hard);
+            if out_of_time || self.stop.load(Ordering::Relaxed) {
+                self.aborted = true;
+            }
+        }
+        self.aborted
+    }
+
+    fn report(&self, depth: u32, score: Score) {
+        let elapsed = self.start.elapsed();
+        let millis = elapsed.as_millis();
+        let nps = (u128::from(self.nodes) * 1000) / millis.max(1);
+        let pv: Vec<String> = self.pv[0][..self.pv_length[0]]
+            .iter()
+            .map(Move::to_string)
+            .collect();
+        println!(
+            "info depth {depth} seldepth {} score {} nodes {} nps {nps} hashfull {} time {millis} pv {}",
+            self.seldepth.max(depth as usize),
+            uci_score(score),
+            self.nodes,
+            self.table.hashfull(),
+            pv.join(" ")
+        );
+    }
+}
+
+/// Whether the last of `keys` draws by repetition. It does if it repeats a
+/// position after the root, `keys[root]`, or if it is the third occurrence
+/// of a position, counting those before the root. Only the last
+/// `halfmove_clock` positions can be the same, every second one.
+fn is_repetition(keys: &[u64], root: usize, halfmove_clock: u16) -> bool {
+    let last = keys.len() - 1;
+    let current = keys[last];
+    let reach = usize::from(halfmove_clock).min(last);
+    let mut earlier = 0;
+    for back in (4..=reach).step_by(2) {
+        let index = last - back;
+        if keys[index] == current {
+            if index > root {
+                return true;
+            }
+            earlier += 1;
+            if earlier == 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A score as UCI writes it: `cp` in centipawns, or `mate` in moves,
+/// negative when being mated.
+pub fn uci_score(score: Score) -> String {
+    if score >= MATE_BOUND {
+        format!("mate {}", (MATE - score + 1) / 2)
+    } else if score <= -MATE_BOUND {
+        format!("mate -{}", (MATE + score) / 2)
+    } else {
+        format!("cp {score}")
+    }
+}
+
+/// The value of each kind of piece for move ordering.
+const ORDER_VALUE: [Score; 6] = [100, 300, 300, 500, 900, 10_000];
+
+/// A sorting score for each move: the table's move first, then captures by
+/// victim and attacker, then queen promotions, then the rest.
+fn order(position: &Position, moves: &MoveList, table_move: Option<Move>) -> [Score; 256] {
+    let mut scores = [0; 256];
+    for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
+        *score = if Some(mv) == table_move {
+            1_000_000
+        } else if mv.is_capture() {
+            let victim = if mv.is_en_passant() {
+                PieceKind::Pawn
+            } else {
+                position
+                    .piece_at(mv.to())
+                    .map_or(PieceKind::Pawn, |piece| piece.kind())
+            };
+            let attacker = position
+                .piece_at(mv.from())
+                .map_or(PieceKind::Pawn, |piece| piece.kind());
+            100_000 + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
+        } else if mv.promotion() == Some(PieceKind::Queen) {
+            90_000
+        } else {
+            0
+        };
+    }
+    scores
+}
+
+/// Moves the best-scored of the moves from `i` on to place `i` and returns
+/// it: a selection sort that stops as soon as a cutoff makes the rest
+/// unnecessary.
+fn pick(moves: &mut MoveList, scores: &mut [Score; 256], i: usize) -> Move {
+    let mut best = i;
+    for j in i + 1..moves.len() {
+        if scores[j] > scores[best] {
+            best = j;
+        }
+    }
+    moves.swap(i, best);
+    scores.swap(i, best);
+    moves[i]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search(fen: &str, depth: u32) -> Outcome {
+        search_with(fen, depth, &[])
+    }
+
+    fn search_with(fen: &str, depth: u32, history: &[u64]) -> Outcome {
+        let position = Position::from_fen(fen).unwrap();
+        let mut table = TranspositionTable::new(4);
+        let stop = AtomicBool::new(false);
+        let limits = Limits {
+            depth: Some(depth),
+            ..Limits::default()
+        };
+        Search::new(
+            &mut table,
+            &stop,
+            &limits,
+            &position,
+            history,
+            Instant::now(),
+            false,
+        )
+        .run(&position)
+    }
+
+    #[test]
+    fn finds_a_mate_in_one() {
+        let outcome = search("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1", 3);
+        assert_eq!(outcome.best_move.unwrap().to_string(), "d1d8");
+        assert_eq!(outcome.score, MATE - 1);
+        assert_eq!(uci_score(outcome.score), "mate 1");
+    }
+
+    #[test]
+    fn finds_legals_mate_in_two() {
+        // 1. Bxf7+ Ke7 2. Nd5#.
+        let fen = "r2qkbnr/ppp2ppp/2np4/4N3/2B1P3/2N5/PPPP1PPP/R1BbK2R w KQkq - 0 6";
+        let outcome = search(fen, 4);
+        assert_eq!(outcome.best_move.unwrap().to_string(), "c4f7");
+        assert_eq!(uci_score(outcome.score), "mate 2");
+    }
+
+    #[test]
+    fn sees_being_mated() {
+        // Black's only move, Kb8, allows Rh8 mate.
+        let outcome = search("k7/8/1K6/8/8/8/8/7R b - - 0 1", 4);
+        assert_eq!(outcome.score, -(MATE - 2));
+        assert_eq!(uci_score(outcome.score), "mate -1");
+    }
+
+    #[test]
+    fn mate_beats_the_fifty_move_rule() {
+        // The clock reaches 100 with the mating move, which still mates.
+        // There are several mates (Qg7, Qh6, Qh5, Qg8); any will do.
+        let fen = "7k/5K2/6Q1/8/8/8/8/8 w - - 99 120";
+        let outcome = search(fen, 2);
+        assert_eq!(outcome.score, MATE - 1);
+        let mut after = Position::from_fen(fen).unwrap();
+        after.play(outcome.best_move.unwrap());
+        assert!(after.in_check() && after.legal_moves().is_empty());
+        // Without a mate in one, every move is quiet and draws.
+        let outcome = search("7k/8/8/8/8/8/8/K5Q1 w - - 99 120", 2);
+        assert_eq!(outcome.score, DRAW);
+    }
+
+    #[test]
+    fn stalemate_and_checkmate_at_the_root() {
+        let stalemate = search("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 3);
+        assert_eq!((stalemate.best_move, stalemate.score), (None, DRAW));
+        let mated = search("R6k/8/6K1/8/8/8/8/8 b - - 0 1", 3);
+        assert_eq!((mated.best_move, mated.score), (None, -MATE));
+    }
+
+    /// The keys of the positions from the start through `moves`.
+    fn keys_after(moves: &[&str]) -> Vec<u64> {
+        let mut position = Position::startpos();
+        let mut keys = vec![position.key()];
+        for uci in moves {
+            position.play(position.parse_move(uci).unwrap());
+            keys.push(position.key());
+        }
+        keys
+    }
+
+    #[test]
+    fn repetitions_after_the_root_draw_at_once() {
+        // 1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3, searched from the start: the
+        // position after 1. Nf3 is the first to come back after the root.
+        let keys = keys_after(&["g1f3", "g8f6", "f3g1", "f6g8", "g1f3"]);
+        assert!(is_repetition(&keys, 0, 5));
+        // The start itself, back after 2...Ng8, is the root's repetition,
+        // which needs a third occurrence like any position of the game.
+        assert!(!is_repetition(&keys[..5], 0, 4));
+        // Only positions since the last capture or pawn move count.
+        assert!(!is_repetition(&keys, 0, 3));
+    }
+
+    #[test]
+    fn repetitions_of_the_game_draw_on_the_third_occurrence() {
+        // The game went 1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6, and the search
+        // starts there: the root is the second occurrence of its position.
+        let moves = [
+            "g1f3", "g8f6", "f3g1", "f6g8", "g1f3", "g8f6", "f3g1", "f6g8",
+        ];
+        let keys = keys_after(&moves);
+        let root = 6;
+        // 4. Ng1 repeats a position of the game for the second time only.
+        assert!(!is_repetition(&keys[..8], root, 7));
+        // 4...Ng8 brings the start back a third time.
+        assert!(is_repetition(&keys, root, 8));
+    }
+
+    #[test]
+    fn the_fifty_move_rule_holds_in_quiescence() {
+        let mut table = TranspositionTable::new(1);
+        let stop = AtomicBool::new(false);
+        let limits = Limits::default();
+        let quiescence = |table: &mut TranspositionTable, fen: &str| {
+            let position = Position::from_fen(fen).unwrap();
+            let mut search =
+                Search::new(table, &stop, &limits, &position, &[], Instant::now(), false);
+            search.quiescence(&position, 1, -INFINITY, INFINITY)
+        };
+        // A queen up, but the clock has run out.
+        assert_eq!(
+            quiescence(&mut table, "7k/8/8/8/8/8/8/K5Q1 w - - 100 120"),
+            DRAW
+        );
+        // In check with a way out: still a draw.
+        assert_eq!(
+            quiescence(&mut table, "6Qk/8/6K1/8/8/8/8/8 b - - 100 120"),
+            DRAW
+        );
+        // Mated by the hundredth halfmove: the mate stands.
+        assert_eq!(
+            quiescence(&mut table, "7k/6Q1/7K/8/8/8/8/8 b - - 100 120"),
+            -MATE + 1
+        );
+    }
+
+    /// Checks that `outcome` describes a legal line from `fen` and, for a
+    /// mate, one that ends in checkmate after exactly the plies its score
+    /// says.
+    fn check_line(fen: &str, outcome: &Outcome) {
+        let mut position = Position::from_fen(fen).unwrap();
+        assert_eq!(outcome.pv.first().copied(), outcome.best_move);
+        for &mv in &outcome.pv {
+            assert!(position.legal_moves().contains(&mv), "{mv} in {fen}");
+            position.play(mv);
+        }
+        if outcome.score >= MATE_BOUND {
+            assert_eq!(outcome.pv.len() as Score, MATE - outcome.score, "{fen}");
+            assert!(position.in_check() && position.legal_moves().is_empty());
+        }
+    }
+
+    #[test]
+    fn mates_found_in_quiescence_keep_their_line() {
+        // 1. Rd8+ Rxd8 2. Rxd8#: at depth 1 the evasion and the mating
+        // capture both belong to the quiescence search.
+        let fen = "2r3k1/5ppp/8/8/8/8/3R1PPP/3R2K1 w - - 0 1";
+        let outcome = search(fen, 1);
+        assert_eq!(uci_score(outcome.score), "mate 2");
+        check_line(fen, &outcome);
+    }
+
+    /// Checks that `pv`, played from `position` after a game whose earlier
+    /// positions have the keys `history`, stops at the first position that
+    /// occurs for the third time.
+    fn assert_stops_at_threefold(history: &[u64], position: &Position, pv: &[Move]) {
+        let mut keys = history.to_vec();
+        let mut position = position.clone();
+        keys.push(position.key());
+        for (ply, &mv) in pv.iter().enumerate() {
+            position.play(mv);
+            keys.push(position.key());
+            let occurrences = keys.iter().filter(|&&key| key == position.key()).count();
+            assert!(
+                occurrences < 3 || ply + 1 == pv.len(),
+                "the line goes on after a threefold repetition at ply {}: {pv:?}",
+                ply + 1
+            );
+        }
+    }
+
+    #[test]
+    fn lines_stop_at_a_threefold_repetition() {
+        // A game of the M2 gate. King and rook had been shuffling; at depth
+        // 1, 1...Rc3+ reached the horizon, the quiescence search's evasion
+        // 2. Kb4 brought a position back for the third time, and the line
+        // went on with 2...Rxe3.
+        let fen = "r1bqkb1r/pp3ppp/2n5/1NppP2n/5B2/P7/1PPQPPPP/R3KBNR w KQkq - 1 8";
+        let moves = "b5d6 f8d6 e5d6 d8f6 d2e3 c8e6 g1h3 e8d7 c2c3 d5d4 e3f3 h5f4 h3f4 d7d6 \
+                     f3g3 f6e5 e2e3 g7g5 f4e6 f7e6 e1c1 e5g3 f2g3 a8c8 b2b4 c5b4 a3b4 c6b4 \
+                     d1d4 b4d5 c3c4 b7b5 h2h4 g5h4 g3h4 h7h5 c1d2 b5c4 f1c4 c8f8 d2d3 h8g8 \
+                     h1a1 g8g2 a1a6 d6c5 c4d5 e6d5 a6a5 c5b6 d4d5 f8f2 d5h5 f2d2 d3c3 d2c2 \
+                     c3b4 g2g4 b4b3 g4c4 a5e5 c4c3 b3b4 a7a5 e5a5 c3c4 b4b3 c4c3 b3b4 c3c4 \
+                     b4b3";
+        let mut position = Position::from_fen(fen).unwrap();
+        let mut history = Vec::new();
+        for text in moves.split_whitespace() {
+            history.push(position.key());
+            position.play(position.parse_move(text).unwrap());
+        }
+        for depth in 1..=4 {
+            let outcome = search_with(&position.to_fen(), depth, &history);
+            assert_stops_at_threefold(&history, &position, &outcome.pv);
+        }
+    }
+
+    #[test]
+    fn mating_lines_survive_a_deeper_table() {
+        // Searching again with what a deeper search left in the table used
+        // to cut the line short: the table had the score but not the moves.
+        let fen = "r2qkbnr/ppp2ppp/2np4/4N3/2B1P3/2N5/PPPP1PPP/R1BbK2R w KQkq - 0 6";
+        let position = Position::from_fen(fen).unwrap();
+        let mut table = TranspositionTable::new(4);
+        let stop = AtomicBool::new(false);
+        let deep = Limits {
+            depth: Some(6),
+            ..Limits::default()
+        };
+        let outcome = Search::new(
+            &mut table,
+            &stop,
+            &deep,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        )
+        .run(&position);
+        check_line(fen, &outcome);
+        for depth in 1..=6 {
+            let limits = Limits {
+                depth: Some(depth),
+                ..Limits::default()
+            };
+            let outcome = Search::new(
+                &mut table,
+                &stop,
+                &limits,
+                &position,
+                &[],
+                Instant::now(),
+                false,
+            )
+            .run(&position);
+            check_line(fen, &outcome);
+            if depth >= 3 {
+                assert_eq!(uci_score(outcome.score), "mate 2");
+            }
+        }
+    }
+
+    #[test]
+    fn quiescence_scores_stalemate_as_a_draw() {
+        // Black, not in check, has no legal move; the static evaluation
+        // would say Black is a queen down.
+        let position = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
+        let mut table = TranspositionTable::new(1);
+        let stop = AtomicBool::new(false);
+        let limits = Limits::default();
+        let mut search = Search::new(
+            &mut table,
+            &stop,
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        );
+        assert_eq!(search.quiescence(&position, 1, -INFINITY, INFINITY), DRAW);
+    }
+
+    #[test]
+    fn takes_a_free_queen() {
+        let outcome = search("4k3/8/8/3q4/8/8/8/3RK3 w - - 0 1", 3);
+        assert_eq!(outcome.best_move.unwrap().to_string(), "d1d5");
+    }
+
+    #[test]
+    fn respects_search_moves_and_node_limits() {
+        let position = Position::startpos();
+        let mut table = TranspositionTable::new(1);
+        let stop = AtomicBool::new(false);
+        let limits = Limits {
+            depth: Some(3),
+            search_moves: vec!["a2a3".into()],
+            ..Limits::default()
+        };
+        let outcome = Search::new(
+            &mut table,
+            &stop,
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        )
+        .run(&position);
+        assert_eq!(outcome.best_move.unwrap().to_string(), "a2a3");
+
+        let limits = Limits {
+            nodes: Some(1_000),
+            ..Limits::default()
+        };
+        let outcome = Search::new(
+            &mut table,
+            &stop,
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        )
+        .run(&position);
+        assert!(outcome.best_move.is_some());
+        assert!(outcome.nodes <= 1_000);
+    }
+
+    #[test]
+    fn a_stop_before_the_first_iteration_still_gives_a_legal_move() {
+        let position = Position::startpos();
+        let mut table = TranspositionTable::new(1);
+        let stop = AtomicBool::new(true);
+        let limits = Limits {
+            infinite: true,
+            ..Limits::default()
+        };
+        // The stop flag is read every 1,024 nodes, so depth 1 finishes or
+        // the first move is played; either way the move is legal.
+        let outcome = Search::new(
+            &mut table,
+            &stop,
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        )
+        .run(&position);
+        let best = outcome.best_move.unwrap();
+        assert!(position.legal_moves().contains(&best));
+    }
+
+    #[test]
+    fn the_search_is_deterministic() {
+        let fen = "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10";
+        let first = search(fen, 5);
+        let second = search(fen, 5);
+        assert_eq!(first.nodes, second.nodes);
+        assert_eq!(first.best_move, second.best_move);
+        assert_eq!(first.score, second.score);
+    }
+}

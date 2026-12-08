@@ -5,7 +5,7 @@
 //! Moves and move lists.
 
 use std::fmt;
-use std::ops::Deref;
+use std::ops::{Deref, DerefMut};
 
 use crate::piece::PieceKind;
 use crate::square::Square;
@@ -68,6 +68,19 @@ impl Move {
 
     pub(crate) const fn flag(self) -> u16 {
         self.0 >> 12
+    }
+
+    /// The move's 16 bits, for storing it compactly, for example in a
+    /// transposition table.
+    pub const fn to_bits(self) -> u16 {
+        self.0
+    }
+
+    /// The move with these 16 bits, as [`to_bits`](Self::to_bits) gave
+    /// them. Any 16 bits make some move, legal or not: check a move read
+    /// back from storage against the legal moves before playing it.
+    pub const fn from_bits(bits: u16) -> Move {
+        Move(bits)
     }
 
     /// Whether the move captures, en passant included.
@@ -142,7 +155,9 @@ impl MoveList {
         }
     }
 
-    pub(crate) fn push(&mut self, mv: Move) {
+    /// Adds a move at the end. Panics if the list is full, which no
+    /// position's legal moves can make it.
+    pub fn push(&mut self, mv: Move) {
         self.moves[self.len] = mv;
         self.len += 1;
     }
@@ -159,6 +174,13 @@ impl Deref for MoveList {
 
     fn deref(&self) -> &[Move] {
         &self.moves[..self.len]
+    }
+}
+
+/// The moves can be reordered in place, as move ordering does.
+impl DerefMut for MoveList {
+    fn deref_mut(&mut self) -> &mut [Move] {
+        &mut self.moves[..self.len]
     }
 }
 

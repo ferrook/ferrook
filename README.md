@@ -11,7 +11,19 @@
 
 The name joins *ferrum*, Latin for iron, and *rook*.
 
-Status: early setup. There is no playable engine yet.
+Status: early development. Ferrook plays legal chess over UCI with a plain alpha-beta search and a simple handcrafted evaluation. It is not yet strong, and there is no release.
+
+## Building
+
+Ferrook builds with the Rust toolchain pinned in `rust-toolchain.toml`:
+
+```
+cargo build --release
+```
+
+The engine is `target/release/ferrook`; point a UCI chess GUI at it. Two commands help development:
+- `ferrook bench` searches a fixed set of positions and prints the node count, which identifies the search, and the speed.
+- `ferrook perft <depth> [<fen>]` counts the legal move sequences of a given length from a position.
 
 ## License
 

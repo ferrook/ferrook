@@ -1,0 +1,416 @@
+// Ferrook, a UCI chess engine.
+// Copyright (C) 2026 The Ferrook developers
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! The UCI protocol, as specified in "Description of the universal chess
+//! interface (UCI)" by Rudolf Huber and Stefan Meyer-Kahlen, April 2006.
+//!
+//! The input thread reads commands and answers them. `go` starts the search
+//! on a thread of its own, which prints `info` lines and the `bestmove`;
+//! the transposition table moves into that thread and comes back when it
+//! ends. `stop` sets a flag that the search reads. `isready` is answered at
+//! once, even during a search. A command that changes the engine's state
+//! while a search is running stops that search first, so every `go` still
+//! gets exactly one `bestmove`. After `go infinite` the `bestmove` waits for
+//! `stop`, even when the search has nothing left to do, as the protocol
+//! asks.
+//!
+//! Ferrook does not offer pondering. Should a GUI send `go ponder` anyway,
+//! the search runs without a time limit, and `ponderhit` ends it like
+//! `stop`, so the move comes at once.
+
+use std::io::{self, BufRead};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use ferrook_core::Position;
+
+use crate::search::Search;
+use crate::time::{Limits, MOVE_OVERHEAD};
+use crate::tt::TranspositionTable;
+
+const DEFAULT_HASH: usize = 16;
+const MAX_HASH: usize = 65_536;
+const MAX_MOVE_OVERHEAD: u64 = 5_000;
+
+/// The commands of the protocol. Words before the first of them on a line
+/// are skipped, as the protocol asks.
+const COMMANDS: [&str; 11] = [
+    "uci",
+    "debug",
+    "isready",
+    "setoption",
+    "register",
+    "ucinewgame",
+    "position",
+    "go",
+    "stop",
+    "ponderhit",
+    "quit",
+];
+
+/// Reads commands from standard input until `quit` or the end of input.
+pub fn run() {
+    let mut engine = Engine::new();
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if !engine.handle(&line) {
+            break;
+        }
+    }
+    engine.stop_search();
+}
+
+struct Engine {
+    position: Position,
+    /// The keys of the game's positions before the current one, oldest
+    /// first.
+    history: Vec<u64>,
+    /// `None` while a search has it.
+    table: Option<TranspositionTable>,
+    hash_megabytes: usize,
+    /// Milliseconds kept back on every move: the Move Overhead option.
+    move_overhead: u64,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<TranspositionTable>>,
+}
+
+impl Engine {
+    fn new() -> Engine {
+        Engine {
+            position: Position::startpos(),
+            history: Vec::new(),
+            table: Some(TranspositionTable::new(DEFAULT_HASH)),
+            hash_megabytes: DEFAULT_HASH,
+            move_overhead: MOVE_OVERHEAD,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        }
+    }
+
+    /// Handles one line of input, and returns `false` once the engine
+    /// should quit.
+    fn handle(&mut self, line: &str) -> bool {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(start) = words.iter().position(|word| COMMANDS.contains(word)) else {
+            return true;
+        };
+        let args = &words[start + 1..];
+        match words[start] {
+            "uci" => identify(),
+            "isready" => println!("readyok"),
+            "ucinewgame" => {
+                self.stop_search();
+                self.table_mut().clear();
+            }
+            "position" => {
+                self.stop_search();
+                self.set_position(args);
+            }
+            "go" => {
+                // The clock runs from the moment the command arrives.
+                let received = Instant::now();
+                self.stop_search();
+                self.go(args, received);
+            }
+            "stop" | "ponderhit" => self.stop_search(),
+            "setoption" => {
+                self.stop_search();
+                self.set_option(args);
+            }
+            "quit" => return false,
+            // debug and register need no answer.
+            _ => {}
+        }
+        true
+    }
+
+    fn table_mut(&mut self) -> &mut TranspositionTable {
+        let megabytes = self.hash_megabytes;
+        self.table
+            .get_or_insert_with(|| TranspositionTable::new(megabytes))
+    }
+
+    /// Stops the running search, if any, and waits for it to print its
+    /// `bestmove` and hand the table back.
+    fn stop_search(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            // Wake a search that is holding its bestmove back.
+            worker.thread().unpark();
+            let table = worker.join().unwrap_or_else(|_| {
+                println!("info string the search thread failed; the hash table was reset");
+                TranspositionTable::new(self.hash_megabytes)
+            });
+            self.table = Some(table);
+        }
+    }
+
+    fn set_position(&mut self, args: &[&str]) {
+        let (mut position, rest) = match args.first() {
+            Some(&"startpos") => (Position::startpos(), &args[1..]),
+            Some(&"fen") => {
+                let end = args
+                    .iter()
+                    .position(|&word| word == "moves")
+                    .unwrap_or(args.len());
+                match Position::from_fen(&args[1..end].join(" ")) {
+                    Ok(position) => (position, &args[end..]),
+                    Err(error) => {
+                        println!("info string ignoring the position: {error}");
+                        return;
+                    }
+                }
+            }
+            _ => {
+                println!("info string ignoring the position: expected startpos or fen");
+                return;
+            }
+        };
+        let mut history = Vec::new();
+        if rest.first() == Some(&"moves") {
+            for text in &rest[1..] {
+                let Some(mv) = position.parse_move(text) else {
+                    println!("info string ignoring {text} and the moves after it: not legal here");
+                    break;
+                };
+                history.push(position.key());
+                position.play(mv);
+            }
+        }
+        self.position = position;
+        self.history = history;
+    }
+
+    fn go(&mut self, args: &[&str], start: Instant) {
+        let mut limits = parse_go(args);
+        limits.move_overhead = self.move_overhead;
+        let table = self
+            .table
+            .take()
+            .unwrap_or_else(|| TranspositionTable::new(self.hash_megabytes));
+        self.stop.store(false, Ordering::Relaxed);
+        let stop = Arc::clone(&self.stop);
+        let position = self.position.clone();
+        let history = self.history.clone();
+        self.worker = Some(thread::spawn(move || {
+            let mut table = table;
+            let outcome = Search::new(&mut table, &stop, &limits, &position, &history, start, true)
+                .run(&position);
+            if limits.infinite || limits.ponder {
+                // No bestmove before stop in these modes. Spurious wake-ups
+                // just go around the loop.
+                while !stop.load(Ordering::Relaxed) {
+                    thread::park();
+                }
+            }
+            match outcome.best_move {
+                Some(mv) => println!("bestmove {mv}"),
+                None => println!("bestmove 0000"),
+            }
+            table
+        }));
+    }
+
+    fn set_option(&mut self, args: &[&str]) {
+        let Some(name_at) = args
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("name"))
+        else {
+            return;
+        };
+        let value_at = args
+            .iter()
+            .position(|word| word.eq_ignore_ascii_case("value"));
+        let name = args[name_at + 1..value_at.unwrap_or(args.len())].join(" ");
+        let value = value_at
+            .map(|at| args[at + 1..].join(" "))
+            .unwrap_or_default();
+        match name.to_ascii_lowercase().as_str() {
+            "hash" => match value.parse::<usize>() {
+                Ok(megabytes) => {
+                    self.hash_megabytes = megabytes.clamp(1, MAX_HASH);
+                    // Free the old table before allocating the new one.
+                    self.table = None;
+                    self.table = Some(TranspositionTable::new(self.hash_megabytes));
+                }
+                Err(_) => println!("info string ignoring Hash: {value} is not a number"),
+            },
+            "move overhead" => match value.parse::<u64>() {
+                Ok(millis) => self.move_overhead = millis.min(MAX_MOVE_OVERHEAD),
+                Err(_) => println!("info string ignoring Move Overhead: {value} is not a number"),
+            },
+            "threads" => {
+                if value.trim() != "1" {
+                    println!("info string Ferrook searches with one thread for now");
+                }
+            }
+            _ => println!("info string ignoring the unknown option {name}"),
+        }
+    }
+}
+
+fn identify() {
+    println!("id name Ferrook {}", env!("CARGO_PKG_VERSION"));
+    println!("id author The Ferrook developers");
+    println!("option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}");
+    println!("option name Threads type spin default 1 min 1 max 1");
+    println!(
+        "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
+    );
+    println!("uciok");
+}
+
+/// The limits of a `go` command. Unknown words are skipped; clock times
+/// below zero, which some GUIs send, count as zero.
+fn parse_go(args: &[&str]) -> Limits {
+    let mut limits = Limits::default();
+    let number = |at: usize| -> Option<u64> {
+        let word = args.get(at)?;
+        word.parse::<u64>()
+            .ok()
+            .or_else(|| word.parse::<i64>().ok().map(|n| n.max(0) as u64))
+    };
+    let mut at = 0;
+    while at < args.len() {
+        match args[at] {
+            "wtime" => limits.white_time = number(at + 1),
+            "btime" => limits.black_time = number(at + 1),
+            "winc" => limits.white_increment = number(at + 1).unwrap_or(0),
+            "binc" => limits.black_increment = number(at + 1).unwrap_or(0),
+            "movestogo" => limits.moves_to_go = number(at + 1).filter(|&moves| moves > 0),
+            "movetime" => limits.move_time = number(at + 1),
+            "depth" => {
+                limits.depth = number(at + 1).map(|depth| depth.min(u64::from(u32::MAX)) as u32)
+            }
+            "nodes" => limits.nodes = number(at + 1),
+            "mate" => {
+                limits.mate = number(at + 1).map(|moves| moves.min(u64::from(u32::MAX)) as u32)
+            }
+            "infinite" => limits.infinite = true,
+            "ponder" => limits.ponder = true,
+            "searchmoves" => {
+                while let Some(word) = args.get(at + 1) {
+                    if is_go_keyword(word) {
+                        break;
+                    }
+                    limits.search_moves.push((*word).to_string());
+                    at += 1;
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    limits
+}
+
+fn is_go_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "wtime"
+            | "btime"
+            | "winc"
+            | "binc"
+            | "movestogo"
+            | "movetime"
+            | "depth"
+            | "nodes"
+            | "mate"
+            | "infinite"
+            | "ponder"
+            | "searchmoves"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_go_commands() {
+        let limits = parse_go(
+            &"wtime 1000 btime -50 winc 10 binc 20 movestogo 5"
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(limits.white_time, Some(1000));
+        assert_eq!(limits.black_time, Some(0));
+        assert_eq!((limits.white_increment, limits.black_increment), (10, 20));
+        assert_eq!(limits.moves_to_go, Some(5));
+
+        let limits = parse_go(
+            &"searchmoves e2e4 d2d4 depth 7 nodes 5000 infinite"
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(limits.search_moves, ["e2e4", "d2d4"]);
+        assert_eq!(
+            (limits.depth, limits.nodes, limits.infinite),
+            (Some(7), Some(5000), true)
+        );
+        assert!(parse_go(&["ponder", "wtime", "100"]).ponder);
+
+        let limits = parse_go(&"movetime x depth".split(' ').collect::<Vec<_>>());
+        assert_eq!((limits.move_time, limits.depth), (None, None));
+    }
+
+    #[test]
+    fn sets_up_positions_with_history() {
+        let mut engine = Engine::new();
+        engine.set_position(
+            &"startpos moves e2e4 e7e5 g1f3"
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(engine.history.len(), 3);
+        assert_eq!(
+            engine.position.to_fen(),
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2"
+        );
+        // An illegal move ends the list; the moves before it count.
+        engine.set_position(
+            &"startpos moves e2e4 e2e4 e7e5"
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(engine.history.len(), 1);
+        // A bad FEN leaves the position as it was.
+        engine.set_position(&"fen nonsense".split(' ').collect::<Vec<_>>());
+        assert_eq!(engine.history.len(), 1);
+        let fen = "8/8/8/8/8/8/8/K6k w - - 0 1";
+        engine.set_position(
+            &format!("fen {fen} moves a1b1")
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(engine.position.to_fen(), "8/8/8/8/8/8/8/1K5k b - - 1 1");
+    }
+
+    #[test]
+    fn options_change_the_table() {
+        let mut engine = Engine::new();
+        engine.set_option(&"name Hash value 2".split(' ').collect::<Vec<_>>());
+        assert_eq!(engine.hash_megabytes, 2);
+        engine.set_option(&"name hash value 0".split(' ').collect::<Vec<_>>());
+        assert_eq!(engine.hash_megabytes, 1);
+        engine.set_option(&"name Hash value lots".split(' ').collect::<Vec<_>>());
+        assert_eq!(engine.hash_megabytes, 1);
+        engine.set_option(
+            &"name Move Overhead value 250"
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(engine.move_overhead, 250);
+        engine.set_option(&"name move overhead value -3".split(' ').collect::<Vec<_>>());
+        assert_eq!(engine.move_overhead, 250);
+        engine.set_option(
+            &"name Move Overhead value 99999"
+                .split(' ')
+                .collect::<Vec<_>>(),
+        );
+        assert_eq!(engine.move_overhead, MAX_MOVE_OVERHEAD);
+    }
+}

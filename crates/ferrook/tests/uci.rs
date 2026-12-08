@@ -1,0 +1,320 @@
+// Ferrook, a UCI chess engine.
+// Copyright (C) 2026 The Ferrook developers
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! Talks UCI to the engine binary through pipes, as a GUI does.
+
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ferrook_core::Position;
+
+/// Generous, for slow CI machines and debug builds.
+const PATIENCE: Duration = Duration::from_secs(20);
+
+struct Engine {
+    child: Child,
+    stdin: ChildStdin,
+    lines: Receiver<String>,
+}
+
+impl Engine {
+    fn start() -> Engine {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrook"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("the engine starts");
+        let stdin = child.stdin.take().expect("a stdin pipe");
+        let stdout = child.stdout.take().expect("a stdout pipe");
+        let (sender, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Engine {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    fn send(&mut self, command: &str) {
+        self.stdin
+            .write_all(command.as_bytes())
+            .expect("the engine reads");
+        self.stdin.write_all(b"\n").expect("the engine reads");
+        self.stdin.flush().expect("the engine reads");
+    }
+
+    /// The lines up to and including the first that starts with `prefix`.
+    fn until(&self, prefix: &str) -> Vec<String> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut seen = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    let done = line.starts_with(prefix);
+                    seen.push(line);
+                    if done {
+                        return seen;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => panic!("no {prefix:?} line; got {seen:?}"),
+                Err(RecvTimeoutError::Disconnected) => panic!("the engine exited; got {seen:?}"),
+            }
+        }
+    }
+
+    /// No line arrives within `wait`.
+    fn quiet_for(&self, wait: Duration) {
+        if let Ok(line) = self.lines.recv_timeout(wait) {
+            panic!("unexpected output: {line}");
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The move a `bestmove` line names.
+fn best_move(lines: &[String]) -> &str {
+    let last = lines.last().expect("a bestmove line");
+    last.split_whitespace()
+        .nth(1)
+        .expect("a move after bestmove")
+}
+
+fn assert_legal(fen_and_moves: &str, mv: &str) {
+    let mut words = fen_and_moves.split(" moves ");
+    let mut position = Position::from_fen(words.next().unwrap()).unwrap();
+    for text in words.next().unwrap_or("").split_whitespace() {
+        position.play(position.parse_move(text).unwrap());
+    }
+    assert!(
+        position.parse_move(mv).is_some(),
+        "{mv} is not legal after {fen_and_moves}"
+    );
+}
+
+#[test]
+fn identifies_itself_and_its_options() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    let lines = engine.until("uciok");
+    assert!(lines.iter().any(|line| line.starts_with("id name Ferrook")));
+    assert!(lines.iter().any(|line| line.starts_with("id author ")));
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("option name Hash type spin"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("option name Threads type spin"))
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("option name Move Overhead type spin"))
+    );
+}
+
+#[test]
+fn searches_to_a_depth_and_plays_a_legal_move() {
+    let mut engine = Engine::start();
+    engine.send("position startpos moves e2e4 e7e5");
+    engine.send("go depth 4");
+    let lines = engine.until("bestmove");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("info depth 4 ") && line.contains(" pv "))
+    );
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    assert_legal(&format!("{start} moves e2e4 e7e5"), best_move(&lines));
+}
+
+#[test]
+fn finds_and_reports_a_mate() {
+    let mut engine = Engine::start();
+    engine.send("position fen 6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1");
+    engine.send("go depth 3");
+    let lines = engine.until("bestmove");
+    assert!(lines.iter().any(|line| line.contains("score mate 1 ")));
+    assert_eq!(best_move(&lines), "d1d8");
+}
+
+#[test]
+fn answers_isready_while_searching_and_stops_on_request() {
+    let mut engine = Engine::start();
+    engine.send("position startpos");
+    engine.send("go infinite");
+    engine.send("isready");
+    let before_ready = engine.until("readyok");
+    assert!(!before_ready.iter().any(|line| line.starts_with("bestmove")));
+    engine.send("stop");
+    let lines = engine.until("bestmove");
+    assert_legal(
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        best_move(&lines),
+    );
+}
+
+#[test]
+fn respects_movetime() {
+    let mut engine = Engine::start();
+    engine.send("position startpos");
+    let start = Instant::now();
+    engine.send("go movetime 300");
+    engine.until("bestmove");
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+    assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+}
+
+#[test]
+fn tolerates_messy_input() {
+    let mut engine = Engine::start();
+    // Extra whitespace, a carriage return, and an unknown word before a
+    // command are all allowed by the protocol.
+    engine.send("  isready \t\r");
+    engine.until("readyok");
+    engine.send("hello isready");
+    engine.until("readyok");
+    // A stop without a search is ignored.
+    engine.send("stop");
+    engine.quiet_for(Duration::from_millis(200));
+    // A bad FEN is reported and ignored.
+    engine.send("position fen not a position");
+    engine.until("info string");
+    // An illegal move ends the move list; the moves before it stand.
+    engine.send("position startpos moves e2e4 e7e5 e5e4 g1f3");
+    engine.until("info string");
+    engine.send("go depth 2");
+    let lines = engine.until("bestmove");
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    assert_legal(&format!("{start} moves e2e4 e7e5"), best_move(&lines));
+}
+
+#[test]
+fn a_new_position_during_a_search_stops_it_first() {
+    let mut engine = Engine::start();
+    engine.send("position startpos");
+    engine.send("go infinite");
+    engine.send("position startpos moves d2d4");
+    engine.send("go depth 2");
+    // Both searches end with a bestmove, the second in the new position.
+    engine.until("bestmove");
+    let lines = engine.until("bestmove");
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    assert_legal(&format!("{start} moves d2d4"), best_move(&lines));
+}
+
+#[test]
+fn reports_the_result_and_0000_without_legal_moves() {
+    let mut engine = Engine::start();
+    engine.send("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1");
+    engine.send("go depth 3");
+    let lines = engine.until("bestmove");
+    assert!(lines.contains(&"info depth 0 score cp 0".to_string()));
+    assert_eq!(best_move(&lines), "0000");
+    engine.send("position fen R6k/6pp/8/8/8/8/8/6K1 b - - 0 1");
+    engine.send("go depth 3");
+    let lines = engine.until("bestmove");
+    assert!(lines.contains(&"info depth 0 score mate 0".to_string()));
+    assert_eq!(best_move(&lines), "0000");
+}
+
+/// Lines that arrive within `wait`, which must not include a bestmove.
+fn no_bestmove_for(engine: &Engine, wait: Duration) {
+    let deadline = Instant::now() + wait;
+    while let Ok(line) = engine
+        .lines
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        assert!(!line.starts_with("bestmove"), "{line} came too early");
+    }
+}
+
+#[test]
+fn holds_an_infinite_search_until_stop() {
+    // Bare kings: every iteration is over at once, and the search runs out
+    // of depth in no time, but the bestmove must wait for stop.
+    let mut engine = Engine::start();
+    let fen = "8/8/8/4k3/8/8/8/4K3 w - - 0 1";
+    engine.send(&format!("position fen {fen}"));
+    engine.send("go infinite");
+    no_bestmove_for(&engine, Duration::from_millis(300));
+    engine.send("stop");
+    assert_legal(fen, best_move(&engine.until("bestmove")));
+}
+
+#[test]
+fn ponderhit_ends_a_ponder_search() {
+    let mut engine = Engine::start();
+    let fen = "8/8/8/4k3/8/8/8/4K3 w - - 0 1";
+    engine.send(&format!("position fen {fen}"));
+    engine.send("go ponder wtime 1000 btime 1000");
+    no_bestmove_for(&engine, Duration::from_millis(300));
+    engine.send("ponderhit");
+    assert_legal(fen, best_move(&engine.until("bestmove")));
+}
+
+/// The node count of a search, from the last `info` line before bestmove.
+fn nodes(lines: &[String]) -> u64 {
+    let info = lines
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("info ") && line.contains(" nodes "))
+        .expect("an info line with nodes");
+    let mut words = info.split_whitespace();
+    words.find(|&word| word == "nodes");
+    words.next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn ucinewgame_resets_the_search() {
+    let mut engine = Engine::start();
+    let search = |engine: &mut Engine| {
+        engine.send("position startpos moves e2e4");
+        engine.send("go depth 5");
+        nodes(&engine.until("bestmove"))
+    };
+    engine.send("ucinewgame");
+    let fresh = search(&mut engine);
+    // The table still holds the first search: the second differs.
+    assert_ne!(search(&mut engine), fresh);
+    // After ucinewgame the engine searches exactly as it did at first.
+    engine.send("ucinewgame");
+    assert_eq!(search(&mut engine), fresh);
+}
+
+#[test]
+fn quits_even_during_a_search() {
+    let mut engine = Engine::start();
+    engine.send("go infinite");
+    engine.send("quit");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(status) = engine.child.try_wait().expect("the engine's status") {
+            assert!(status.success());
+            return;
+        }
+        assert!(Instant::now() < deadline, "the engine did not quit");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
