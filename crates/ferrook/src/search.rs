@@ -8,7 +8,9 @@
 //!
 //! Moves are tried in this order: the transposition table's move, then
 //! captures by most valuable victim and least valuable attacker (CPW,
-//! "MVV-LVA"), then queen promotions, then the rest. Every move after the
+//! "MVV-LVA"), then queen promotions, then the two latest quiet moves to cut
+//! off at the same ply (CPW, "Killer Heuristic"), then the rest. Every move
+//! after the
 //! first is searched with a null window first, and again with the full
 //! window only if it beats the best so far at a node of the principal
 //! variation (CPW, "Principal Variation Search"). Scores are fail-soft: a
@@ -84,6 +86,8 @@ pub struct Search<'a> {
     root_moves: Vec<Move>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_length: [usize; MAX_PLY],
+    /// Per ply, the two latest quiet moves that caused a cutoff there.
+    killers: [[Option<Move>; 2]; MAX_PLY],
 }
 
 impl<'a> Search<'a> {
@@ -134,6 +138,7 @@ impl<'a> Search<'a> {
             root_moves,
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
             pv_length: [0; MAX_PLY],
+            killers: [[None; 2]; MAX_PLY],
         }
     }
 
@@ -305,7 +310,12 @@ impl<'a> Search<'a> {
             }
         }
 
-        let mut scores = order(position, &moves, hit.and_then(|hit| hit.best_move));
+        let mut scores = order(
+            position,
+            &moves,
+            hit.and_then(|hit| hit.best_move),
+            self.killers[ply],
+        );
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
@@ -338,6 +348,9 @@ impl<'a> Search<'a> {
                     alpha = score;
                     self.update_pv(ply, mv);
                     if score >= beta {
+                        if is_quiet(mv) && self.killers[ply][0] != Some(mv) {
+                            self.killers[ply] = [Some(mv), self.killers[ply][0]];
+                        }
                         break;
                     }
                 }
@@ -407,7 +420,7 @@ impl<'a> Search<'a> {
                 moves.push(mv);
             }
         }
-        let mut scores = order(position, &moves, None);
+        let mut scores = order(position, &moves, None, [None; 2]);
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
             let mut child = position.clone();
@@ -549,9 +562,20 @@ fn has_pieces(position: &Position) -> bool {
 /// The value of each kind of piece for move ordering.
 const ORDER_VALUE: [Score; 6] = [100, 300, 300, 500, 900, 10_000];
 
+/// Whether a move neither captures nor promotes.
+fn is_quiet(mv: Move) -> bool {
+    !mv.is_capture() && mv.promotion().is_none()
+}
+
 /// A sorting score for each move: the table's move first, then captures by
-/// victim and attacker, then queen promotions, then the rest.
-fn order(position: &Position, moves: &MoveList, table_move: Option<Move>) -> [Score; 256] {
+/// victim and attacker, then queen promotions, then the killer moves, then
+/// the rest.
+fn order(
+    position: &Position,
+    moves: &MoveList,
+    table_move: Option<Move>,
+    killers: [Option<Move>; 2],
+) -> [Score; 256] {
     let mut scores = [0; 256];
     for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
         *score = if Some(mv) == table_move {
@@ -570,6 +594,10 @@ fn order(position: &Position, moves: &MoveList, table_move: Option<Move>) -> [Sc
             100_000 + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
         } else if mv.promotion() == Some(PieceKind::Queen) {
             90_000
+        } else if Some(mv) == killers[0] {
+            80_000
+        } else if Some(mv) == killers[1] {
+            70_000
         } else {
             0
         };
