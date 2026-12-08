@@ -331,6 +331,27 @@ impl Position {
         }
     }
 
+    /// Passes the turn without moving a piece: a null move, which the
+    /// search uses to test whether a position is so good that even moving
+    /// twice in a row would not help the opponent (CPW, "Null Move
+    /// Pruning"). It is not a move of chess, and the side to move must not
+    /// be in check. The en passant square goes, and the move counters
+    /// advance as for a quiet move.
+    pub fn play_null(&mut self) {
+        debug_assert!(!self.in_check(), "a null move while in check");
+        if let Some(square) = self.en_passant.take() {
+            self.key ^= zobrist::en_passant(square.file());
+        }
+        self.halfmove_clock = self.halfmove_clock.saturating_add(1);
+        if self.side_to_move == Color::Black {
+            self.fullmove_number = self.fullmove_number.saturating_add(1);
+        }
+        self.side_to_move = !self.side_to_move;
+        self.key ^= zobrist::black_to_move();
+        // Nothing moved, and the side not to move is never in check.
+        self.checkers = Bitboard::EMPTY;
+    }
+
     pub(crate) fn put_piece(&mut self, piece: Piece, square: Square) {
         debug_assert!(self.board[square.index()].is_none());
         let bit = square.bitboard();
@@ -507,6 +528,28 @@ mod tests {
         assert_eq!(
             after("3k4/3p4/8/K7/8/8/8/8 b - - 0 1", "d7d5").en_passant(),
             None
+        );
+    }
+
+    #[test]
+    fn a_null_move_passes_the_turn() {
+        // After 1. e4 d5 2. e5 f5, White could take on f6 en passant.
+        let fen = "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3";
+        let mut position = Position::from_fen(fen).unwrap();
+        assert_eq!(position.en_passant(), Some(Square::F6));
+        position.play_null();
+        assert_eq!(position.check_invariants(), Ok(()));
+        assert_eq!(
+            position,
+            Position::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR b KQkq - 1 3")
+                .unwrap()
+        );
+        position.play_null();
+        assert_eq!(position.check_invariants(), Ok(()));
+        assert_eq!(
+            position,
+            Position::from_fen("rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq - 2 4")
+                .unwrap()
         );
     }
 }

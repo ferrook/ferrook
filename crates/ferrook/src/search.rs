@@ -22,8 +22,11 @@
 //! precedence) and insufficient material apply everywhere, quiescence
 //! search included: its evasions of check can repeat positions too.
 //!
-//! Nothing here is pruned or reduced yet. Each technique is added on its
-//! own, and kept only if it passes an SPRT test.
+//! Away from the principal variation, a side that stands well enough may
+//! pass: if the opponent, moving twice in a row, still cannot bring the
+//! score below beta in a reduced search, the node fails high at once (CPW,
+//! "Null Move Pruning"). Each technique is added on its own, and kept only
+//! if it passes an SPRT test.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -75,6 +78,9 @@ pub struct Search<'a> {
     keys: Vec<u64>,
     /// The index of the root's key in `keys`.
     root_index: usize,
+    /// The index in `keys` of the position reached by the latest null move
+    /// on the search path, or 0: positions before it cannot repeat.
+    null_barrier: usize,
     root_moves: Vec<Move>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_length: [usize; MAX_PLY],
@@ -124,6 +130,7 @@ impl<'a> Search<'a> {
             aborted: false,
             keys,
             root_index: history.len(),
+            null_barrier: 0,
             root_moves,
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
             pv_length: [0; MAX_PLY],
@@ -268,8 +275,37 @@ impl<'a> Search<'a> {
             return DRAW;
         }
 
-        let mut scores = order(position, &moves, hit.and_then(|hit| hit.best_move));
         let pv_node = beta - alpha > 1;
+        // Null-move pruning, never twice in a row, never in check, and only
+        // with a knight, bishop, rook or queen to move: with pawns and king
+        // alone, passing could be the best move (zugzwang) and the test would
+        // mislead.
+        if !pv_node
+            && depth >= NULL_MOVE_MIN_DEPTH
+            && !position.in_check()
+            && self.null_barrier != self.keys.len() - 1
+            && beta.abs() < MATE_BOUND
+            && has_pieces(position)
+            && evaluate(position) >= beta
+        {
+            let mut child = position.clone();
+            child.play_null();
+            self.keys.push(child.key());
+            let barrier = std::mem::replace(&mut self.null_barrier, self.keys.len() - 1);
+            let reduced = depth - 1 - null_move_reduction(depth);
+            let score = -self.negamax(&child, reduced, ply + 1, -beta, -beta + 1);
+            self.null_barrier = barrier;
+            self.keys.pop();
+            if self.aborted {
+                return 0;
+            }
+            if score >= beta {
+                // A mate found after passing is not a proof of mate.
+                return if score >= MATE_BOUND { beta } else { score };
+            }
+        }
+
+        let mut scores = order(position, &moves, hit.and_then(|hit| hit.best_move));
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
@@ -408,7 +444,12 @@ impl<'a> Search<'a> {
     /// Whether the position at the end of the search path draws by
     /// repetition; see [`is_repetition`].
     fn is_repetition(&self, position: &Position) -> bool {
-        is_repetition(&self.keys, self.root_index, position.halfmove_clock())
+        is_repetition(
+            &self.keys,
+            self.root_index,
+            self.null_barrier,
+            position.halfmove_clock(),
+        )
     }
 
     /// Checks the stop flag, the node limit and, every 1,024 nodes, the
@@ -454,11 +495,13 @@ impl<'a> Search<'a> {
 /// Whether the last of `keys` draws by repetition. It does if it repeats a
 /// position after the root, `keys[root]`, or if it is the third occurrence
 /// of a position, counting those before the root. Only the last
-/// `halfmove_clock` positions can be the same, every second one.
-fn is_repetition(keys: &[u64], root: usize, halfmove_clock: u16) -> bool {
+/// `halfmove_clock` positions can be the same, every second one, and none
+/// before `keys[barrier]`, the position a null move reached: a line through
+/// a null move is not a game.
+fn is_repetition(keys: &[u64], root: usize, barrier: usize, halfmove_clock: u16) -> bool {
     let last = keys.len() - 1;
     let current = keys[last];
-    let reach = usize::from(halfmove_clock).min(last);
+    let reach = usize::from(halfmove_clock).min(last - barrier);
     let mut earlier = 0;
     for back in (4..=reach).step_by(2) {
         let index = last - back;
@@ -485,6 +528,22 @@ pub fn uci_score(score: Score) -> String {
     } else {
         format!("cp {score}")
     }
+}
+
+/// The least depth at which a null move is tried.
+const NULL_MOVE_MIN_DEPTH: i32 = 3;
+
+/// How much shallower the search after a null move is than a normal one:
+/// more at greater depths (CPW, "Null Move Pruning", on adaptive
+/// reductions).
+fn null_move_reduction(depth: i32) -> i32 {
+    3 + depth / 3
+}
+
+/// Whether the side to move has a piece other than pawns and the king.
+fn has_pieces(position: &Position) -> bool {
+    let us = position.by_color(position.side_to_move());
+    (us & !(position.by_kind(PieceKind::Pawn) | position.by_kind(PieceKind::King))).any()
 }
 
 /// The value of each kind of piece for move ordering.
@@ -625,12 +684,21 @@ mod tests {
         // 1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3, searched from the start: the
         // position after 1. Nf3 is the first to come back after the root.
         let keys = keys_after(&["g1f3", "g8f6", "f3g1", "f6g8", "g1f3"]);
-        assert!(is_repetition(&keys, 0, 5));
+        assert!(is_repetition(&keys, 0, 0, 5));
         // The start itself, back after 2...Ng8, is the root's repetition,
         // which needs a third occurrence like any position of the game.
-        assert!(!is_repetition(&keys[..5], 0, 4));
+        assert!(!is_repetition(&keys[..5], 0, 0, 4));
         // Only positions since the last capture or pawn move count.
-        assert!(!is_repetition(&keys, 0, 3));
+        assert!(!is_repetition(&keys, 0, 0, 3));
+    }
+
+    #[test]
+    fn repetitions_do_not_reach_across_a_null_move() {
+        // Two moves after the root, a null move; two more plies bring back
+        // the position after the root's first move.
+        let keys = [10, 11, 12, 13, 14, 11];
+        assert!(is_repetition(&keys, 0, 0, 10));
+        assert!(!is_repetition(&keys, 0, 3, 10));
     }
 
     #[test]
@@ -643,9 +711,9 @@ mod tests {
         let keys = keys_after(&moves);
         let root = 6;
         // 4. Ng1 repeats a position of the game for the second time only.
-        assert!(!is_repetition(&keys[..8], root, 7));
+        assert!(!is_repetition(&keys[..8], root, 0, 7));
         // 4...Ng8 brings the start back a third time.
-        assert!(is_repetition(&keys, root, 8));
+        assert!(is_repetition(&keys, root, 0, 8));
     }
 
     #[test]
