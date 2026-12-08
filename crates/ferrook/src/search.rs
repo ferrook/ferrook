@@ -9,8 +9,9 @@
 //! Moves are tried in this order: the transposition table's move, then
 //! captures by most valuable victim and least valuable attacker (CPW,
 //! "MVV-LVA"), then queen promotions, then the two latest quiet moves to cut
-//! off at the same ply (CPW, "Killer Heuristic"), then the rest. Every move
-//! after the
+//! off at the same ply (CPW, "Killer Heuristic"), then the other quiet moves
+//! by how often their from and to squares cut off elsewhere in the search
+//! (CPW, "History Heuristic"). Every move after the
 //! first is searched with a null window first, and again with the full
 //! window only if it beats the best so far at a node of the principal
 //! variation (CPW, "Principal Variation Search"). Scores are fail-soft: a
@@ -88,6 +89,9 @@ pub struct Search<'a> {
     pv_length: [usize; MAX_PLY],
     /// Per ply, the two latest quiet moves that caused a cutoff there.
     killers: [[Option<Move>; 2]; MAX_PLY],
+    /// How well each quiet move, by side to move and its from and to
+    /// squares, has done in this search: see [`update_history`].
+    history: Box<[[[Score; 64]; 64]; 2]>,
 }
 
 impl<'a> Search<'a> {
@@ -139,6 +143,7 @@ impl<'a> Search<'a> {
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
             pv_length: [0; MAX_PLY],
             killers: [[None; 2]; MAX_PLY],
+            history: Box::new([[[0; 64]; 64]; 2]),
         }
     }
 
@@ -310,12 +315,15 @@ impl<'a> Search<'a> {
             }
         }
 
+        let side = position.side_to_move().index();
         let mut scores = order(
             position,
             &moves,
             hit.and_then(|hit| hit.best_move),
             self.killers[ply],
+            &self.history[side],
         );
+        let mut quiets_tried = MoveList::new();
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
@@ -348,12 +356,26 @@ impl<'a> Search<'a> {
                     alpha = score;
                     self.update_pv(ply, mv);
                     if score >= beta {
-                        if is_quiet(mv) && self.killers[ply][0] != Some(mv) {
-                            self.killers[ply] = [Some(mv), self.killers[ply][0]];
+                        if is_quiet(mv) {
+                            if self.killers[ply][0] != Some(mv) {
+                                self.killers[ply] = [Some(mv), self.killers[ply][0]];
+                            }
+                            // The cutoff move gains; the quiet moves tried
+                            // before it, which did not cut off, lose.
+                            let bonus = history_bonus(depth);
+                            let table = &mut self.history[side];
+                            update_history(&mut table[mv.from().index()][mv.to().index()], bonus);
+                            for &tried in &quiets_tried {
+                                let entry = &mut table[tried.from().index()][tried.to().index()];
+                                update_history(entry, -bonus);
+                            }
                         }
                         break;
                     }
                 }
+            }
+            if is_quiet(mv) {
+                quiets_tried.push(mv);
             }
         }
 
@@ -420,7 +442,7 @@ impl<'a> Search<'a> {
                 moves.push(mv);
             }
         }
-        let mut scores = order(position, &moves, None, [None; 2]);
+        let mut scores = order(position, &moves, None, [None; 2], &EMPTY_HISTORY);
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
             let mut child = position.clone();
@@ -567,14 +589,35 @@ fn is_quiet(mv: Move) -> bool {
     !mv.is_capture() && mv.promotion().is_none()
 }
 
+/// The largest magnitude a history score reaches.
+const HISTORY_MAX: Score = 16_384;
+
+/// A history table with nothing in it, for the quiescence search, which
+/// orders no quiet moves.
+static EMPTY_HISTORY: [[Score; 64]; 64] = [[0; 64]; 64];
+
+/// The change to a move's history score after a cutoff at `depth`: deeper
+/// cutoffs say more.
+fn history_bonus(depth: i32) -> Score {
+    (depth * depth).min(1_200)
+}
+
+/// Adds `bonus` (or a malus, if negative) to a history score, scaled down
+/// as the score nears [`HISTORY_MAX`] in the same direction, so that scores
+/// stay within it and recent results keep their weight.
+fn update_history(entry: &mut Score, bonus: Score) {
+    *entry += bonus - *entry * bonus.abs() / HISTORY_MAX;
+}
+
 /// A sorting score for each move: the table's move first, then captures by
 /// victim and attacker, then queen promotions, then the killer moves, then
-/// the rest.
+/// the rest by their history scores, `history[from][to]`.
 fn order(
     position: &Position,
     moves: &MoveList,
     table_move: Option<Move>,
     killers: [Option<Move>; 2],
+    history: &[[Score; 64]; 64],
 ) -> [Score; 256] {
     let mut scores = [0; 256];
     for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
@@ -599,7 +642,7 @@ fn order(
         } else if Some(mv) == killers[1] {
             70_000
         } else {
-            0
+            history[mv.from().index()][mv.to().index()]
         };
     }
     scores
