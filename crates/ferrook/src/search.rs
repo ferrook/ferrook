@@ -8,8 +8,11 @@
 //!
 //! Moves are tried in this order: the transposition table's move, then
 //! captures by most valuable victim and least valuable attacker (CPW,
-//! "MVV-LVA"), then queen promotions, then the rest. Scores are fail-soft:
-//! a node may return a value outside its window.
+//! "MVV-LVA"), then queen promotions, then the rest. Every move after the
+//! first is searched with a null window first, and again with the full
+//! window only if it beats the best so far at a node of the principal
+//! variation (CPW, "Principal Variation Search"). Scores are fail-soft: a
+//! node may return a value outside its window.
 //!
 //! Draws follow the rules of chess, with one exception that is usual in
 //! search (CPW, "Repetitions"): a position that repeats one reached after
@@ -19,8 +22,8 @@
 //! precedence) and insufficient material apply everywhere, quiescence
 //! search included: its evasions of check can repeat positions too.
 //!
-//! Nothing here is pruned or reduced yet. Each such technique is to be added
-//! on its own, kept only if it passes an SPRT test.
+//! Nothing here is pruned or reduced yet. Each technique is added on its
+//! own, and kept only if it passes an SPRT test.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -266,6 +269,7 @@ impl<'a> Search<'a> {
         }
 
         let mut scores = order(position, &moves, hit.and_then(|hit| hit.best_move));
+        let pv_node = beta - alpha > 1;
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
@@ -274,7 +278,19 @@ impl<'a> Search<'a> {
             let mut child = position.clone();
             child.play(mv);
             self.keys.push(child.key());
-            let score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+            // Principal variation search: after the first move, a move only
+            // has to be shown no better than alpha, which a null window
+            // proves more cheaply. One that beats alpha at a node of the
+            // principal variation is searched again with the full window,
+            // for its exact score.
+            let mut score = if i == 0 {
+                -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha)
+            } else {
+                -self.negamax(&child, depth - 1, ply + 1, -alpha - 1, -alpha)
+            };
+            if i > 0 && pv_node && score > alpha && score < beta && !self.aborted {
+                score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+            }
             self.keys.pop();
             if self.aborted {
                 return 0;
