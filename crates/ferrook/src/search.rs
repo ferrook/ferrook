@@ -23,7 +23,7 @@
 //! on its own, kept only if it passes an SPRT test.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ferrook_core::{Move, MoveList, PieceKind, Position};
 
@@ -154,6 +154,8 @@ impl<'a> Search<'a> {
             .depth
             .unwrap_or(u32::MAX)
             .clamp(1, MAX_PLY as u32 - 1);
+        let mut last_end = Duration::ZERO;
+        let mut last_length = None;
         for depth in 1..=max_depth {
             self.seldepth = 0;
             let score = self.negamax(root, depth as i32, 0, -INFINITY, INFINITY);
@@ -176,10 +178,14 @@ impl<'a> Search<'a> {
             {
                 break;
             }
-            if let Some(budget) = self.budget
-                && self.start.elapsed() >= budget.soft
-            {
-                break;
+            if let Some(budget) = self.budget {
+                let elapsed = self.start.elapsed();
+                let length = elapsed.saturating_sub(last_end);
+                if !budget.starts_another(elapsed, length, last_length) {
+                    break;
+                }
+                last_end = elapsed;
+                last_length = Some(length);
             }
         }
         outcome.nodes = self.nodes;
