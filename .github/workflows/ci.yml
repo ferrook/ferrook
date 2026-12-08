@@ -55,6 +55,7 @@ jobs:
           - { platform: x86-64 Linux, os: ubuntu-24.04 }
           - { platform: arm64 Linux, os: ubuntu-24.04-arm }
           - { platform: arm64 macOS, os: macos-15 }
+          - { platform: x86-64 Windows, os: windows-2025 }
     steps:
       - uses: actions/checkout@v7
         with:
