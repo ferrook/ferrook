@@ -43,6 +43,8 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test the testing tools
+        run: python3 -m unittest discover -s tools -p 'test_*.py'
 
   test:
     name: Test (${{ matrix.platform }})
