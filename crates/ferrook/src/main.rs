@@ -15,6 +15,7 @@ mod bench;
 mod eval;
 mod perft;
 mod search;
+mod see;
 mod time;
 mod tt;
 mod uci;

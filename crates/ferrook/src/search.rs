@@ -10,11 +10,13 @@
 //! score falls inside (CPW, "Aspiration Windows").
 //!
 //! Moves are tried in this order: the transposition table's move, then
-//! captures by most valuable victim and least valuable attacker (CPW,
-//! "MVV-LVA"), then queen promotions, then the two latest quiet moves to cut
+//! captures that do not lose material by static exchange evaluation, by most
+//! valuable victim and least valuable attacker (CPW, "MVV-LVA"), then queen
+//! promotions, then the two latest quiet moves to cut
 //! off at the same ply (CPW, "Killer Heuristic"), then the other quiet moves
 //! by how often their from and to squares cut off elsewhere in the search
-//! (CPW, "History Heuristic"). Every move after the
+//! (CPW, "History Heuristic"), and last the captures that lose material.
+//! Every move after the
 //! first is searched with a null window first, and again with the full
 //! window only if it beats the best so far at a node of the principal
 //! variation (CPW, "Principal Variation Search"). Scores are fail-soft: a
@@ -45,6 +47,7 @@ use std::time::{Duration, Instant};
 use ferrook_core::{Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, evaluate, is_insufficient_material};
+use crate::see::see;
 use crate::time::{Budget, Limits};
 use crate::tt::{Bound, TranspositionTable};
 
@@ -715,9 +718,10 @@ fn update_history(entry: &mut Score, bonus: Score) {
     *entry += bonus - *entry * bonus.abs() / HISTORY_MAX;
 }
 
-/// A sorting score for each move: the table's move first, then captures by
-/// victim and attacker, then queen promotions, then the killer moves, then
-/// the rest by their history scores, `history[from][to]`.
+/// A sorting score for each move: the table's move first, then captures that
+/// do not lose material, by victim and attacker, then queen promotions, then
+/// the killer moves, then the rest by their history scores,
+/// `history[from][to]`, then the captures that lose material.
 fn order(
     position: &Position,
     moves: &MoveList,
@@ -740,7 +744,12 @@ fn order(
             let attacker = position
                 .piece_at(mv.from())
                 .map_or(PieceKind::Pawn, |piece| piece.kind());
-            100_000 + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
+            let order = 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()];
+            if see(position, mv) >= 0 {
+                100_000 + order
+            } else {
+                -100_000 + order
+            }
         } else if mv.promotion() == Some(PieceKind::Queen) {
             90_000
         } else if Some(mv) == killers[0] {
