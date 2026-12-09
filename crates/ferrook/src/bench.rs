@@ -20,8 +20,9 @@ use crate::search::Search;
 use crate::time::Limits;
 use crate::tt::TranspositionTable;
 
-/// The depth each position is searched to.
-pub const DEPTH: u32 = 6;
+/// The depth each position is searched to: deep enough that the parts of the
+/// search acting only far from the horizon count too.
+pub const DEPTH: u32 = 12;
 const HASH_MEGABYTES: usize = 16;
 
 /// Thirty-three positions. The first six are from the Chess Programming
@@ -29,7 +30,7 @@ const HASH_MEGABYTES: usize = 16;
 /// depth 6 from twelve evenly spaced openings of the UHO_Lichess_4852_v1
 /// book (CC0): the positions 16 and 48 plies later, so middlegames and
 /// endgames. `tests::print_bench_candidates` generated them on 7 December
-/// 2026. The last three cover what games rarely give a depth-6 search: a
+/// 2026. The last three cover what games rarely give the search: a
 /// checkmated root, a stalemated root, and a fifty-move counter that runs
 /// out four plies in.
 const POSITIONS: &[&str] = &[
