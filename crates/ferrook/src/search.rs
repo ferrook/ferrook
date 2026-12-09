@@ -40,7 +40,10 @@
 //! more material by static exchange evaluation than a margin growing with
 //! the depth (SEE pruning). Near
 //! the horizon, a node whose static evaluation beats beta by a wide enough
-//! margin fails high at once (CPW, "Reverse Futility Pruning").
+//! margin fails high at once (CPW, "Reverse Futility Pruning"). Both reverse
+//! futility and late-move pruning depend on whether the side to move is
+//! improving: whether its static evaluation has risen since its last move
+//! (CPW, "Improving").
 //!
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
@@ -110,6 +113,9 @@ pub struct Search<'a> {
     /// How well each quiet move, by side to move and its from and to
     /// squares, has done in this search: see [`update_history`].
     history: Box<[[[Score; 64]; 64]; 2]>,
+    /// Per ply of the current line, the static evaluation, or `None` in
+    /// check.
+    evals: [Option<Score>; MAX_PLY],
 }
 
 impl<'a> Search<'a> {
@@ -162,6 +168,7 @@ impl<'a> Search<'a> {
             pv_length: [0; MAX_PLY],
             killers: [[None; 2]; MAX_PLY],
             history: Box::new([[[0; 64]; 64]; 2]),
+            evals: [None; MAX_PLY],
         }
     }
 
@@ -336,17 +343,32 @@ impl<'a> Search<'a> {
 
         let pv_node = beta - alpha > 1;
         let in_check = position.in_check();
-        // The static evaluation, used only for pruning, and never in check,
-        // where it means little.
-        let static_eval = (!pv_node && !in_check).then(|| evaluate(position));
+        // The static evaluation, never taken in check, where it means
+        // little. It is kept per ply to tell whether the side to move is
+        // improving: whether it beats the evaluation two plies earlier, or
+        // four if the side was in check then (CPW, "Improving").
+        let eval_here = (!in_check).then(|| evaluate(position));
+        self.evals[ply] = eval_here;
+        let improving = eval_here.is_some_and(|eval| {
+            [2, 4]
+                .into_iter()
+                .find_map(|back| {
+                    ply.checked_sub(back)
+                        .and_then(|earlier| self.evals[earlier])
+                })
+                .is_some_and(|earlier| eval > earlier)
+        });
+        // Nodes on the principal variation are not pruned on it.
+        let static_eval = eval_here.filter(|_| !pv_node);
 
         // Reverse futility pruning: near the horizon, an evaluation that
         // beats beta by more than a margin growing with the depth is taken
-        // to hold, and the node fails high without a search.
+        // to hold, and the node fails high without a search. The margin is
+        // one ply smaller for a side that is improving.
         if let Some(eval) = static_eval
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
-            && eval - RFP_MARGIN * depth >= beta
+            && eval - RFP_MARGIN * (depth - i32::from(improving)) >= beta
         {
             return eval;
         }
@@ -402,7 +424,7 @@ impl<'a> Search<'a> {
                 && depth <= LMP_MAX_DEPTH
                 && best_score > -MATE_BOUND
                 && is_quiet(mv)
-                && quiets_tried.len() >= late_move_count(depth)
+                && quiets_tried.len() >= late_move_count(depth, improving)
             {
                 continue;
             }
@@ -751,9 +773,11 @@ fn see_pruning_margin(depth: i32, quiet: bool) -> Score {
 const LMP_MAX_DEPTH: i32 = 6;
 
 /// How many quiet moves are searched at `depth` before late-move pruning
-/// skips the rest: three plus the square of the depth.
-fn late_move_count(depth: i32) -> usize {
-    (3 + depth * depth) as usize
+/// skips the rest: three plus the square of the depth, or half as many when
+/// the side to move is not `improving`.
+fn late_move_count(depth: i32, improving: bool) -> usize {
+    let count = (3 + depth * depth) as usize;
+    if improving { count } else { count / 2 }
 }
 
 /// The greatest depth at which reverse futility pruning applies.
