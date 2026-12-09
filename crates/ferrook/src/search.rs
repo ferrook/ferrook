@@ -31,7 +31,10 @@
 //! search included: its evasions of check can repeat positions too.
 //!
 //! Quiet moves late in the order are searched less deep at first, and at
-//! full depth only if they beat alpha (CPW, "Late Move Reductions"). Near
+//! full depth only if they beat alpha (CPW, "Late Move Reductions"); near
+//! the horizon, those beyond a number growing with the depth are not
+//! searched at all (late-move pruning, CPW, "Futility Pruning", section "Move
+//! Count Based Pruning"). Near
 //! the horizon, a node whose static evaluation beats beta by a wide enough
 //! margin fails high at once (CPW, "Reverse Futility Pruning").
 //!
@@ -386,6 +389,19 @@ impl<'a> Search<'a> {
         let mut best_move = None;
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
+            // Late-move pruning: near the horizon, off the principal
+            // variation and out of check, once enough quiet moves have
+            // failed, the remaining ones are skipped. Only after a move that
+            // does not lose to mate, so that a way out is never cut.
+            if !pv_node
+                && !in_check
+                && depth <= LMP_MAX_DEPTH
+                && best_score > -MATE_BOUND
+                && is_quiet(mv)
+                && quiets_tried.len() >= late_move_count(depth)
+            {
+                continue;
+            }
             let mut child = position.clone();
             child.play(mv);
             self.keys.push(child.key());
@@ -675,6 +691,15 @@ fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let depth = LN_1024[depth.clamp(1, 63) as usize];
     let number = LN_1024[(index + 1).min(63)];
     ((1 << 19) + depth * number * 2 / 5) >> 20
+}
+
+/// The greatest depth at which late-move pruning applies.
+const LMP_MAX_DEPTH: i32 = 6;
+
+/// How many quiet moves are searched at `depth` before late-move pruning
+/// skips the rest: three plus the square of the depth.
+fn late_move_count(depth: i32) -> usize {
+    (3 + depth * depth) as usize
 }
 
 /// The greatest depth at which reverse futility pruning applies.
