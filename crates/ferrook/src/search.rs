@@ -36,7 +36,9 @@
 //! searched at all (late-move pruning, CPW, "Futility Pruning", section "Move
 //! Count Based Pruning"). Nor are quiet moves near the horizon, other than
 //! checks, when the static evaluation lies too far below alpha for one to
-//! make up the difference (CPW, "Futility Pruning"). Near
+//! make up the difference (CPW, "Futility Pruning"), nor moves that lose
+//! more material by static exchange evaluation than a margin growing with
+//! the depth (SEE pruning). Near
 //! the horizon, a node whose static evaluation beats beta by a wide enough
 //! margin fails high at once (CPW, "Reverse Futility Pruning").
 //!
@@ -419,6 +421,20 @@ impl<'a> Search<'a> {
             {
                 continue;
             }
+            // SEE pruning: near the horizon and out of check, a move that
+            // loses more material by static exchange evaluation than a
+            // margin growing with the depth is not searched, unless it gives
+            // check. Not at the root, and again only after a move that does
+            // not lose to mate.
+            if !root
+                && !in_check
+                && depth <= SEE_PRUNING_MAX_DEPTH
+                && best_score > -MATE_BOUND
+                && !child.in_check()
+                && see(position, mv) < see_pruning_margin(depth, is_quiet(mv))
+            {
+                continue;
+            }
             self.keys.push(child.key());
             // Principal variation search: after the first move, a move only
             // has to be shown no better than alpha, which a null window
@@ -715,6 +731,20 @@ const FUTILITY_MAX_DEPTH: i32 = 6;
 /// futility pruning to skip quiet moves: a base plus a margin per ply.
 fn futility_margin(depth: i32) -> Score {
     80 + 80 * depth
+}
+
+/// The greatest depth at which SEE pruning applies.
+const SEE_PRUNING_MAX_DEPTH: i32 = 8;
+
+/// The least static exchange value a move must have at `depth` to escape SEE
+/// pruning: a quiet move may lose 50 centipawns per ply of depth, a capture
+/// or promotion 25 per ply squared. Both values are first guesses, to tune.
+fn see_pruning_margin(depth: i32, quiet: bool) -> Score {
+    if quiet {
+        -50 * depth
+    } else {
+        -25 * depth * depth
+    }
 }
 
 /// The greatest depth at which late-move pruning applies.
