@@ -34,7 +34,9 @@
 //! full depth only if they beat alpha (CPW, "Late Move Reductions"); near
 //! the horizon, those beyond a number growing with the depth are not
 //! searched at all (late-move pruning, CPW, "Futility Pruning", section "Move
-//! Count Based Pruning"). Near
+//! Count Based Pruning"). Nor are quiet moves near the horizon, other than
+//! checks, when the static evaluation lies too far below alpha for one to
+//! make up the difference (CPW, "Futility Pruning"). Near
 //! the horizon, a node whose static evaluation beats beta by a wide enough
 //! margin fails high at once (CPW, "Reverse Futility Pruning").
 //!
@@ -404,6 +406,19 @@ impl<'a> Search<'a> {
             }
             let mut child = position.clone();
             child.play(mv);
+            // Futility pruning: near the horizon, a quiet move cannot lift a
+            // static evaluation this far below alpha above it, so it is not
+            // searched, unless it gives check. Again only after a move that
+            // does not lose to mate.
+            if let Some(eval) = static_eval
+                && depth <= FUTILITY_MAX_DEPTH
+                && best_score > -MATE_BOUND
+                && is_quiet(mv)
+                && eval + futility_margin(depth) <= alpha
+                && !child.in_check()
+            {
+                continue;
+            }
             self.keys.push(child.key());
             // Principal variation search: after the first move, a move only
             // has to be shown no better than alpha, which a null window
@@ -691,6 +706,15 @@ fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let depth = LN_1024[depth.clamp(1, 63) as usize];
     let number = LN_1024[(index + 1).min(63)];
     ((1 << 19) + depth * number * 2 / 5) >> 20
+}
+
+/// The greatest depth at which futility pruning applies.
+const FUTILITY_MAX_DEPTH: i32 = 6;
+
+/// How far below alpha the static evaluation must lie, at `depth`, for
+/// futility pruning to skip quiet moves: a base plus a margin per ply.
+fn futility_margin(depth: i32) -> Score {
+    80 + 80 * depth
 }
 
 /// The greatest depth at which late-move pruning applies.
