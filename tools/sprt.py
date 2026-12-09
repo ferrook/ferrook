@@ -38,9 +38,14 @@ import sys
 import time
 from pathlib import Path
 
+# Windows runs programs by their .exe name, and fastchess there adds the
+# suffix to an engine path that lacks it.
+EXE = ".exe" if os.name == "nt" else ""
+
 
 def main():
     args = parse_args()
+    prepare_platform()
     add_cargo_to_path()
     # fastchess runs in the results directory.
     args.fastchess = program(args.fastchess)
@@ -209,10 +214,23 @@ def claimed_bench(message):
     return int(claims[-1]) if claims else None
 
 
+def prepare_platform():
+    """On Windows, prints UTF-8 even into a pipe, as elsewhere, and keeps the
+    machine from sleeping while the run lasts: by default Windows sleeps after
+    some hours without input, which would stop a long test."""
+    if os.name != "nt":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+    import ctypes
+    es_continuous, es_system_required = 0x80000000, 0x00000001
+    ctypes.windll.kernel32.SetThreadExecutionState(es_continuous | es_system_required)
+
+
 def build(repo, sha, cache, rustflags):
     """Builds commit `sha` once per set of flags and returns the binary."""
     key = hashlib.sha256(f"{sha} {rustflags}".encode()).hexdigest()[:12]
-    binary = cache / f"ferrook-{sha[:12]}-{key}"
+    binary = cache / f"ferrook-{sha[:12]}-{key}{EXE}"
     if binary.exists():
         return binary
     # One worktree path for every build, so the shared target directory does
@@ -226,7 +244,7 @@ def build(repo, sha, cache, rustflags):
         print(f"building {sha[:12]} ...", flush=True)
         subprocess.run(["cargo", "build", "--quiet", "--release", "--locked", "-p", "ferrook"],
                        cwd=worktree, env=env, check=True)
-        built = cache / "target" / "release" / ("ferrook.exe" if os.name == "nt" else "ferrook")
+        built = cache / "target" / "release" / f"ferrook{EXE}"
         shutil.copy2(built, binary)
     finally:
         git("worktree", "remove", "--force", str(worktree), cwd=repo)
@@ -252,6 +270,9 @@ def parse_cores(text):
 
 def pick_idle_cores(count, avoid):
     """The `count` least busy cores outside `avoid`, from /proc/stat over 2 s."""
+    if not Path("/proc/stat").exists():
+        sys.exit("--idle-cores needs Linux's /proc/stat; give --cores instead")
+
     def snapshot():
         cores = {}
         with open("/proc/stat") as stat:

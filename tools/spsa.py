@@ -56,6 +56,7 @@ MAX_FAILURES = 10
 
 def main():
     args = parse_args()
+    sprt.prepare_platform()
     sprt.add_cargo_to_path()
     # fastchess runs in the run directory.
     fastchess = sprt.program(args.fastchess)
@@ -197,7 +198,7 @@ def parse_score(text):
 def build_tune(repo, sha, cache, rustflags):
     """Builds commit `sha` with the `tune` feature, once."""
     key = hashlib.sha256(f"{sha} {rustflags} --features tune".encode()).hexdigest()[:12]
-    binary = cache / f"ferrook-tune-{sha[:12]}-{key}"
+    binary = cache / f"ferrook-tune-{sha[:12]}-{key}{sprt.EXE}"
     if binary.exists():
         return binary
     worktree = cache / "worktree"
@@ -209,7 +210,7 @@ def build_tune(repo, sha, cache, rustflags):
         print(f"building {sha[:12]} with the tune feature ...", flush=True)
         subprocess.run(["cargo", "build", "--quiet", "--release", "--locked", "-p", "ferrook",
                         "--features", "tune"], cwd=worktree, env=env, check=True)
-        built = cache / "target-tune" / "release" / ("ferrook.exe" if os.name == "nt" else "ferrook")
+        built = cache / "target-tune" / "release" / f"ferrook{sprt.EXE}"
         binary.write_bytes(built.read_bytes())
         binary.chmod(0o755)
     finally:

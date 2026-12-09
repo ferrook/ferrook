@@ -99,7 +99,11 @@ class ReadsItsInputs(unittest.TestCase):
         self.assertEqual(sprt.program("fastchess"), "fastchess")
         self.assertEqual(sprt.program("tools/fastchess"),
                          str((Path.cwd() / "tools" / "fastchess").resolve()))
-        self.assertEqual(sprt.program("/opt/fastchess"), "/opt/fastchess")
+        # An absolute path stays as it is: /opt/fastchess on POSIX systems,
+        # C:\opt\fastchess on Windows, where /opt/fastchess is relative to
+        # the current drive.
+        absolute = str(Path(Path.cwd().anchor, "opt", "fastchess"))
+        self.assertEqual(sprt.program(absolute), absolute)
 
 
 if __name__ == "__main__":

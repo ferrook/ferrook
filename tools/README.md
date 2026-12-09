@@ -38,8 +38,10 @@ tools/sprt.py --base main --test my-change --book UHO_Lichess_4852_v1.epd \
     --idle-cores 32 --avoid 64-95,100 --workdir /data/ferrook-sprt
 ```
 
+`--idle-cores` reads Linux's `/proc/stat`. Elsewhere, name the cores with `--cores`, one game per core. On Windows, the scripts also keep the machine awake while they run.
+
 **Requirements:**
-- Python 3 with only its standard library (tested with 3.12 and 3.15), git, rustup and fastchess (tested with 1.8.3-alpha);
+- Python 3 with only its standard library (tested with 3.12, 3.13 and 3.15), git, rustup and fastchess (tested with 1.8.3-alpha), on Linux, macOS or Windows;
 - the book, unzipped. Check its SHA-384 against `books.json` in the books repository.
 
 ## `spsa.py`: tuning the search's parameters

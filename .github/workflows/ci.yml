@@ -45,8 +45,6 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, tune build
         run: cargo clippy -p ferrook --all-targets --locked --features tune -- -D warnings
-      - name: Test the testing tools
-        run: python3 -m unittest discover -s tools -p 'test_*.py'
 
   test:
     name: Test (${{ matrix.platform }})
@@ -66,6 +64,12 @@ jobs:
           persist-credentials: false
       - name: Install the pinned toolchain
         run: rustup toolchain install --no-self-update
+      # The testing tools run on each of these systems too.
+      - name: Test the testing tools
+        run: |
+          python=python3
+          if [[ $RUNNER_OS == Windows ]]; then python=python; fi
+          "$python" -m unittest discover -s tools -p 'test_*.py'
       - name: Test (debug)
         run: cargo test --workspace --locked
       # Release mode also runs the quick perft suite against the reference
