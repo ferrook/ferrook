@@ -29,7 +29,9 @@
 //! search included: its evasions of check can repeat positions too.
 //!
 //! Quiet moves late in the order are searched less deep at first, and at
-//! full depth only if they beat alpha (CPW, "Late Move Reductions").
+//! full depth only if they beat alpha (CPW, "Late Move Reductions"). Near
+//! the horizon, a node whose static evaluation beats beta by a wide enough
+//! margin fails high at once (CPW, "Reverse Futility Pruning").
 //!
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
@@ -323,17 +325,32 @@ impl<'a> Search<'a> {
         }
 
         let pv_node = beta - alpha > 1;
+        let in_check = position.in_check();
+        // The static evaluation, used only for pruning, and never in check,
+        // where it means little.
+        let static_eval = (!pv_node && !in_check).then(|| evaluate(position));
+
+        // Reverse futility pruning: near the horizon, an evaluation that
+        // beats beta by more than a margin growing with the depth is taken
+        // to hold, and the node fails high without a search.
+        if let Some(eval) = static_eval
+            && depth <= RFP_MAX_DEPTH
+            && beta.abs() < MATE_BOUND
+            && eval - RFP_MARGIN * depth >= beta
+        {
+            return eval;
+        }
+
         // Null-move pruning, never twice in a row, never in check, and only
         // with a knight, bishop, rook or queen to move: with pawns and king
         // alone, passing could be the best move (zugzwang) and the test would
         // mislead.
-        if !pv_node
+        if let Some(eval) = static_eval
             && depth >= NULL_MOVE_MIN_DEPTH
-            && !position.in_check()
             && self.null_barrier != self.keys.len() - 1
             && beta.abs() < MATE_BOUND
             && has_pieces(position)
-            && evaluate(position) >= beta
+            && eval >= beta
         {
             let mut child = position.clone();
             child.play_null();
@@ -361,7 +378,6 @@ impl<'a> Search<'a> {
             &self.history[side],
         );
         let mut quiets_tried = MoveList::new();
-        let in_check = position.in_check();
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = None;
@@ -649,6 +665,11 @@ fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let number = LN_1024[(index + 1).min(63)];
     ((1 << 19) + depth * number * 2 / 5) >> 20
 }
+
+/// The greatest depth at which reverse futility pruning applies.
+const RFP_MAX_DEPTH: i32 = 6;
+/// The margin of reverse futility pruning per ply of depth, in centipawns.
+const RFP_MARGIN: Score = 80;
 
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
