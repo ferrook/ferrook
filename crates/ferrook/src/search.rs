@@ -45,6 +45,9 @@
 //! improving: whether its static evaluation has risen since its last move
 //! (CPW, "Improving").
 //!
+//! A node without a move from the transposition table is searched one ply
+//! shallower (CPW, "Internal Iterative Reductions").
+//!
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
 //! score below beta in a reduced search, the node fails high at once (CPW,
@@ -277,7 +280,7 @@ impl<'a> Search<'a> {
     fn negamax(
         &mut self,
         position: &Position,
-        depth: i32,
+        mut depth: i32,
         ply: usize,
         mut alpha: Score,
         beta: Score,
@@ -401,11 +404,20 @@ impl<'a> Search<'a> {
             }
         }
 
+        // Internal iterative reduction: without a move from the table, the
+        // moves are searched in a poorer order, and the node is searched one
+        // ply shallower instead of first searching to find a good move
+        // (CPW, "Internal Iterative Reductions"). Not at the root.
+        let table_move = hit.and_then(|hit| hit.best_move);
+        if !root && depth >= IIR_MIN_DEPTH && table_move.is_none() {
+            depth -= 1;
+        }
+
         let side = position.side_to_move().index();
         let mut scores = order(
             position,
             &moves,
-            hit.and_then(|hit| hit.best_move),
+            table_move,
             self.killers[ply],
             &self.history[side],
         );
@@ -787,6 +799,10 @@ const RFP_MARGIN: Score = 80;
 
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
+
+/// The least depth at which a node without a move from the table is
+/// searched one ply shallower.
+const IIR_MIN_DEPTH: i32 = 4;
 
 /// How much shallower the search after a null move is than a normal one:
 /// more at greater depths (CPW, "Null Move Pruning", on adaptive
