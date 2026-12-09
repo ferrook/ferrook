@@ -470,7 +470,8 @@ impl<'a> Search<'a> {
     /// Searches captures and queen promotions until the position is quiet,
     /// or every move when in check, so that the evaluation is taken only in
     /// quiet positions. The side to move may also stand pat on the static
-    /// evaluation when not in check.
+    /// evaluation when not in check, and then skips captures that lose
+    /// material by static exchange evaluation.
     fn quiescence(
         &mut self,
         position: &Position,
@@ -521,6 +522,13 @@ impl<'a> Search<'a> {
         let mut scores = order(position, &moves, None, [None; 2], &EMPTY_HISTORY);
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
+            // Out of check, only captures and queen promotions are here, and
+            // the order gives negative scores to the captures that lose
+            // material, and puts them last. Such a capture is unlikely to
+            // raise the score above standing pat, so the search stops there.
+            if !in_check && scores[i] < 0 {
+                break;
+            }
             let mut child = position.clone();
             child.play(mv);
             self.keys.push(child.key());
