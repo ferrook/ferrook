@@ -47,6 +47,8 @@ tunables! {
     aspiration_window = "AspirationWindow": 20 in 5..=80;
     /// Reverse futility pruning's margin per ply of depth, in centipawns.
     rfp_margin = "RfpMargin": 80 in 20..=200;
+    /// Razoring's margin per ply of depth, in centipawns.
+    razor_margin = "RazorMargin": 200 in 50..=600;
     /// The constant term of the late-move reduction, in 1/1024 ply.
     lmr_base = "LmrBase": 512 in 0..=1536;
     /// The late-move reduction is ln(depth) * ln(move number) divided by

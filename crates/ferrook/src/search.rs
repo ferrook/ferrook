@@ -43,7 +43,8 @@
 //! margin fails high at once (CPW, "Reverse Futility Pruning"). Both reverse
 //! futility and late-move pruning depend on whether the side to move is
 //! improving: whether its static evaluation has risen since its last move
-//! (CPW, "Improving").
+//! (CPW, "Improving"). A node whose static evaluation lies far below alpha
+//! leaves the decision to the quiescence search (CPW, "Razoring").
 //!
 //! The static evaluation that pruning uses, and that the quiescence search
 //! stands pat on, is corrected by the average error the search has found in
@@ -406,6 +407,25 @@ impl<'a> Search<'a> {
             && eval - tune::rfp_margin() * (depth - i32::from(improving)) >= beta
         {
             return eval;
+        }
+
+        // Razoring: near the horizon, an evaluation this far below alpha is
+        // unlikely to be lifted by a quiet move, so the quiescence search
+        // decides, and if it fails low too, the node fails low with it (CPW,
+        // "Razoring").
+        if let Some(eval) = static_eval
+            && excluded.is_none()
+            && depth <= RAZOR_MAX_DEPTH
+            && alpha.abs() < MATE_BOUND
+            && eval + tune::razor_margin() * depth < alpha
+        {
+            let score = self.quiescence(position, ply, alpha, alpha + 1);
+            if self.aborted {
+                return 0;
+            }
+            if score <= alpha {
+                return score;
+            }
         }
 
         // Null-move pruning, never twice in a row, never in check, and only
@@ -977,6 +997,9 @@ fn late_move_count(depth: i32, improving: bool) -> usize {
 /// The greatest depth at which reverse futility pruning applies.
 const RFP_MAX_DEPTH: i32 = 6;
 
+/// The greatest depth at which razoring applies.
+const RAZOR_MAX_DEPTH: i32 = 3;
+
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
@@ -1155,9 +1178,11 @@ mod tests {
 
     #[test]
     fn finds_legals_mate_in_two() {
-        // 1. Bxf7+ Ke7 2. Nd5#.
+        // 1. Bxf7+ Ke7 2. Nd5#. At depth 4, razoring leaves the position
+        // after 1. Bxf7+ Ke7, a queen down, to the quiescence search, which
+        // does not see the quiet 2. Nd5#; one ply more finds it.
         let fen = "r2qkbnr/ppp2ppp/2np4/4N3/2B1P3/2N5/PPPP1PPP/R1BbK2R w KQkq - 0 6";
-        let outcome = search(fen, 4);
+        let outcome = search(fen, 5);
         assert_eq!(outcome.best_move.unwrap().to_string(), "c4f7");
         assert_eq!(uci_score(outcome.score), "mate 2");
     }
