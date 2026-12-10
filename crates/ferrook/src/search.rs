@@ -51,6 +51,9 @@
 //! it for the same pawn structure and side to move (CPW, "Static Evaluation
 //! Correction History").
 //!
+//! The histories, quiet and correction, carry over from one search to the
+//! next in the same game, and start empty in a new one: see [`Histories`].
+//!
 //! A node without a move from the transposition table is searched one ply
 //! shallower (CPW, "Internal Iterative Reductions"). Far from the horizon,
 //! the table's move is searched one ply deeper when a reduced search without
@@ -129,26 +132,66 @@ pub struct Search<'a> {
     pv_length: [usize; MAX_PLY],
     /// Per ply, the two latest quiet moves that caused a cutoff there.
     killers: [[Option<Move>; 2]; MAX_PLY],
-    /// How well each quiet move, by side to move and its from and to
-    /// squares, has done in this search: see [`update_history`].
-    history: Box<[[[Score; 64]; 64]; 2]>,
+    histories: &'a mut Histories,
     /// Per ply of the current line, the static evaluation, or `None` in
     /// check.
     evals: [Option<Score>; MAX_PLY],
     /// Per ply, the move a singular-extension search leaves out there.
     excluded: [Option<Move>; MAX_PLY],
+}
+
+/// What searches learn about moves and static evaluations, kept from one
+/// search to the next in the same game. Each search takes over the scores
+/// the last one left, as the transposition table's entries are; a new game
+/// starts from empty histories.
+pub struct Histories {
+    /// How well each quiet move, by side to move and its from and to
+    /// squares, has done: see [`update_history`].
+    quiet: Box<[[[Score; 64]; 64]; 2]>,
     /// Per side to move and pawn structure, the static evaluation's
     /// average error as the search has found it, in 1/256 centipawn: see
     /// [`Search::corrected_eval`].
     correction: Box<[[Score; CORRECTION_SIZE]]>,
 }
 
+impl Histories {
+    /// Empty histories, for a new game.
+    pub fn new() -> Histories {
+        Histories {
+            quiet: Box::new([[[0; 64]; 64]; 2]),
+            correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
+        }
+    }
+}
+
+impl Default for Histories {
+    fn default() -> Histories {
+        Histories::new()
+    }
+}
+
+#[cfg(test)]
+impl Histories {
+    /// Whether nothing has been learnt yet.
+    pub fn is_empty(&self) -> bool {
+        self.quiet
+            .iter()
+            .flatten()
+            .flatten()
+            .all(|&score| score == 0)
+            && self.correction.iter().flatten().all(|&score| score == 0)
+    }
+}
+
 impl<'a> Search<'a> {
-    /// A search of `root` within `limits`, whose clock started at `start`.
-    /// `history` holds the keys of the game's earlier positions, oldest
-    /// first, for spotting repetitions.
+    /// A search of `root` within `limits`, whose clock started at `start`,
+    /// that learns into `table` and `histories`. `history` holds the keys of
+    /// the game's earlier positions, oldest first, for spotting repetitions.
+    // One argument more than Clippy's default limit, all of them needed.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         table: &'a mut TranspositionTable,
+        histories: &'a mut Histories,
         stop: &'a AtomicBool,
         limits: &'a Limits,
         root: &Position,
@@ -193,10 +236,9 @@ impl<'a> Search<'a> {
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
             pv_length: [0; MAX_PLY],
             killers: [[None; 2]; MAX_PLY],
-            history: Box::new([[[0; 64]; 64]; 2]),
+            histories,
             evals: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
-            correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
         }
     }
 
@@ -566,7 +608,7 @@ impl<'a> Search<'a> {
             &moves,
             table_move,
             self.killers[ply],
-            &self.history[side],
+            &self.histories.quiet[side],
         );
         let mut quiets_tried = MoveList::new();
         let original_alpha = alpha;
@@ -676,7 +718,7 @@ impl<'a> Search<'a> {
                             // The cutoff move gains; the quiet moves tried
                             // before it, which did not cut off, lose.
                             let bonus = history_bonus(depth);
-                            let table = &mut self.history[side];
+                            let table = &mut self.histories.quiet[side];
                             update_history(&mut table[mv.from().index()][mv.to().index()], bonus);
                             for &tried in &quiets_tried {
                                 let entry = &mut table[tried.from().index()][tried.to().index()];
@@ -818,7 +860,8 @@ impl<'a> Search<'a> {
     /// its side to move and pawn structure (CPW, "Static Evaluation
     /// Correction History").
     fn corrected_eval(&self, position: &Position) -> Score {
-        let entry = self.correction[position.side_to_move().index()][pawn_index(position)];
+        let entry =
+            self.histories.correction[position.side_to_move().index()][pawn_index(position)];
         (evaluate(position) + entry / CORRECTION_GRAIN).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
@@ -828,7 +871,8 @@ impl<'a> Search<'a> {
     /// entry becomes a moving average of the static evaluation's error, in
     /// which deeper searches weigh more.
     fn update_correction(&mut self, position: &Position, error: Score, depth: i32) {
-        let entry = &mut self.correction[position.side_to_move().index()][pawn_index(position)];
+        let entry =
+            &mut self.histories.correction[position.side_to_move().index()][pawn_index(position)];
         let weight = (depth + 1).min(tune::correction_weight_max());
         let step = error.clamp(-CORRECTION_ERROR_LIMIT, CORRECTION_ERROR_LIMIT) * weight;
         *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
@@ -1158,6 +1202,7 @@ mod tests {
         };
         Search::new(
             &mut table,
+            &mut Histories::new(),
             &stop,
             &limits,
             &position,
@@ -1286,8 +1331,17 @@ mod tests {
         let limits = Limits::default();
         let quiescence = |table: &mut TranspositionTable, fen: &str| {
             let position = Position::from_fen(fen).unwrap();
-            let mut search =
-                Search::new(table, &stop, &limits, &position, &[], Instant::now(), false);
+            let mut histories = Histories::new();
+            let mut search = Search::new(
+                table,
+                &mut histories,
+                &stop,
+                &limits,
+                &position,
+                &[],
+                Instant::now(),
+                false,
+            );
             search.quiescence(&position, 1, -INFINITY, INFINITY)
         };
         // A queen up, but the clock has run out.
@@ -1391,6 +1445,7 @@ mod tests {
         };
         let outcome = Search::new(
             &mut table,
+            &mut Histories::new(),
             &stop,
             &deep,
             &position,
@@ -1407,6 +1462,7 @@ mod tests {
             };
             let outcome = Search::new(
                 &mut table,
+                &mut Histories::new(),
                 &stop,
                 &limits,
                 &position,
@@ -1428,10 +1484,12 @@ mod tests {
         // would say Black is a queen down.
         let position = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
         let mut table = TranspositionTable::new(1);
+        let mut histories = Histories::new();
         let stop = AtomicBool::new(false);
         let limits = Limits::default();
         let mut search = Search::new(
             &mut table,
+            &mut histories,
             &stop,
             &limits,
             &position,
@@ -1446,10 +1504,12 @@ mod tests {
     fn the_correction_history_learns_a_pawn_structures_error() {
         let start = Position::startpos();
         let mut table = TranspositionTable::new(1);
+        let mut histories = Histories::new();
         let stop = AtomicBool::new(false);
         let limits = Limits::default();
         let mut search = Search::new(
             &mut table,
+            &mut histories,
             &stop,
             &limits,
             &start,
@@ -1504,6 +1564,7 @@ mod tests {
         };
         let outcome = Search::new(
             &mut table,
+            &mut Histories::new(),
             &stop,
             &limits,
             &position,
@@ -1520,6 +1581,7 @@ mod tests {
         };
         let outcome = Search::new(
             &mut table,
+            &mut Histories::new(),
             &stop,
             &limits,
             &position,
@@ -1545,6 +1607,7 @@ mod tests {
         // the first move is played; either way the move is legal.
         let outcome = Search::new(
             &mut table,
+            &mut Histories::new(),
             &stop,
             &limits,
             &position,

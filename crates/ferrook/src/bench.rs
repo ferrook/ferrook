@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use ferrook_core::Position;
 
-use crate::search::Search;
+use crate::search::{Histories, Search};
 use crate::time::Limits;
 use crate::tt::TranspositionTable;
 
@@ -91,6 +91,7 @@ fn measure() -> (u64, u128) {
         table.clear();
         nodes += Search::new(
             &mut table,
+            &mut Histories::new(),
             &stop,
             &limits,
             &position,
@@ -145,6 +146,7 @@ mod tests {
             for ply in 1..=48 {
                 let outcome = Search::new(
                     &mut table,
+                    &mut Histories::new(),
                     &stop,
                     &limits,
                     &position,

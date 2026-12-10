@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use ferrook_core::Position;
 
-use crate::search::Search;
+use crate::search::{Histories, Search};
 use crate::time::{Limits, MOVE_OVERHEAD};
 use crate::tt::TranspositionTable;
 
@@ -70,11 +70,14 @@ struct Engine {
     history: Vec<u64>,
     /// `None` while a search has it.
     table: Option<TranspositionTable>,
+    /// What the game's searches have learnt about moves and evaluations;
+    /// `None` while a search has them.
+    histories: Option<Histories>,
     hash_megabytes: usize,
     /// Milliseconds kept back on every move: the Move Overhead option.
     move_overhead: u64,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<TranspositionTable>>,
+    worker: Option<JoinHandle<(TranspositionTable, Histories)>>,
 }
 
 impl Engine {
@@ -83,6 +86,7 @@ impl Engine {
             position: Position::startpos(),
             history: Vec::new(),
             table: Some(TranspositionTable::new(DEFAULT_HASH)),
+            histories: Some(Histories::new()),
             hash_megabytes: DEFAULT_HASH,
             move_overhead: MOVE_OVERHEAD,
             stop: Arc::new(AtomicBool::new(false)),
@@ -104,6 +108,7 @@ impl Engine {
             "ucinewgame" => {
                 self.stop_search();
                 self.table_mut().clear();
+                self.histories = Some(Histories::new());
             }
             "position" => {
                 self.stop_search();
@@ -140,11 +145,17 @@ impl Engine {
             self.stop.store(true, Ordering::Relaxed);
             // Wake a search that is holding its bestmove back.
             worker.thread().unpark();
-            let table = worker.join().unwrap_or_else(|_| {
-                println!("info string the search thread failed; the hash table was reset");
-                TranspositionTable::new(self.hash_megabytes)
+            let (table, histories) = worker.join().unwrap_or_else(|_| {
+                println!(
+                    "info string the search thread failed; the hash table and histories were reset"
+                );
+                (
+                    TranspositionTable::new(self.hash_megabytes),
+                    Histories::new(),
+                )
             });
             self.table = Some(table);
+            self.histories = Some(histories);
         }
     }
 
@@ -191,14 +202,24 @@ impl Engine {
             .table
             .take()
             .unwrap_or_else(|| TranspositionTable::new(self.hash_megabytes));
+        let histories = self.histories.take().unwrap_or_default();
         self.stop.store(false, Ordering::Relaxed);
         let stop = Arc::clone(&self.stop);
         let position = self.position.clone();
         let history = self.history.clone();
         self.worker = Some(thread::spawn(move || {
-            let mut table = table;
-            let outcome = Search::new(&mut table, &stop, &limits, &position, &history, start, true)
-                .run(&position);
+            let (mut table, mut histories) = (table, histories);
+            let outcome = Search::new(
+                &mut table,
+                &mut histories,
+                &stop,
+                &limits,
+                &position,
+                &history,
+                start,
+                true,
+            )
+            .run(&position);
             if limits.infinite || limits.ponder {
                 // No bestmove before stop in these modes. Spurious wake-ups
                 // just go around the loop.
@@ -210,7 +231,7 @@ impl Engine {
                 Some(mv) => println!("bestmove {mv}"),
                 None => println!("bestmove 0000"),
             }
-            table
+            (table, histories)
         }));
     }
 
@@ -393,6 +414,23 @@ mod tests {
                 .collect::<Vec<_>>(),
         );
         assert_eq!(engine.position.to_fen(), "8/8/8/8/8/8/8/1K5k b - - 1 1");
+    }
+
+    #[test]
+    fn histories_last_until_a_new_game() {
+        let mut engine = Engine::new();
+        engine.handle("go depth 5");
+        while !engine.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+            thread::yield_now();
+        }
+        engine.stop_search();
+        let learnt = |engine: &Engine| !engine.histories.as_ref().unwrap().is_empty();
+        assert!(learnt(&engine));
+        // The next move of the game keeps them; a new game starts afresh.
+        engine.handle("position startpos moves e2e4");
+        assert!(learnt(&engine));
+        engine.handle("ucinewgame");
+        assert!(!learnt(&engine));
     }
 
     #[test]
