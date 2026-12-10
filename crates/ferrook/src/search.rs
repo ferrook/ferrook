@@ -57,6 +57,9 @@
 //! when that search instead shows another move reaching beta, the node fails
 //! high at once (CPW, "Multi-Cut").
 //!
+//! Off the principal variation, a capture that a reduced search shows
+//! beating beta by a margin makes the node fail high (CPW, "ProbCut").
+//!
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
 //! score below beta in a reduced search, the node fails high at once (CPW,
@@ -433,11 +436,63 @@ impl<'a> Search<'a> {
             }
         }
 
+        let table_move = hit.and_then(|hit| hit.best_move);
+
+        // ProbCut: off the principal variation, a capture that wins enough
+        // material to lift the evaluation past a raised beta, and that a
+        // quiescence search and then a search four plies shallower confirm
+        // against that raised beta, makes the node fail high (CPW,
+        // "ProbCut", after Buro, here with captures only). Skipped when the
+        // table already shows the node short of the raised beta.
+        if let Some(eval) = static_eval
+            && excluded.is_none()
+            && depth >= PROBCUT_MIN_DEPTH
+            && beta.abs() < MATE_BOUND
+        {
+            let raised = beta + PROBCUT_MARGIN;
+            let short = hit.is_some_and(|hit| {
+                i32::from(hit.depth) >= depth - PROBCUT_REDUCTION
+                    && hit.score < raised
+                    && hit.bound != Bound::Lower
+            });
+            if !short {
+                let mut captures = MoveList::new();
+                for &mv in &moves {
+                    if (mv.is_capture() || mv.promotion() == Some(PieceKind::Queen))
+                        && see(position, mv) >= raised - eval
+                    {
+                        captures.push(mv);
+                    }
+                }
+                let mut scores = order(position, &captures, table_move, [None; 2], &EMPTY_HISTORY);
+                for i in 0..captures.len() {
+                    let mv = pick(&mut captures, &mut scores, i);
+                    let mut child = position.clone();
+                    child.play(mv);
+                    self.keys.push(child.key());
+                    let mut score = -self.quiescence(&child, ply + 1, -raised, -raised + 1);
+                    if score >= raised && !self.aborted {
+                        let reduced = depth - 1 - PROBCUT_REDUCTION;
+                        score = -self.negamax(&child, reduced, ply + 1, -raised, -raised + 1);
+                    }
+                    self.keys.pop();
+                    if self.aborted {
+                        return 0;
+                    }
+                    if score >= raised {
+                        let stored = (depth - PROBCUT_REDUCTION) as u8;
+                        self.table
+                            .store(key, Some(mv), score, stored, Bound::Lower, ply);
+                        return score;
+                    }
+                }
+            }
+        }
+
         // Internal iterative reduction: without a move from the table, the
         // moves are searched in a poorer order, and the node is searched one
         // ply shallower instead of first searching to find a good move
         // (CPW, "Internal Iterative Reductions"). Not at the root.
-        let table_move = hit.and_then(|hit| hit.best_move);
         if !root && depth >= IIR_MIN_DEPTH && table_move.is_none() {
             depth -= 1;
         }
@@ -955,6 +1010,14 @@ fn pawn_index(position: &Position) -> usize {
     (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
 }
 
+/// The least depth at which ProbCut is tried.
+const PROBCUT_MIN_DEPTH: i32 = 5;
+/// How far above beta ProbCut's raised beta lies, in centipawns.
+const PROBCUT_MARGIN: Score = 200;
+/// How many plies shallower than a normal child ProbCut's confirming search
+/// is.
+const PROBCUT_REDUCTION: i32 = 3;
+
 /// The least depth at which the table's move may get a singular extension.
 const SE_MIN_DEPTH: i32 = 8;
 /// How far below the table's score, per ply of depth, the singular
@@ -989,8 +1052,8 @@ fn is_quiet(mv: Move) -> bool {
 /// The largest magnitude a history score reaches.
 const HISTORY_MAX: Score = 16_384;
 
-/// A history table with nothing in it, for the quiescence search, which
-/// orders no quiet moves.
+/// A history table with nothing in it, for the quiescence search and
+/// ProbCut, which order no quiet moves.
 static EMPTY_HISTORY: [[Score; 64]; 64] = [[0; 64]; 64];
 
 /// The change to a move's history score after a cutoff at `depth`: deeper
