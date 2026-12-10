@@ -70,6 +70,8 @@ tunables! {
     /// A capture may lose this many centipawns per ply of depth squared by
     /// static exchange evaluation before SEE pruning skips it.
     see_capture_margin = "SeeCaptureMargin": 25 in 5..=100;
+    /// The history bonus of a cutoff per ply of depth.
+    history_bonus_per_ply = "HistoryBonusPerPly": 160 in 16..=640;
     /// The largest history bonus of a cutoff.
     history_bonus_max = "HistoryBonusMax": 1200 in 200..=4000;
     /// The largest weight, in 1/256, with which a search's result moves the

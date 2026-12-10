@@ -1112,9 +1112,9 @@ const HISTORY_MAX: Score = 16_384;
 static EMPTY_HISTORY: [[Score; 64]; 64] = [[0; 64]; 64];
 
 /// The change to a move's history score after a cutoff at `depth`: deeper
-/// cutoffs say more.
+/// cutoffs say more, in proportion to the depth up to a cap.
 fn history_bonus(depth: i32) -> Score {
-    (depth * depth).min(tune::history_bonus_max())
+    (tune::history_bonus_per_ply() * depth).min(tune::history_bonus_max())
 }
 
 /// Adds `bonus` (or a malus, if negative) to a history score, scaled down
