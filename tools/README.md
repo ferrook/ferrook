@@ -42,6 +42,30 @@ tools/sprt.py --base main --test my-change --book UHO_Lichess_4852_v1.epd \
 - Python 3 with only its standard library (tested with 3.12 and 3.15), git, rustup and fastchess (tested with 1.8.3-alpha);
 - the book, unzipped. Check its SHA-384 against `books.json` in the books repository.
 
+## `spsa.py`: tuning the search's parameters
+
+`spsa.py` tunes numeric parameters of the search by simultaneous perturbation stochastic approximation (SPSA; Spall 1992, IEEE Transactions on Automatic Control; CPW, "SPSA"), in the form OpenBench's tuner uses. It builds one engine with the `tune` feature, which makes every parameter in `crates/ferrook/src/tune.rs` a UCI option, and plays it against itself:
+
+1. Each iteration gives every parameter a random sign. One engine plays with every value moved by +c in its sign's direction, the other by −c. Integer values are rounded up or down at random, so that their mean stays where it was.
+2. After a batch of game pairs (8 by default), every value moves by r · c · (wins − losses) · sign, counting the first engine's wins and losses.
+3. c shrinks with the iteration k as k^−0.101, and the step a = r · c² as (A + k)^−0.602, with A a tenth of the iterations (Spall's exponents). Each parameter's c and r are set so that they end at its c_end and r_end.
+
+The parameter file takes one line per parameter, as OpenBench does:
+
+```
+# name, int, start, min, max, c_end, r_end
+RfpMargin, int, 80, 20, 200, 8, 0.002
+```
+
+```
+tools/spsa.py --commit my-branch --params tune.txt --book UHO_Lichess_4852_v1.epd \
+    --iterations 2000 --idle-cores 64 --batch-cores 8
+```
+
+Batches run side by side, one per group of `--batch-cores` cores. Each starts from the values current when it starts, and its result is applied when it ends, so no batch waits for another. The run directory, under `<workdir>/spsa/`, holds `state.json`, rewritten after each batch (`--resume` continues from it), and `log.csv`, the values after each batch. The tuner prints the final values in the parameter file's format.
+
+A tuned value is only a candidate: it is kept if an SPRT of the tuned engine against the untuned one passes. The `tune` build with every option at its default searches as the normal build does; CI checks that their bench counts agree.
+
 ## Checking the pipeline itself
 
 Before relying on it, the pipeline was run on questions whose answers are known. Every run used one build of the same commit on both sides, so the only difference was the one put there on purpose.

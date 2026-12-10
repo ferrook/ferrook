@@ -12,6 +12,7 @@ interim report before the final one. Run with
 """
 
 import unittest
+from pathlib import Path
 
 import sprt
 
@@ -91,6 +92,14 @@ class ReadsItsInputs(unittest.TestCase):
         self.assertEqual(sprt.claimed_bench("Bench: 1\nfixup\n\nBench: 2"), 2)
         self.assertIsNone(sprt.claimed_bench("Subject\n\nNo count here."))
         self.assertIsNone(sprt.claimed_bench("Bench: 12 nodes"))
+
+    def test_program_paths(self):
+        # fastchess runs in another directory, so a relative path must not
+        # stay relative; a bare name is for the PATH to find.
+        self.assertEqual(sprt.program("fastchess"), "fastchess")
+        self.assertEqual(sprt.program("tools/fastchess"),
+                         str((Path.cwd() / "tools" / "fastchess").resolve()))
+        self.assertEqual(sprt.program("/opt/fastchess"), "/opt/fastchess")
 
 
 if __name__ == "__main__":

@@ -41,10 +41,9 @@ from pathlib import Path
 
 def main():
     args = parse_args()
-    # rustup's directory is often missing from non-interactive shells.
-    cargo_bin = Path.home() / ".cargo" / "bin"
-    if cargo_bin.is_dir() and str(cargo_bin) not in os.environ.get("PATH", "").split(os.pathsep):
-        os.environ["PATH"] = f"{cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+    add_cargo_to_path()
+    # fastchess runs in the results directory.
+    args.fastchess = program(args.fastchess)
     work = Path(args.workdir).expanduser().resolve()
     if args.resume:
         results = Path(args.resume).resolve()
@@ -173,6 +172,22 @@ def parse_args():
     if not args.resume and not (args.base and args.test and args.book):
         parser.error("--base, --test and --book are required, unless resuming")
     return args
+
+
+def add_cargo_to_path():
+    """Puts rustup's directory on the PATH: it is often missing from
+    non-interactive shells."""
+    cargo_bin = Path.home() / ".cargo" / "bin"
+    if cargo_bin.is_dir() and str(cargo_bin) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = f"{cargo_bin}{os.pathsep}{os.environ.get('PATH', '')}"
+
+
+def program(path):
+    """`path` made absolute when it names a program by a relative path, so
+    that it still works from another directory; a bare name is left for the
+    PATH to find."""
+    separators = {os.sep, os.altsep} - {None}
+    return str(Path(path).resolve()) if any(s in path for s in separators) else path
 
 
 def git(*args, cwd):

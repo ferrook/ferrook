@@ -18,6 +18,7 @@ mod search;
 mod see;
 mod time;
 mod tt;
+mod tune;
 mod uci;
 
 use std::process::ExitCode;

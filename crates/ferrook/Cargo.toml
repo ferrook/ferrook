@@ -11,5 +11,9 @@ repository.workspace = true
 [dependencies]
 ferrook-core.workspace = true
 
+[features]
+# Makes the search's parameters UCI options, for tools/spsa.py.
+tune = []
+
 [lints]
 workspace = true

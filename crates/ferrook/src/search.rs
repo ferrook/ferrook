@@ -75,6 +75,7 @@ use crate::eval::{Score, evaluate, is_insufficient_material};
 use crate::see::see;
 use crate::time::{Budget, Limits};
 use crate::tt::{Bound, TranspositionTable};
+use crate::tune;
 
 /// The deepest ply the search reaches, quiescence included.
 pub const MAX_PLY: usize = 128;
@@ -281,7 +282,7 @@ impl<'a> Search<'a> {
         if depth < ASPIRATION_MIN_DEPTH || guess.abs() >= MATE_BOUND {
             return self.negamax(root, depth, 0, -INFINITY, INFINITY);
         }
-        let mut delta = ASPIRATION_WINDOW;
+        let mut delta = tune::aspiration_window();
         let mut alpha = (guess - delta).max(-INFINITY);
         let mut beta = (guess + delta).min(INFINITY);
         loop {
@@ -402,7 +403,7 @@ impl<'a> Search<'a> {
             && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
-            && eval - RFP_MARGIN * (depth - i32::from(improving)) >= beta
+            && eval - tune::rfp_margin() * (depth - i32::from(improving)) >= beta
         {
             return eval;
         }
@@ -449,7 +450,7 @@ impl<'a> Search<'a> {
             && depth >= PROBCUT_MIN_DEPTH
             && beta.abs() < MATE_BOUND
         {
-            let raised = beta + PROBCUT_MARGIN;
+            let raised = beta + tune::probcut_margin();
             let short = hit.is_some_and(|hit| {
                 i32::from(hit.depth) >= depth - PROBCUT_REDUCTION
                     && hit.score < raised
@@ -517,7 +518,7 @@ impl<'a> Search<'a> {
             && hit.score.abs() < MATE_BOUND
             && moves.contains(&table_move)
         {
-            let singular_beta = hit.score - SE_MARGIN * depth;
+            let singular_beta = hit.score - tune::se_margin() * depth;
             self.excluded[ply] = Some(table_move);
             let score = self.negamax(
                 position,
@@ -622,7 +623,7 @@ impl<'a> Search<'a> {
                 {
                     let reduction = late_move_reduction(depth, i) - i32::from(pv_node)
                         + i32::from(!improving)
-                        - scores[i] / LMR_HISTORY_DIVISOR;
+                        - scores[i] / tune::lmr_history_divisor();
                     reduction.clamp(0, depth - 2)
                 } else {
                     0
@@ -808,7 +809,7 @@ impl<'a> Search<'a> {
     /// which deeper searches weigh more.
     fn update_correction(&mut self, position: &Position, error: Score, depth: i32) {
         let entry = &mut self.correction[position.side_to_move().index()][pawn_index(position)];
-        let weight = (depth + 1).min(CORRECTION_MAX_WEIGHT);
+        let weight = (depth + 1).min(tune::correction_weight_max());
         let step = error.clamp(-CORRECTION_ERROR_LIMIT, CORRECTION_ERROR_LIMIT) * weight;
         *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
     }
@@ -913,16 +914,11 @@ pub fn uci_score(score: Score) -> String {
 
 /// The least depth searched with an aspiration window.
 const ASPIRATION_MIN_DEPTH: i32 = 4;
-/// Half the width of the first aspiration window, in centipawns.
-const ASPIRATION_WINDOW: Score = 20;
 
 /// The least depth at which late moves are reduced.
 const LMR_MIN_DEPTH: i32 = 3;
 /// The index, counting from 0, of the first move that may be reduced.
 const LMR_MIN_INDEX: usize = 3;
-/// A quiet move is reduced one ply less for each this much of its ordering
-/// score, its history, and one more for each this much below zero.
-const LMR_HISTORY_DIVISOR: Score = 8_192;
 
 /// round(1024 · ln n) for n below 64, written out so that reductions come
 /// out the same on every machine, whatever its maths library.
@@ -934,12 +930,14 @@ const LN_1024: [i32; 64] = [
 ];
 
 /// The reduction of the move at `index` (from 0) at `depth`, before
-/// adjustments: 0.5 + ln(depth) · ln(index + 1) / 2.5, rounded down. It grows
-/// slowly with both, so that a late move at a deep node loses a few plies.
+/// adjustments: 0.5 + ln(depth) · ln(index + 1) / 2.5 with the default
+/// parameters, rounded down. It grows slowly with both, so that a late move
+/// at a deep node loses a few plies.
 fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let depth = LN_1024[depth.clamp(1, 63) as usize];
     let number = LN_1024[(index + 1).min(63)];
-    ((1 << 19) + depth * number * 2 / 5) >> 20
+    // At most 4243 * 4243 * 100 < 2^31.
+    (tune::lmr_base() * 1024 + depth * number * 100 / tune::lmr_divisor()) >> 20
 }
 
 /// The greatest depth at which futility pruning applies.
@@ -948,20 +946,20 @@ const FUTILITY_MAX_DEPTH: i32 = 6;
 /// How far below alpha the static evaluation must lie, at `depth`, for
 /// futility pruning to skip quiet moves: a base plus a margin per ply.
 fn futility_margin(depth: i32) -> Score {
-    80 + 80 * depth
+    tune::futility_base() + tune::futility_per_depth() * depth
 }
 
 /// The greatest depth at which SEE pruning applies.
 const SEE_PRUNING_MAX_DEPTH: i32 = 8;
 
 /// The least static exchange value a move must have at `depth` to escape SEE
-/// pruning: a quiet move may lose 50 centipawns per ply of depth, a capture
-/// or promotion 25 per ply squared. Both values are first guesses, to tune.
+/// pruning: a quiet move may lose some centipawns per ply of depth, a
+/// capture or promotion some per ply squared.
 fn see_pruning_margin(depth: i32, quiet: bool) -> Score {
     if quiet {
-        -50 * depth
+        -tune::see_quiet_margin() * depth
     } else {
-        -25 * depth * depth
+        -tune::see_capture_margin() * depth * depth
     }
 }
 
@@ -972,14 +970,12 @@ const LMP_MAX_DEPTH: i32 = 6;
 /// skips the rest: three plus the square of the depth, or half as many when
 /// the side to move is not `improving`.
 fn late_move_count(depth: i32, improving: bool) -> usize {
-    let count = (3 + depth * depth) as usize;
+    let count = (tune::lmp_base() + depth * depth) as usize;
     if improving { count } else { count / 2 }
 }
 
 /// The greatest depth at which reverse futility pruning applies.
 const RFP_MAX_DEPTH: i32 = 6;
-/// The margin of reverse futility pruning per ply of depth, in centipawns.
-const RFP_MARGIN: Score = 80;
 
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
@@ -989,9 +985,6 @@ const NULL_MOVE_MIN_DEPTH: i32 = 3;
 const CORRECTION_SIZE: usize = 16_384;
 /// Corrections are kept in 1/256 of a centipawn.
 const CORRECTION_GRAIN: Score = 256;
-/// A search to depth `d` moves a correction `min(d + 1, 16) / 256` of the
-/// way towards the error it found.
-const CORRECTION_MAX_WEIGHT: Score = 16;
 /// Errors beyond 256 centipawns count as 256: they come from tactics more
 /// than from the pawn structure.
 const CORRECTION_ERROR_LIMIT: Score = 256;
@@ -1012,17 +1005,12 @@ fn pawn_index(position: &Position) -> usize {
 
 /// The least depth at which ProbCut is tried.
 const PROBCUT_MIN_DEPTH: i32 = 5;
-/// How far above beta ProbCut's raised beta lies, in centipawns.
-const PROBCUT_MARGIN: Score = 200;
 /// How many plies shallower than a normal child ProbCut's confirming search
 /// is.
 const PROBCUT_REDUCTION: i32 = 3;
 
 /// The least depth at which the table's move may get a singular extension.
 const SE_MIN_DEPTH: i32 = 8;
-/// How far below the table's score, per ply of depth, the singular
-/// extension's window lies, in centipawns.
-const SE_MARGIN: Score = 4;
 
 /// The least depth at which a node without a move from the table is
 /// searched one ply shallower.
@@ -1059,7 +1047,7 @@ static EMPTY_HISTORY: [[Score; 64]; 64] = [[0; 64]; 64];
 /// The change to a move's history score after a cutoff at `depth`: deeper
 /// cutoffs say more.
 fn history_bonus(depth: i32) -> Score {
-    (depth * depth).min(1_200)
+    (depth * depth).min(tune::history_bonus_max())
 }
 
 /// Adds `bonus` (or a malus, if negative) to a history score, scaled down

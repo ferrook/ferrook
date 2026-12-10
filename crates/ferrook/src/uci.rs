@@ -247,6 +247,8 @@ impl Engine {
                     println!("info string Ferrook searches with one thread for now");
                 }
             }
+            #[cfg(feature = "tune")]
+            other if crate::tune::set(other, &value) => {}
             _ => println!("info string ignoring the unknown option {name}"),
         }
     }
@@ -260,6 +262,10 @@ fn identify() {
     println!(
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
+    #[cfg(feature = "tune")]
+    for &(name, default, min, max) in crate::tune::OPTIONS {
+        println!("option name {name} type spin default {default} min {min} max {max}");
+    }
     println!("uciok");
 }
 
