@@ -1038,9 +1038,9 @@ const LN_1024: [i32; 64] = [
 ];
 
 /// The reduction of the move at `index` (from 0) at `depth`, before
-/// adjustments: 0.5 + ln(depth) · ln(index + 1) / 2.5 with the default
-/// parameters, rounded down. It grows slowly with both, so that a late move
-/// at a deep node loses a few plies.
+/// adjustments: `lmr_base` / 1024 + ln(depth) · ln(index + 1) · 100 /
+/// `lmr_divisor`, rounded down. It grows slowly with both, so that a late
+/// move at a deep node loses a few plies.
 fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let depth = LN_1024[depth.clamp(1, 63) as usize];
     let number = LN_1024[(index + 1).min(63)];
@@ -1352,9 +1352,17 @@ mod tests {
                 "{n}"
             );
         }
-        assert_eq!(late_move_reduction(3, 3), 1);
-        assert_eq!(late_move_reduction(10, 19), 3);
-        assert_eq!(late_move_reduction(63, 200), 7);
+        // The reduction follows its formula, up to the rounding of the table.
+        for (depth, index) in [(3, 3), (10, 19), (63, 200)] {
+            let exact = f64::from(tune::lmr_base()) / 1024.0
+                + f64::from(depth).ln() * ((index + 1).min(63) as f64).ln() * 100.0
+                    / f64::from(tune::lmr_divisor());
+            let reduction = f64::from(late_move_reduction(depth, index));
+            assert!(
+                reduction <= exact + 0.01 && exact < reduction + 1.01,
+                "{depth} {index}"
+            );
+        }
     }
 
     #[test]
