@@ -14,8 +14,10 @@
 //! valuable victim and least valuable attacker (CPW, "MVV-LVA"), then queen
 //! promotions, then the two latest quiet moves to cut
 //! off at the same ply (CPW, "Killer Heuristic"), then the other quiet moves
-//! by how often their from and to squares cut off elsewhere in the search
-//! (CPW, "History Heuristic"), and last the captures that lose material.
+//! by how often their from and to squares cut off elsewhere in the search,
+//! and how often their piece and destination did right after each of the
+//! last two moves (CPW, "History Heuristic", sections "History Heuristic"
+//! and "Continuation History"), and last the captures that lose material.
 //! Every move after the
 //! first is searched with a null window first, and again with the full
 //! window only if it beats the best so far at a node of the principal
@@ -51,8 +53,9 @@
 //! it for the same pawn structure and side to move (CPW, "Static Evaluation
 //! Correction History").
 //!
-//! The histories, quiet and correction, carry over from one search to the
-//! next in the same game, and start empty in a new one: see [`Histories`].
+//! The histories, quiet, continuation and correction, carry over from one
+//! search to the next in the same game, and start empty in a new one: see
+//! [`Histories`].
 //!
 //! A node without a move from the transposition table is searched one ply
 //! shallower (CPW, "Internal Iterative Reductions"). Far from the horizon,
@@ -138,6 +141,9 @@ pub struct Search<'a> {
     evals: [Option<Score>; MAX_PLY],
     /// Per ply, the move a singular-extension search leaves out there.
     excluded: [Option<Move>; MAX_PLY],
+    /// Per ply, the piece and destination of the move being searched from
+    /// there, or `None` for a null move.
+    played: [Option<(usize, usize)>; MAX_PLY],
 }
 
 /// What searches learn about moves and static evaluations, kept from one
@@ -148,6 +154,10 @@ pub struct Histories {
     /// How well each quiet move, by side to move and its from and to
     /// squares, has done: see [`update_history`].
     quiet: Box<[[[Score; 64]; 64]; 2]>,
+    /// How well each quiet move, by its piece and destination, has done
+    /// right after an earlier move, by that move's piece and destination:
+    /// see [`continuation_index`].
+    continuation: Box<[Score]>,
     /// Per side to move and pawn structure, the static evaluation's
     /// average error as the search has found it, in 1/256 centipawn: see
     /// [`Search::corrected_eval`].
@@ -159,6 +169,7 @@ impl Histories {
     pub fn new() -> Histories {
         Histories {
             quiet: Box::new([[[0; 64]; 64]; 2]),
+            continuation: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
             correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
         }
     }
@@ -179,6 +190,7 @@ impl Histories {
             .flatten()
             .flatten()
             .all(|&score| score == 0)
+            && self.continuation.iter().all(|&score| score == 0)
             && self.correction.iter().flatten().all(|&score| score == 0)
     }
 }
@@ -239,6 +251,7 @@ impl<'a> Search<'a> {
             histories,
             evals: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
+            played: [None; MAX_PLY],
         }
     }
 
@@ -484,6 +497,7 @@ impl<'a> Search<'a> {
         {
             let mut child = position.clone();
             child.play_null();
+            self.played[ply] = None;
             self.keys.push(child.key());
             let barrier = std::mem::replace(&mut self.null_barrier, self.keys.len() - 1);
             let reduced = depth - 1 - null_move_reduction(depth);
@@ -527,11 +541,12 @@ impl<'a> Search<'a> {
                         captures.push(mv);
                     }
                 }
-                let mut scores = order(position, &captures, table_move, [None; 2], &EMPTY_HISTORY);
+                let mut scores = order(position, &captures, table_move, [None; 2], |_| 0);
                 for i in 0..captures.len() {
                     let mv = pick(&mut captures, &mut scores, i);
                     let mut child = position.clone();
                     child.play(mv);
+                    self.played[ply] = Some(piece_and_destination(position, mv));
                     self.keys.push(child.key());
                     let mut score = -self.quiescence(&child, ply + 1, -raised, -raised + 1);
                     if score >= raised && !self.aborted {
@@ -602,14 +617,9 @@ impl<'a> Search<'a> {
             }
         }
 
-        let side = position.side_to_move().index();
-        let mut scores = order(
-            position,
-            &moves,
-            table_move,
-            self.killers[ply],
-            &self.histories.quiet[side],
-        );
+        let mut scores = order(position, &moves, table_move, self.killers[ply], |mv| {
+            self.quiet_score(position, mv, ply)
+        });
         let mut quiets_tried = MoveList::new();
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
@@ -662,6 +672,7 @@ impl<'a> Search<'a> {
             {
                 continue;
             }
+            self.played[ply] = Some(piece_and_destination(position, mv));
             self.keys.push(child.key());
             // Principal variation search: after the first move, a move only
             // has to be shown no better than alpha, which a null window
@@ -718,11 +729,9 @@ impl<'a> Search<'a> {
                             // The cutoff move gains; the quiet moves tried
                             // before it, which did not cut off, lose.
                             let bonus = history_bonus(depth);
-                            let table = &mut self.histories.quiet[side];
-                            update_history(&mut table[mv.from().index()][mv.to().index()], bonus);
+                            self.update_quiet(position, mv, ply, bonus);
                             for &tried in &quiets_tried {
-                                let entry = &mut table[tried.from().index()][tried.to().index()];
-                                update_history(entry, -bonus);
+                                self.update_quiet(position, tried, ply, -bonus);
                             }
                         }
                         break;
@@ -824,7 +833,7 @@ impl<'a> Search<'a> {
                 moves.push(mv);
             }
         }
-        let mut scores = order(position, &moves, None, [None; 2], &EMPTY_HISTORY);
+        let mut scores = order(position, &moves, None, [None; 2], |_| 0);
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
             // Out of check, only captures and queen promotions are here, and
@@ -876,6 +885,41 @@ impl<'a> Search<'a> {
         let weight = (depth + 1).min(tune::correction_weight_max());
         let step = error.clamp(-CORRECTION_ERROR_LIMIT, CORRECTION_ERROR_LIMIT) * weight;
         *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
+    }
+
+    /// The earlier moves whose continuation histories count at `ply`: the
+    /// one just played and the one before it.
+    fn earlier_moves(&self, ply: usize) -> impl Iterator<Item = (usize, usize)> + use<> {
+        let one = ply.checked_sub(1).and_then(|back| self.played[back]);
+        let two = ply.checked_sub(2).and_then(|back| self.played[back]);
+        one.into_iter().chain(two)
+    }
+
+    /// The ordering score of the quiet move `mv` at `ply`: its history plus
+    /// its continuation histories after the last two moves.
+    fn quiet_score(&self, position: &Position, mv: Move, ply: usize) -> Score {
+        let side = position.side_to_move().index();
+        let (piece, to) = piece_and_destination(position, mv);
+        self.histories.quiet[side][mv.from().index()][to]
+            + self
+                .earlier_moves(ply)
+                .map(|earlier| self.histories.continuation[continuation_index(earlier, piece, to)])
+                .sum::<Score>()
+    }
+
+    /// Adds `bonus` (a malus if negative) to the history and continuation
+    /// histories of the quiet move `mv` at `ply`.
+    fn update_quiet(&mut self, position: &Position, mv: Move, ply: usize, bonus: Score) {
+        let side = position.side_to_move().index();
+        let (piece, to) = piece_and_destination(position, mv);
+        update_history(
+            &mut self.histories.quiet[side][mv.from().index()][to],
+            bonus,
+        );
+        for earlier in self.earlier_moves(ply) {
+            let index = continuation_index(earlier, piece, to);
+            update_history(&mut self.histories.continuation[index], bonus);
+        }
     }
 
     fn update_pv(&mut self, ply: usize, mv: Move) {
@@ -1107,9 +1151,22 @@ fn is_quiet(mv: Move) -> bool {
 /// The largest magnitude a history score reaches.
 const HISTORY_MAX: Score = 16_384;
 
-/// A history table with nothing in it, for the quiescence search and
-/// ProbCut, which order no quiet moves.
-static EMPTY_HISTORY: [[Score; 64]; 64] = [[0; 64]; 64];
+/// The index of the piece that makes `mv`, and of its destination.
+fn piece_and_destination(position: &Position, mv: Move) -> (usize, usize) {
+    let piece = position
+        .piece_at(mv.from())
+        .map_or(0, |piece| piece.index());
+    (piece, mv.to().index())
+}
+
+/// The place in the continuation history of a move of the piece with index
+/// `piece` to the square with index `to`, played right after a move given by
+/// its piece and destination, `earlier` (CPW, "History Heuristic", section
+/// "Continuation History").
+fn continuation_index(earlier: (usize, usize), piece: usize, to: usize) -> usize {
+    let (earlier_piece, earlier_to) = earlier;
+    ((earlier_piece * 64 + earlier_to) * 12 + piece) * 64 + to
+}
 
 /// The change to a move's history score after a cutoff at `depth`: deeper
 /// cutoffs say more, in proportion to the depth up to a cap.
@@ -1126,14 +1183,14 @@ fn update_history(entry: &mut Score, bonus: Score) {
 
 /// A sorting score for each move: the table's move first, then captures that
 /// do not lose material, by victim and attacker, then queen promotions, then
-/// the killer moves, then the rest by their history scores,
-/// `history[from][to]`, then the captures that lose material.
+/// the killer moves, then the rest by `quiet_score`, then the captures that
+/// lose material.
 fn order(
     position: &Position,
     moves: &MoveList,
     table_move: Option<Move>,
     killers: [Option<Move>; 2],
-    history: &[[Score; 64]; 64],
+    quiet_score: impl Fn(Move) -> Score,
 ) -> [Score; 256] {
     let mut scores = [0; 256];
     for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
@@ -1163,7 +1220,7 @@ fn order(
         } else if Some(mv) == killers[1] {
             70_000
         } else {
-            history[mv.from().index()][mv.to().index()]
+            quiet_score(mv)
         };
     }
     scores
