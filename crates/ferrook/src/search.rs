@@ -45,6 +45,11 @@
 //! improving: whether its static evaluation has risen since its last move
 //! (CPW, "Improving").
 //!
+//! The static evaluation that pruning uses, and that the quiescence search
+//! stands pat on, is corrected by the average error the search has found in
+//! it for the same pawn structure and side to move (CPW, "Static Evaluation
+//! Correction History").
+//!
 //! A node without a move from the transposition table is searched one ply
 //! shallower (CPW, "Internal Iterative Reductions").
 //!
@@ -57,7 +62,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use ferrook_core::{Move, MoveList, PieceKind, Position};
+use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, evaluate, is_insufficient_material};
 use crate::see::see;
@@ -119,6 +124,10 @@ pub struct Search<'a> {
     /// Per ply of the current line, the static evaluation, or `None` in
     /// check.
     evals: [Option<Score>; MAX_PLY],
+    /// Per side to move and pawn structure, the static evaluation's
+    /// average error as the search has found it, in 1/256 centipawn: see
+    /// [`Search::corrected_eval`].
+    correction: Box<[[Score; CORRECTION_SIZE]]>,
 }
 
 impl<'a> Search<'a> {
@@ -172,6 +181,7 @@ impl<'a> Search<'a> {
             killers: [[None; 2]; MAX_PLY],
             history: Box::new([[[0; 64]; 64]; 2]),
             evals: [None; MAX_PLY],
+            correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
         }
     }
 
@@ -350,7 +360,7 @@ impl<'a> Search<'a> {
         // little. It is kept per ply to tell whether the side to move is
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
-        let eval_here = (!in_check).then(|| evaluate(position));
+        let eval_here = (!in_check).then(|| self.corrected_eval(position));
         self.evals[ply] = eval_here;
         let improving = eval_here.is_some_and(|eval| {
             [2, 4]
@@ -543,6 +553,21 @@ impl<'a> Search<'a> {
         } else {
             Bound::Upper
         };
+        // The result corrects the static evaluation of positions with this
+        // pawn structure when it says something about it: out of check, with
+        // neither a capture nor a promotion as the best move, without a
+        // mate score, and only in the direction its bound allows.
+        if let Some(eval) = eval_here
+            && best_move.is_none_or(is_quiet)
+            && best_score.abs() < MATE_BOUND
+            && match bound {
+                Bound::Exact => true,
+                Bound::Lower => best_score > eval,
+                Bound::Upper => best_score < eval,
+            }
+        {
+            self.update_correction(position, best_score - eval, depth);
+        }
         self.table
             .store(key, best_move, best_score, depth as u8, bound, ply);
         best_score
@@ -579,7 +604,7 @@ impl<'a> Search<'a> {
             if fifty_moves {
                 return DRAW;
             }
-            let stand_pat = evaluate(position);
+            let stand_pat = self.corrected_eval(position);
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -630,6 +655,26 @@ impl<'a> Search<'a> {
             }
         }
         best_score
+    }
+
+    /// The static evaluation of `position` plus the correction learnt for
+    /// its side to move and pawn structure (CPW, "Static Evaluation
+    /// Correction History").
+    fn corrected_eval(&self, position: &Position) -> Score {
+        let entry = self.correction[position.side_to_move().index()][pawn_index(position)];
+        (evaluate(position) + entry / CORRECTION_GRAIN).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    }
+
+    /// Moves the correction for `position`'s side to move and pawn structure
+    /// towards the error a search to `depth` found in its corrected static
+    /// evaluation: `error` is the search's score minus that evaluation. The
+    /// entry becomes a moving average of the static evaluation's error, in
+    /// which deeper searches weigh more.
+    fn update_correction(&mut self, position: &Position, error: Score, depth: i32) {
+        let entry = &mut self.correction[position.side_to_move().index()][pawn_index(position)];
+        let weight = (depth + 1).min(CORRECTION_MAX_WEIGHT);
+        let step = error.clamp(-CORRECTION_ERROR_LIMIT, CORRECTION_ERROR_LIMIT) * weight;
+        *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
     }
 
     fn update_pv(&mut self, ply: usize, mv: Move) {
@@ -799,6 +844,32 @@ const RFP_MARGIN: Score = 80;
 
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
+
+/// The number of pawn structures per side to move that the correction
+/// history tells apart.
+const CORRECTION_SIZE: usize = 16_384;
+/// Corrections are kept in 1/256 of a centipawn.
+const CORRECTION_GRAIN: Score = 256;
+/// A search to depth `d` moves a correction `min(d + 1, 16) / 256` of the
+/// way towards the error it found.
+const CORRECTION_MAX_WEIGHT: Score = 16;
+/// Errors beyond 256 centipawns count as 256: they come from tactics more
+/// than from the pawn structure.
+const CORRECTION_ERROR_LIMIT: Score = 256;
+/// The largest correction, 128 centipawns.
+const CORRECTION_LIMIT: Score = 128 * CORRECTION_GRAIN;
+const _: () = assert!(CORRECTION_SIZE.is_power_of_two());
+
+/// The slot of `position`'s pawn structure in the correction history: the
+/// top bits of a multiplicative hash of both sides' pawns.
+fn pawn_index(position: &Position) -> usize {
+    let white = position.pieces(Color::White, PieceKind::Pawn).0;
+    let black = position.pieces(Color::Black, PieceKind::Pawn).0;
+    let hash = white
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(black.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
+}
 
 /// The least depth at which a node without a move from the table is
 /// searched one ply shallower.
@@ -1203,6 +1274,50 @@ mod tests {
             false,
         );
         assert_eq!(search.quiescence(&position, 1, -INFINITY, INFINITY), DRAW);
+    }
+
+    #[test]
+    fn the_correction_history_learns_a_pawn_structures_error() {
+        let start = Position::startpos();
+        let mut table = TranspositionTable::new(1);
+        let stop = AtomicBool::new(false);
+        let limits = Limits::default();
+        let mut search = Search::new(
+            &mut table,
+            &stop,
+            &limits,
+            &start,
+            &[],
+            Instant::now(),
+            false,
+        );
+        let raw = evaluate(&start);
+        assert_eq!(search.corrected_eval(&start), raw);
+        // Searches that keep finding the position 50 centipawns better than
+        // its evaluation move the correction there.
+        for _ in 0..200 {
+            let eval = search.corrected_eval(&start);
+            search.update_correction(&start, raw + 50 - eval, 15);
+        }
+        assert_eq!(search.corrected_eval(&start), raw + 50);
+        // Other pieces with the same pawns share the correction; the other
+        // side to move has its own.
+        let knights_out =
+            Position::from_fen("r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
+                .unwrap();
+        assert_eq!(
+            search.corrected_eval(&knights_out),
+            evaluate(&knights_out) + 50
+        );
+        let black =
+            Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
+        assert_eq!(search.corrected_eval(&black), evaluate(&black));
+        // Corrections stop at 128 centipawns.
+        for _ in 0..200 {
+            let eval = search.corrected_eval(&start);
+            search.update_correction(&start, raw + 1_000 - eval, 15);
+        }
+        assert_eq!(search.corrected_eval(&start), raw + 128);
     }
 
     #[test]
