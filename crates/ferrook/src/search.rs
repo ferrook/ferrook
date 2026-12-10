@@ -489,7 +489,10 @@ impl<'a> Search<'a> {
                 -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha)
             } else {
                 // Late-move reductions, for quiet moves other than the
-                // killers, neither out of check nor giving check.
+                // killers, neither out of check nor giving check: one ply
+                // less on the principal variation, one more when the side
+                // to move is not improving, and less or more as the move's
+                // history, its ordering score, is good or bad.
                 let reduction = if depth >= LMR_MIN_DEPTH
                     && i >= LMR_MIN_INDEX
                     && is_quiet(mv)
@@ -497,7 +500,9 @@ impl<'a> Search<'a> {
                     && !in_check
                     && !child.in_check()
                 {
-                    let reduction = late_move_reduction(depth, i) - i32::from(pv_node);
+                    let reduction = late_move_reduction(depth, i) - i32::from(pv_node)
+                        + i32::from(!improving)
+                        - scores[i] / LMR_HISTORY_DIVISOR;
                     reduction.clamp(0, depth - 2)
                 } else {
                     0
@@ -784,6 +789,9 @@ const ASPIRATION_WINDOW: Score = 20;
 const LMR_MIN_DEPTH: i32 = 3;
 /// The index, counting from 0, of the first move that may be reduced.
 const LMR_MIN_INDEX: usize = 3;
+/// A quiet move is reduced one ply less for each this much of its ordering
+/// score, its history, and one more for each this much below zero.
+const LMR_HISTORY_DIVISOR: Score = 8_192;
 
 /// round(1024 · ln n) for n below 64, written out so that reductions come
 /// out the same on every machine, whatever its maths library.
