@@ -51,7 +51,11 @@
 //! Correction History").
 //!
 //! A node without a move from the transposition table is searched one ply
-//! shallower (CPW, "Internal Iterative Reductions").
+//! shallower (CPW, "Internal Iterative Reductions"). Far from the horizon,
+//! the table's move is searched one ply deeper when a reduced search without
+//! it shows every other move clearly worse (CPW, "Singular Extensions");
+//! when that search instead shows another move reaching beta, the node fails
+//! high at once (CPW, "Multi-Cut").
 //!
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
@@ -105,6 +109,8 @@ pub struct Search<'a> {
     nodes: u64,
     seldepth: usize,
     completed_depth: u32,
+    /// The depth of the iteration under way.
+    root_depth: i32,
     aborted: bool,
     /// The keys of the game's positions, root and search path included.
     keys: Vec<u64>,
@@ -124,6 +130,8 @@ pub struct Search<'a> {
     /// Per ply of the current line, the static evaluation, or `None` in
     /// check.
     evals: [Option<Score>; MAX_PLY],
+    /// Per ply, the move a singular-extension search leaves out there.
+    excluded: [Option<Move>; MAX_PLY],
     /// Per side to move and pawn structure, the static evaluation's
     /// average error as the search has found it, in 1/256 centipawn: see
     /// [`Search::corrected_eval`].
@@ -171,6 +179,7 @@ impl<'a> Search<'a> {
             nodes: 0,
             seldepth: 0,
             completed_depth: 0,
+            root_depth: 0,
             aborted: false,
             keys,
             root_index: history.len(),
@@ -181,6 +190,7 @@ impl<'a> Search<'a> {
             killers: [[None; 2]; MAX_PLY],
             history: Box::new([[[0; 64]; 64]; 2]),
             evals: [None; MAX_PLY],
+            excluded: [None; MAX_PLY],
             correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
         }
     }
@@ -217,6 +227,7 @@ impl<'a> Search<'a> {
         let mut previous = DRAW;
         for depth in 1..=max_depth {
             self.seldepth = 0;
+            self.root_depth = depth as i32;
             let score = self.aspiration(root, depth as i32, previous);
             if self.aborted {
                 break;
@@ -311,10 +322,14 @@ impl<'a> Search<'a> {
             return evaluate(position);
         }
 
+        // Set when this is the search of a singular extension, which leaves
+        // the table's move out: it takes no cutoff from the table.
+        let excluded = self.excluded[ply];
         let key = position.key();
         let hit = self.table.probe(key, ply);
         if let Some(hit) = hit
             && !root
+            && excluded.is_none()
             && i32::from(hit.depth) >= depth
         {
             // An exact score inside the window would put this node on the
@@ -361,7 +376,9 @@ impl<'a> Search<'a> {
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
         let eval_here = (!in_check).then(|| self.corrected_eval(position));
-        self.evals[ply] = eval_here;
+        if excluded.is_none() {
+            self.evals[ply] = eval_here;
+        }
         let improving = eval_here.is_some_and(|eval| {
             [2, 4]
                 .into_iter()
@@ -379,6 +396,7 @@ impl<'a> Search<'a> {
         // to hold, and the node fails high without a search. The margin is
         // one ply smaller for a side that is improving.
         if let Some(eval) = static_eval
+            && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
             && eval - RFP_MARGIN * (depth - i32::from(improving)) >= beta
@@ -391,6 +409,7 @@ impl<'a> Search<'a> {
         // alone, passing could be the best move (zugzwang) and the test would
         // mislead.
         if let Some(eval) = static_eval
+            && excluded.is_none()
             && depth >= NULL_MOVE_MIN_DEPTH
             && self.null_barrier != self.keys.len() - 1
             && beta.abs() < MATE_BOUND
@@ -423,6 +442,48 @@ impl<'a> Search<'a> {
             depth -= 1;
         }
 
+        // Singular extension: when the table's move scored at least so much
+        // from nearly this depth, the node is searched again without it, at
+        // half the depth, on a null window a margin below that score. If
+        // every other move fails low there, the table's move is singular
+        // and is searched one ply deeper (CPW, "Singular Extensions"). If
+        // instead the window lies at or above beta, another move reaches
+        // beta too, and the node fails high at once (CPW, "Multi-Cut"). Not
+        // at the root, nor past twice the iteration's depth.
+        let mut singular = None;
+        if let Some(hit) = hit
+            && let Some(table_move) = table_move
+            && !root
+            && excluded.is_none()
+            && depth >= SE_MIN_DEPTH
+            && (ply as i32) < 2 * self.root_depth
+            && hit.bound != Bound::Upper
+            && i32::from(hit.depth) >= depth - 3
+            && hit.score.abs() < MATE_BOUND
+            && moves.contains(&table_move)
+        {
+            let singular_beta = hit.score - SE_MARGIN * depth;
+            self.excluded[ply] = Some(table_move);
+            let score = self.negamax(
+                position,
+                (depth - 1) / 2,
+                ply,
+                singular_beta - 1,
+                singular_beta,
+            );
+            self.excluded[ply] = None;
+            // Its line is not this node's.
+            self.pv_length[ply] = ply;
+            if self.aborted {
+                return 0;
+            }
+            if score < singular_beta {
+                singular = Some(table_move);
+            } else if singular_beta >= beta {
+                return singular_beta;
+            }
+        }
+
         let side = position.side_to_move().index();
         let mut scores = order(
             position,
@@ -437,6 +498,10 @@ impl<'a> Search<'a> {
         let mut best_move = None;
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
+            if Some(mv) == excluded {
+                continue;
+            }
+            let new_depth = depth - 1 + i32::from(Some(mv) == singular);
             // Late-move pruning: near the horizon, off the principal
             // variation and out of check, once enough quiet moves have
             // failed, the remaining ones are skipped. Only after a move that
@@ -486,7 +551,7 @@ impl<'a> Search<'a> {
             // principal variation is searched again with the full window,
             // for its exact score.
             let mut score = if i == 0 {
-                -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha)
+                -self.negamax(&child, new_depth, ply + 1, -beta, -alpha)
             } else {
                 // Late-move reductions, for quiet moves other than the
                 // killers, neither out of check nor giving check: one ply
@@ -508,14 +573,14 @@ impl<'a> Search<'a> {
                     0
                 };
                 let mut score =
-                    -self.negamax(&child, depth - 1 - reduction, ply + 1, -alpha - 1, -alpha);
+                    -self.negamax(&child, new_depth - reduction, ply + 1, -alpha - 1, -alpha);
                 if reduction > 0 && score > alpha && !self.aborted {
-                    score = -self.negamax(&child, depth - 1, ply + 1, -alpha - 1, -alpha);
+                    score = -self.negamax(&child, new_depth, ply + 1, -alpha - 1, -alpha);
                 }
                 score
             };
             if i > 0 && pv_node && score > alpha && score < beta && !self.aborted {
-                score = -self.negamax(&child, depth - 1, ply + 1, -beta, -alpha);
+                score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha);
             }
             self.keys.pop();
             if self.aborted {
@@ -549,6 +614,17 @@ impl<'a> Search<'a> {
             if is_quiet(mv) {
                 quiets_tried.push(mv);
             }
+        }
+
+        if excluded.is_some() {
+            // The search tells only about the other moves, so it neither
+            // stores nor corrects anything. If the left-out move was the only
+            // one, it fails low.
+            return if best_score == -INFINITY {
+                alpha
+            } else {
+                best_score
+            };
         }
 
         let bound = if best_score >= beta {
@@ -878,6 +954,12 @@ fn pawn_index(position: &Position) -> usize {
         .wrapping_add(black.wrapping_mul(0xD6E8_FEB8_6659_FD93));
     (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
 }
+
+/// The least depth at which the table's move may get a singular extension.
+const SE_MIN_DEPTH: i32 = 8;
+/// How far below the table's score, per ply of depth, the singular
+/// extension's window lies, in centipawns.
+const SE_MARGIN: Score = 4;
 
 /// The least depth at which a node without a move from the table is
 /// searched one ply shallower.
