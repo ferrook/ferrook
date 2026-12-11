@@ -1,0 +1,223 @@
+// Ferrook, a UCI chess engine.
+// Copyright (C) 2026 The Ferrook developers
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+//! `train`: trains an evaluation network with bullet, on a GPU.
+//!
+//! ```text
+//! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
+//!       [--hidden 256] [--superbatches 40] [--wdl 0.75] [--lr 0.001]
+//!       [--lr-step 18] [--threads 4]
+//! ```
+//!
+//! The network is a perspective network, `(768 -> hidden)x2 -> 1`, as
+//! bullet's documentation describes ("NNUE Basics"): the inputs are piece
+//! and square from each side's point of view, one hidden layer per side
+//! with the same weights, activated by the squared clipped ReLU, and the
+//! output reads the side to move's half first. It is trained on
+//! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, and saved quantised:
+//! the hidden layer's weights and biases times [`QA`], the output weights
+//! times [`QB`], the output bias times `QA * QB`, all as rounded `i16`. The
+//! engine reads that layout in `crates/ferrook/src/nnue.rs`.
+//!
+//! The setup follows bullet's `examples/simple.rs` (MIT licence, Jamie
+//! Whiting): 16,384 positions a batch, 6,104 batches a superbatch (100
+//! million positions), AdamW, and a learning rate cut tenfold every
+//! `--lr-step` superbatches.
+//!
+//! With `--check <checkpoint dir> --fens <file>`, it trains nothing: it
+//! loads the checkpoint and prints bullet's own evaluation of each FEN in
+//! the file, in centipawns, computed in floating point, to compare with the
+//! engine's integer evaluation of the quantised network.
+//!
+//! Data comes either from `convert`, already shuffled (`--data`), or from
+//! Stockfish-format binpacks such as the Lc0 data of the fast lineage
+//! (`--binpack`), filtered as [`binpack_filter`] says. Checkpoints go to
+//! `<out>/<id>-<superbatch>/`, every ten superbatches and at the end; the
+//! engine's network is `quantised.bin` there.
+
+use std::process::ExitCode;
+
+use bullet_lib::{
+    game::inputs::Chess768,
+    nn::optimiser::AdamW,
+    trainer::{
+        save::SavedFormat,
+        schedule::{TrainingSchedule, TrainingSteps, lr, wdl},
+        settings::LocalSettings,
+    },
+    value::{ValueTrainerBuilder, loader},
+};
+
+/// The quantisation of the hidden layer.
+const QA: i16 = 255;
+/// The quantisation of the output weights.
+const QB: i16 = 64;
+/// Centipawns per unit of the network's output, before the sigmoid.
+const SCALE: i32 = 400;
+
+const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
+                     [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] [--lr-step <n>] [--threads <n>]";
+
+struct Options {
+    id: String,
+    out: String,
+    data: Vec<String>,
+    binpacks: Vec<String>,
+    hidden: usize,
+    superbatches: usize,
+    wdl: f32,
+    lr: f32,
+    lr_step: usize,
+    threads: usize,
+    check: Option<String>,
+    fens: Option<String>,
+}
+
+fn parse(args: &[String]) -> Result<Options, String> {
+    let mut options = Options {
+        id: String::new(),
+        out: String::new(),
+        data: Vec::new(),
+        binpacks: Vec::new(),
+        hidden: 256,
+        superbatches: 40,
+        wdl: 0.75,
+        lr: 0.001,
+        lr_step: 18,
+        threads: 4,
+        check: None,
+        fens: None,
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let value = args.next().ok_or(format!("{arg} needs a value"))?;
+        let bad = || format!("{arg} cannot be {value}");
+        match arg.as_str() {
+            "--id" => options.id = value.clone(),
+            "--out" => options.out = value.clone(),
+            "--data" => options.data.push(value.clone()),
+            "--binpack" => options.binpacks.push(value.clone()),
+            "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
+            "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
+            "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
+            "--lr" => options.lr = value.parse().map_err(|_| bad())?,
+            "--lr-step" => options.lr_step = value.parse().map_err(|_| bad())?,
+            "--threads" => options.threads = value.parse().map_err(|_| bad())?,
+            "--check" => options.check = Some(value.clone()),
+            "--fens" => options.fens = Some(value.clone()),
+            _ => return Err(format!("unknown option {arg}")),
+        }
+    }
+    if options.check.is_some() != options.fens.is_some() {
+        return Err("--check and --fens go together".into());
+    }
+    if options.check.is_some() {
+        return Ok(options);
+    }
+    if options.id.is_empty() || options.out.is_empty() {
+        return Err("--id and --out are required".into());
+    }
+    if options.data.is_empty() == options.binpacks.is_empty() {
+        return Err("give either --data or --binpack files".into());
+    }
+    Ok(options)
+}
+
+/// Which binpack positions to train on: from ply 16 on, not in check, with
+/// a score within 3,000 centipawns, and played on with a quiet move that is
+/// neither a capture, a promotion nor castling. Ferrook's own data passes
+/// through the same rules in `convert`, apart from the first plies, which
+/// its random openings already skip.
+fn binpack_filter(entry: &loader::sfbinpack::TrainingDataEntry) -> bool {
+    use loader::sfbinpack::{MoveType, PieceType};
+    entry.ply >= 16
+        && !entry.pos.is_checked(entry.pos.side_to_move())
+        && entry.score.unsigned_abs() <= 3_000
+        && entry.mv.mtype() == MoveType::Normal
+        && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
+}
+
+fn train(options: &Options) {
+    let hidden = options.hidden;
+    let mut trainer = ValueTrainerBuilder::default()
+        .dual_perspective()
+        .optimiser(AdamW)
+        .inputs(Chess768)
+        .save_format(&[
+            SavedFormat::id("l0w").round().quantise::<i16>(QA),
+            SavedFormat::id("l0b").round().quantise::<i16>(QA),
+            SavedFormat::id("l1w").round().quantise::<i16>(QB),
+            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+        ])
+        .loss_fn(|output, target| output.sigmoid().squared_error(target))
+        .build(|builder, stm_inputs, ntm_inputs| {
+            let l0 = builder.new_affine("l0", 768, hidden);
+            let l1 = builder.new_affine("l1", 2 * hidden, 1);
+            let stm_hidden = l0.forward(stm_inputs).screlu();
+            let ntm_hidden = l0.forward(ntm_inputs).screlu();
+            l1.forward(stm_hidden.concat(ntm_hidden))
+        });
+
+    if let (Some(checkpoint), Some(fens)) = (&options.check, &options.fens) {
+        trainer.load_from_checkpoint(checkpoint);
+        let text = std::fs::read_to_string(fens).expect("the FEN file is readable");
+        for fen in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            println!("{fen} | {:.2}", trainer.eval(fen) * SCALE as f32);
+        }
+        return;
+    }
+
+    let schedule = TrainingSchedule {
+        net_id: options.id.clone(),
+        eval_scale: SCALE as f32,
+        steps: TrainingSteps {
+            batch_size: 16_384,
+            batches_per_superbatch: 6_104,
+            start_superbatch: 1,
+            end_superbatch: options.superbatches,
+        },
+        wdl_scheduler: wdl::ConstantWDL { value: options.wdl },
+        lr_scheduler: lr::StepLR {
+            start: options.lr,
+            gamma: 0.1,
+            step: options.lr_step,
+        },
+        save_rate: 10,
+    };
+    let settings = LocalSettings {
+        threads: options.threads,
+        test_set: None,
+        output_directory: &options.out,
+        batch_queue_size: 64,
+    };
+
+    if options.binpacks.is_empty() {
+        let files: Vec<&str> = options.data.iter().map(String::as_str).collect();
+        let data = loader::DirectSequentialDataLoader::new(&files);
+        trainer.run(&schedule, &settings, &data);
+    } else {
+        let files: Vec<&str> = options.binpacks.iter().map(String::as_str).collect();
+        let data = loader::SfBinpackLoader::new_concat_multiple(
+            &files,
+            1024,
+            options.threads,
+            binpack_filter,
+        );
+        trainer.run(&schedule, &settings, &data);
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match parse(&args) {
+        Ok(options) => {
+            train(&options);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("{why}\n{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}

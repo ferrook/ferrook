@@ -1,0 +1,44 @@
+[package]
+name = "ferrook-trainer"
+description = "Turns Ferrook's game records into training data and trains its evaluation networks with bullet"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ferrook/ferrook"
+publish = false
+
+# A workspace of its own, apart from the engine's: the engine's build must
+# not depend on the trainer's crates.
+[workspace]
+
+[dependencies]
+bulletformat = "1.8.0"
+ferrook-core = { path = "../crates/ferrook-core" }
+# bullet trains the networks (MIT licence). Pinned to the commit tested.
+bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016", optional = true }
+
+[features]
+# The `train` binary needs a GPU backend: `cuda` (NVIDIA) or `metal` (Apple).
+train = ["dep:bullet_lib"]
+cuda = ["train", "bullet_lib/cuda"]
+metal = ["train", "bullet_lib/metal"]
+
+[[bin]]
+name = "convert"
+path = "src/convert.rs"
+
+[[bin]]
+name = "seeds"
+path = "src/seeds.rs"
+
+[[bin]]
+name = "train"
+path = "src/train.rs"
+required-features = ["train"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "fat"

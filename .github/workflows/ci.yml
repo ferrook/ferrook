@@ -45,6 +45,14 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, tune build
         run: cargo clippy -p ferrook --all-targets --locked --features tune -- -D warnings
+      # The trainer is a workspace of its own. Its `train` binary needs a GPU
+      # backend, so CI checks the rest: formatting, `convert` and its tests.
+      - name: Trainer
+        working-directory: trainer
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
 
   test:
     name: Test (${{ matrix.platform }})
