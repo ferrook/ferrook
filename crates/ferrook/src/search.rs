@@ -73,12 +73,14 @@
 //! "Null Move Pruning"). Each technique is added on its own, and kept only
 //! if it passes an SPRT test.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 
-use crate::eval::{Score, evaluate, is_insufficient_material};
+use crate::eval::{Score, is_insufficient_material};
+use crate::nnue::{self, Accumulator, Change, Network};
 use crate::see::see;
 use crate::time::{Budget, Limits};
 use crate::tt::{Bound, TranspositionTable};
@@ -144,6 +146,16 @@ pub struct Search<'a> {
     /// Per ply, the piece and destination of the move being searched from
     /// there, or `None` for a null move.
     played: [Option<(usize, usize)>; MAX_PLY],
+    /// Per ply of the current line, the network's accumulator for the
+    /// position there, valid where `computed` says so; the root's always
+    /// is. Each make of a move records its change at the next ply, and an
+    /// evaluation brings the accumulators up to date from the last valid
+    /// one (see [`Search::evaluate`]).
+    accumulators: Box<[Accumulator]>,
+    changes: Box<[Change; MAX_PLY + 1]>,
+    computed: [bool; MAX_PLY + 1],
+    /// The evaluation network, the current one when the search began.
+    network: Arc<Network>,
 }
 
 /// What searches learn about moves and static evaluations, kept from one
@@ -229,6 +241,7 @@ impl<'a> Search<'a> {
         };
         let mut keys = history.to_vec();
         keys.push(root.key());
+        let network = nnue::current();
         Search {
             table,
             stop,
@@ -252,6 +265,10 @@ impl<'a> Search<'a> {
             evals: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
             played: [None; MAX_PLY],
+            accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
+            changes: Box::new([Change::NONE; MAX_PLY + 1]),
+            computed: std::array::from_fn(|ply| ply == 0),
+            network,
         }
     }
 
@@ -386,7 +403,7 @@ impl<'a> Search<'a> {
             return DRAW;
         }
         if ply >= MAX_PLY - 1 {
-            return evaluate(position);
+            return self.evaluate(position, ply);
         }
 
         // Set when this is the search of a singular extension, which leaves
@@ -442,7 +459,7 @@ impl<'a> Search<'a> {
         // little. It is kept per ply to tell whether the side to move is
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
-        let eval_here = (!in_check).then(|| self.corrected_eval(position));
+        let eval_here = (!in_check).then(|| self.corrected_eval(position, ply));
         if excluded.is_none() {
             self.evals[ply] = eval_here;
         }
@@ -504,6 +521,7 @@ impl<'a> Search<'a> {
         {
             let mut child = position.clone();
             child.play_null();
+            self.record_change(ply + 1, Change::NONE);
             self.played[ply] = None;
             self.keys.push(child.key());
             let barrier = std::mem::replace(&mut self.null_barrier, self.keys.len() - 1);
@@ -553,6 +571,7 @@ impl<'a> Search<'a> {
                     let mv = pick(&mut captures, &mut scores, i);
                     let mut child = position.clone();
                     child.play(mv);
+                    self.record_change(ply + 1, Change::of(position, mv));
                     self.played[ply] = Some(piece_and_destination(position, mv));
                     self.keys.push(child.key());
                     let mut score = -self.quiescence(&child, ply + 1, -raised, -raised + 1);
@@ -652,6 +671,7 @@ impl<'a> Search<'a> {
             }
             let mut child = position.clone();
             child.play(mv);
+            self.record_change(ply + 1, Change::of(position, mv));
             // Futility pruning: near the horizon, a quiet move cannot lift a
             // static evaluation this far below alpha above it, so it is not
             // searched, unless it gives check. Again only after a move that
@@ -810,7 +830,7 @@ impl<'a> Search<'a> {
             return DRAW;
         }
         if ply >= MAX_PLY - 1 {
-            return evaluate(position);
+            return self.evaluate(position, ply);
         }
         let in_check = position.in_check();
         let fifty_moves = position.halfmove_clock() >= 100;
@@ -819,7 +839,7 @@ impl<'a> Search<'a> {
             if fifty_moves {
                 return DRAW;
             }
-            let stand_pat = self.corrected_eval(position);
+            let stand_pat = self.corrected_eval(position, ply);
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -852,6 +872,7 @@ impl<'a> Search<'a> {
             }
             let mut child = position.clone();
             child.play(mv);
+            self.record_change(ply + 1, Change::of(position, mv));
             self.keys.push(child.key());
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
             self.keys.pop();
@@ -875,10 +896,45 @@ impl<'a> Search<'a> {
     /// The static evaluation of `position` plus the correction learnt for
     /// its side to move and pawn structure (CPW, "Static Evaluation
     /// Correction History").
-    fn corrected_eval(&self, position: &Position) -> Score {
-        let entry =
-            self.histories.correction[position.side_to_move().index()][pawn_index(position)];
-        (evaluate(position) + entry / CORRECTION_GRAIN).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    fn corrected_eval(&mut self, position: &Position, ply: usize) -> Score {
+        (self.evaluate(position, ply) + self.correction(position))
+            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    }
+
+    /// The correction learnt for the side to move and pawn structure of
+    /// `position`, in centipawns.
+    fn correction(&self, position: &Position) -> Score {
+        self.histories.correction[position.side_to_move().index()][pawn_index(position)]
+            / CORRECTION_GRAIN
+    }
+
+    /// The network's evaluation of `position`, the position at `ply` of the
+    /// current line, for the side to move. A position where neither side
+    /// can mate is a draw.
+    fn evaluate(&mut self, position: &Position, ply: usize) -> Score {
+        if is_insufficient_material(position) {
+            return DRAW;
+        }
+        let mut valid = ply;
+        while !self.computed[valid] {
+            valid -= 1;
+        }
+        for next in valid + 1..=ply {
+            let (before, after) = self.accumulators.split_at_mut(next);
+            after[0].clone_from(&before[next - 1]);
+            after[0].apply(&self.network, &self.changes[next]);
+            self.computed[next] = true;
+        }
+        self.accumulators[ply]
+            .evaluate(&self.network, position.side_to_move())
+            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    }
+
+    /// Notes that the position at `ply` arises from the one before it by
+    /// `change`, so its accumulator needs updating before it is used.
+    fn record_change(&mut self, ply: usize, change: Change) {
+        self.changes[ply] = change;
+        self.computed[ply] = false;
     }
 
     /// Moves the correction for `position`'s side to move and pawn structure
@@ -1589,33 +1645,30 @@ mod tests {
             Instant::now(),
             false,
         );
-        let raw = evaluate(&start);
-        assert_eq!(search.corrected_eval(&start), raw);
+        let raw = nnue::evaluate(&start);
+        assert_eq!(search.corrected_eval(&start, 0), raw);
         // Searches that keep finding the position 50 centipawns better than
         // its evaluation move the correction there.
         for _ in 0..200 {
-            let eval = search.corrected_eval(&start);
+            let eval = search.corrected_eval(&start, 0);
             search.update_correction(&start, raw + 50 - eval, 15);
         }
-        assert_eq!(search.corrected_eval(&start), raw + 50);
+        assert_eq!(search.corrected_eval(&start, 0), raw + 50);
         // Other pieces with the same pawns share the correction; the other
         // side to move has its own.
         let knights_out =
             Position::from_fen("r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
                 .unwrap();
-        assert_eq!(
-            search.corrected_eval(&knights_out),
-            evaluate(&knights_out) + 50
-        );
+        assert_eq!(search.correction(&knights_out), 50);
         let black =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
-        assert_eq!(search.corrected_eval(&black), evaluate(&black));
+        assert_eq!(search.correction(&black), 0);
         // Corrections stop at 128 centipawns.
         for _ in 0..200 {
-            let eval = search.corrected_eval(&start);
+            let eval = search.corrected_eval(&start, 0);
             search.update_correction(&start, raw + 1_000 - eval, 15);
         }
-        assert_eq!(search.corrected_eval(&start), raw + 128);
+        assert_eq!(search.corrected_eval(&start, 0), raw + 128);
     }
 
     #[test]

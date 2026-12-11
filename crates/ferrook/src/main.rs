@@ -12,10 +12,13 @@
 //!   length `depth` from a position, move by move.
 //! - `ferrook datagen --out <dir> --games <n> ...` plays games against
 //!   itself and records them as training data: see [`datagen`].
+//! - `ferrook eval [<fen>]` prints the network's evaluation of a position,
+//!   the starting position by default, in centipawns for the side to move.
 
 mod bench;
 mod datagen;
 mod eval;
+mod nnue;
 mod perft;
 mod search;
 mod see;
@@ -26,7 +29,8 @@ mod uci;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: ferrook [bench | perft <depth> [<fen>] | datagen <options>]";
+const USAGE: &str =
+    "usage: ferrook [bench | perft <depth> [<fen>] | datagen <options> | eval [<fen>]]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -42,6 +46,23 @@ fn main() -> ExitCode {
         }
         ["perft", depth, fen @ ..] => perft::run(depth, fen),
         ["datagen", options @ ..] => datagen::run(options),
+        ["eval", fen @ ..] => {
+            let fen = if fen.is_empty() {
+                ferrook_core::STARTPOS_FEN.to_string()
+            } else {
+                fen.join(" ")
+            };
+            match ferrook_core::Position::from_fen(&fen) {
+                Ok(position) => {
+                    println!("{}", nnue::evaluate(&position));
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("bad FEN: {error}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

@@ -268,12 +268,31 @@ impl Engine {
                     println!("info string Ferrook searches with one thread for now");
                 }
             }
+            "evalfile" => {
+                if value.is_empty() || value == BUILT_IN_NETWORK {
+                    crate::nnue::choose(None);
+                } else {
+                    match crate::nnue::Network::from_file(std::path::Path::new(&value)) {
+                        Ok(network) => {
+                            println!(
+                                "info string using the network {} ({:016x})",
+                                network.name, network.hash
+                            );
+                            crate::nnue::choose(Some(network));
+                        }
+                        Err(why) => println!("info string ignoring EvalFile: {why}"),
+                    }
+                }
+            }
             #[cfg(feature = "tune")]
             other if crate::tune::set(other, &value) => {}
             _ => println!("info string ignoring the unknown option {name}"),
         }
     }
 }
+
+/// The EvalFile value that stands for the network built into the engine.
+const BUILT_IN_NETWORK: &str = "<built-in>";
 
 fn identify() {
     println!("id name Ferrook {}", env!("CARGO_PKG_VERSION"));
@@ -283,6 +302,7 @@ fn identify() {
     println!(
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
+    println!("option name EvalFile type string default {BUILT_IN_NETWORK}");
     #[cfg(feature = "tune")]
     for &(name, default, min, max) in crate::tune::OPTIONS {
         println!("option name {name} type spin default {default} min {min} max {max}");

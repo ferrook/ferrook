@@ -42,6 +42,7 @@ use ferrook_core::rng::SplitMix64;
 use ferrook_core::{Color, Position};
 
 use crate::eval::{Score, is_insufficient_material};
+use crate::nnue::{self, Network};
 use crate::search::{Histories, MATE_BOUND, Search};
 use crate::time::Limits;
 use crate::tt::TranspositionTable;
@@ -60,7 +61,7 @@ pub const DRAW_PLIES: u32 = 10;
 pub const MAX_PLIES: usize = 1_000;
 
 const USAGE: &str = "usage: ferrook datagen --out <dir> --games <n> [--threads <n>] \
-                     [--nodes <n>] [--seed <n>] [--plies <n>] [--hash <MiB>] [--book <file>]";
+                     [--nodes <n>] [--seed <n>] [--plies <n>] [--hash <MiB>] [--book <file>] [--net <file>]";
 
 /// What `ferrook datagen` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +78,9 @@ pub struct Options {
     pub hash_megabytes: usize,
     /// A file of starting positions, one FEN or EPD per line.
     pub book: Option<PathBuf>,
+    /// The network to evaluate with, instead of the built-in one. The clean
+    /// lineage's data must come from a clean network.
+    pub net: Option<PathBuf>,
 }
 
 impl Options {
@@ -91,6 +95,7 @@ impl Options {
             plies: 8,
             hash_megabytes: 8,
             book: None,
+            net: None,
         };
         let mut out = None;
         let mut games = None;
@@ -113,6 +118,7 @@ impl Options {
                 "--plies" => options.plies = number()? as usize,
                 "--hash" => options.hash_megabytes = number()?.max(1) as usize,
                 "--book" => options.book = Some(PathBuf::from(value)),
+                "--net" => options.net = Some(PathBuf::from(value)),
                 _ => return Err(format!("unknown option {name}")),
             }
         }
@@ -165,11 +171,17 @@ fn generate(options: &Options) -> io::Result<()> {
         Some(path) => read_book(path)?,
         None => Vec::new(),
     };
+    if let Some(path) = &options.net {
+        let network = Network::from_file(path)
+            .map_err(|why| io::Error::new(io::ErrorKind::InvalidData, why))?;
+        nnue::choose(Some(network));
+    }
+    let network = nnue::current();
     let mut log = File::create_new(options.out.join(format!("{}.txt", options.seed)))?;
     writeln!(
         log,
         "ferrook {} datagen: games {}, threads {}, soft nodes {} (hard {}), seed {}, random plies {}, \
-         hash {} MiB, book {} ({} positions)",
+         hash {} MiB, book {} ({} positions), network {} ({:016x})",
         env!("CARGO_PKG_VERSION"),
         options.games,
         options.threads,
@@ -183,6 +195,8 @@ fn generate(options: &Options) -> io::Result<()> {
             .as_ref()
             .map_or("none".into(), |path| path.display().to_string()),
         book.len(),
+        network.name,
+        network.hash,
     )?;
 
     let next_game = AtomicU64::new(0);
@@ -486,6 +500,7 @@ mod tests {
             plies: 8,
             hash_megabytes: 1,
             book: None,
+            net: None,
         };
         let mut table = TranspositionTable::new(1);
         let play = |table: &mut TranspositionTable| {
