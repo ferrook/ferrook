@@ -30,7 +30,7 @@ use ferrook_core::{Color, Move, Piece, PieceKind, Position, Square};
 use crate::eval::Score;
 
 /// The width of each side's hidden layer.
-pub const HIDDEN: usize = 256;
+pub const HIDDEN: usize = 512;
 /// The scale of the hidden layer's weights and biases.
 const QA: i32 = 255;
 /// The scale of the output weights.

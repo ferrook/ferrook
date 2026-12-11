@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--hidden 256] [--superbatches 40] [--wdl 0.75] [--lr 0.001]
+//!       [--hidden 512] [--superbatches 40] [--wdl 0.75] [--lr 0.001]
 //!       [--lr-step 18] [--threads 4]
 //! ```
 //!
@@ -80,7 +80,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         out: String::new(),
         data: Vec::new(),
         binpacks: Vec::new(),
-        hidden: 256,
+        hidden: 512,
         superbatches: 40,
         wdl: 0.75,
         lr: 0.001,
