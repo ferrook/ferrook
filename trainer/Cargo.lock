@@ -133,6 +133,7 @@ dependencies = [
  "bullet_lib",
  "bulletformat",
  "ferrook-core",
+ "sfbinpack",
 ]
 
 [[package]]
