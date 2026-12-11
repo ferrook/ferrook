@@ -38,6 +38,7 @@ mod piece;
 mod position;
 #[cfg(kani)]
 mod proofs;
+pub mod record;
 pub mod rng;
 mod sliders;
 mod square;

@@ -303,6 +303,13 @@ impl<'a> Search<'a> {
             if self.verbose {
                 self.report(depth, score);
             }
+            if self
+                .limits
+                .soft_nodes
+                .is_some_and(|soft| self.nodes >= soft)
+            {
+                break;
+            }
             if let Some(mate) = self.limits.mate
                 && score >= MATE_BOUND
                 && (MATE - score + 1) / 2 <= mate as Score

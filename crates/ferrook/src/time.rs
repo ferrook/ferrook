@@ -38,6 +38,9 @@ pub struct Limits {
     pub move_time: Option<u64>,
     pub depth: Option<u32>,
     pub nodes: Option<u64>,
+    /// Start no new iteration once this many nodes are searched. Not part
+    /// of `go`: data generation sets it, with `nodes` as the hard limit.
+    pub soft_nodes: Option<u64>,
     /// Search for a mate in this many moves.
     pub mate: Option<u32>,
     pub infinite: bool,
