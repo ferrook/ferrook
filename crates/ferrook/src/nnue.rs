@@ -43,6 +43,13 @@ const MAX_PIECES: i32 = 32;
 /// The largest output weight for which an activation times the weight fits
 /// in 16 bits: `QA * 128` is 32,640.
 const MAX_OUTPUT_WEIGHT: i32 = i16::MAX as i32 / QA;
+/// How many output terms [`dot`] adds in 32 bits before moving the sum to
+/// 64: each term is at most `QA² * MAX_OUTPUT_WEIGHT`, and 256 of them,
+/// 2,130,739,200, still fit.
+const CHUNK: usize = if HIDDEN < 256 { HIDDEN } else { 256 };
+const _: () =
+    assert!(CHUNK as i64 * (QA as i64 * QA as i64) * MAX_OUTPUT_WEIGHT as i64 <= i32::MAX as i64);
+const _: () = assert!(HIDDEN.is_multiple_of(CHUNK));
 
 /// The network built into the engine.
 static BUILT_IN: &[u8] = include_bytes!("../networks/default.bin");
@@ -153,8 +160,9 @@ impl Network {
     }
 
     /// Checks that no sum can overflow. An accumulator value is a bias plus
-    /// at most one weight per piece. Each output term is at most `QA²`
-    /// times its weight, and the sum then gains the bias times `QA`.
+    /// at most one weight per piece, in 16 bits. An output weight times an
+    /// activation must fit in 16 bits too; [`dot`] then sums the output
+    /// terms exactly, whatever the width.
     fn check_bounds(&self) -> Result<(), String> {
         let largest = |layer: &Layer| {
             layer
@@ -171,17 +179,6 @@ impl Network {
         }
         if self.output_weights.iter().map(largest).max().unwrap_or(0) > MAX_OUTPUT_WEIGHT {
             return Err(format!("an output weight exceeds {MAX_OUTPUT_WEIGHT}"));
-        }
-        let output: i64 = self
-            .output_weights
-            .iter()
-            .flat_map(|layer| layer.0.iter())
-            .map(|w| i64::from(*w).abs())
-            .sum::<i64>()
-            * i64::from(QA * QA)
-            + i64::from(self.output_bias).abs() * i64::from(QA);
-        if output > i64::from(i32::MAX) {
-            return Err("the output sum could overflow 32 bits".into());
         }
         Ok(())
     }
@@ -256,14 +253,13 @@ impl Accumulator {
 
     /// The network's output in centipawns, for `side` to move.
     ///
-    /// Each term is at most `QA²` times a weight, and
-    /// [`Network::check_bounds`] has made sure the sum of their sizes, with
-    /// the bias, fits in 32 bits.
+    /// [`dot`] sums the terms exactly in 64 bits, where even the widest
+    /// network's largest output is far from overflowing.
     pub fn evaluate(&self, network: &Network, side: Color) -> Score {
         let ours = &self.sides[side.index()];
         let theirs = &self.sides[(!side).index()];
         let sum = dot(ours, &network.output_weights[0]) + dot(theirs, &network.output_weights[1]);
-        let output = i64::from(sum / QA + i32::from(network.output_bias));
+        let output = sum / i64::from(QA) + i64::from(network.output_bias);
         (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
     }
 }
@@ -274,14 +270,24 @@ impl Accumulator {
 /// [`Network::check_bounds`] keeps the output weights within
 /// [`MAX_OUTPUT_WEIGHT`]; multiplying that by the activation again in 32
 /// bits gives the same sum as the plain formula, in the shape of a
-/// multiply-add that vector units do in one step.
-fn dot(layer: &Layer, weights: &Layer) -> i32 {
-    let mut sum = 0i32;
-    for (&value, &weight) in layer.0.iter().zip(&weights.0) {
-        let activation = value.clamp(0, QA as i16);
-        sum += i32::from(activation * weight) * i32::from(activation);
-    }
-    sum
+/// multiply-add that vector units do in one step. The terms are added in
+/// 32 bits [`CHUNK`] at a time, which cannot overflow, and the chunks' sums
+/// in 64.
+fn dot(layer: &Layer, weights: &Layer) -> i64 {
+    let (values, _) = layer.0.as_chunks::<CHUNK>();
+    let (weights, _) = weights.0.as_chunks::<CHUNK>();
+    values
+        .iter()
+        .zip(weights)
+        .map(|(values, weights)| {
+            let mut sum = 0i32;
+            for (&value, &weight) in values.iter().zip(weights) {
+                let activation = value.clamp(0, QA as i16);
+                sum += i32::from(activation * weight) * i32::from(activation);
+            }
+            i64::from(sum)
+        })
+        .sum()
 }
 
 /// What a move changes on the board: at most two pieces removed and two
@@ -464,5 +470,27 @@ mod tests {
         let mut huge = BUILT_IN.to_vec();
         huge[..2].copy_from_slice(&2_000i16.to_le_bytes());
         assert!(Network::from_bytes(&huge, "huge").is_err());
+    }
+
+    #[test]
+    fn the_largest_output_is_exact() {
+        // Every output weight at the largest the loader allows, every
+        // activation at its ceiling: 2 * HIDDEN terms of QA² * 128, more
+        // than 32 bits hold once HIDDEN reaches 256.
+        let mut bytes = BUILT_IN.to_vec();
+        let start = 2 * (768 * HIDDEN + HIDDEN);
+        for pair in bytes[start..start + 4 * HIDDEN].as_chunks_mut::<2>().0 {
+            *pair = (MAX_OUTPUT_WEIGHT as i16).to_le_bytes();
+        }
+        bytes[start + 4 * HIDDEN..start + 4 * HIDDEN + 2].copy_from_slice(&0i16.to_le_bytes());
+        let network = Network::from_bytes(&bytes, "largest").unwrap();
+        let accumulator = Accumulator {
+            sides: [Layer([QA as i16; HIDDEN]); 2],
+        };
+        // (2 * HIDDEN * QA² * 128 / QA) * SCALE / (QA * QB) = 1,600 * HIDDEN.
+        assert_eq!(
+            accumulator.evaluate(&network, Color::White),
+            1_600 * HIDDEN as Score
+        );
     }
 }
