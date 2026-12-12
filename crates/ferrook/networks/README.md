@@ -1,6 +1,6 @@
 # Ferrook's networks
 
-`default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another). Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
+`default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another). `clean.bin` is the clean lineage's latest network, for `EvalFile`. Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
 
 ## Current: fast-006
 
@@ -15,6 +15,31 @@
 - **Training:** `train --id fast-006 --data t80-janfeb-s055.data --superbatches 40 --hidden 512 --wdl 0.4 --threads 4`: 40 superbatches of 100 million positions (about 3.5 passes over the data), AdamW, learning rate 0.001 cut tenfold every 18 superbatches, target 0.4 × result + 0.6 × sigmoid(score / 400). bullet at commit d8a6bee, on an RTX 4090, 7.1 s a superbatch.
 - **Tested:** it replaced fast-004 after an SPRT at 8+0.08: Elo +56.45 ± 11.46 over 1,428 games.
 - **Licence of the data:** Contains information from the Leela Chess Zero training data, which is made available here under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/1-0/); individual contents are under the [Database Contents License](https://opendatacommons.org/licenses/dbcl/1-0/). The processing method is the source of `trainer/`.
+
+## Clean lineage: clean-006
+
+- **Lineage:** clean. It learned only from Ferrook's own games and searches: no other engine's evaluations and no results of human games.
+- **Architecture:** the same as fast-006.
+- **File:** `clean.bin`, 789,568 bytes, SHA-256 `14c6297f7e7d9da6a390d1d5557f00aea476da6be28c4bd8a786fe620e71b133`. The engine does not build it in: load it with the UCI option `EvalFile`.
+- **Data:** 9,058,669 games the engine played against itself with `ferrook datagen` at 5,000 nodes a move (`crates/ferrook/src/datagen.rs` describes the openings and when a game is adjudicated). Each round was played with the best clean evaluation of its time, so no fast-lineage network ever generated this data:
+  - round 1, with the handcrafted evaluation (commit `5bb7740`): about 82 million positions;
+  - round 2, with clean-001: about 259 million;
+  - round 3, with clean-002: about 120 million;
+  - round 4, with clean-005: about 707 million.
+
+  Round 1 started every game with 8 random plies. Rounds 2 to 4 started about two games in three from one of 2,000,000 positions of public-domain (CC0) Lichess games followed by 2 random plies, and the rest with 8 random plies. The Lichess positions come from the rated games of November 2026, one per game, between plies 16 and 40, with bots' games left out and only the moves read (`seeds --count 2000000 --seed 20261211`). `convert --seed 1` kept the quiet positions, not in check, not followed by a capture or promotion and scored within 3,000 centipawns: 875,435,438 of 1,168,945,547, shuffled.
+- **Training:** `train --id clean-006 --data <the converted file> --superbatches 40 --hidden 512 --wdl 0.4 --threads 4`: 40 superbatches of 100 million positions (about 4.6 passes over the data), AdamW, learning rate 0.001 cut tenfold every 18 superbatches, target 0.4 × result + 0.6 × sigmoid(score / 400). bullet at commit d8a6bee, on an RTX 4090, 5.8 s a superbatch.
+- **Tested:** each clean network passed an SPRT at 8+0.08 against the one before it:
+
+  | Network | Against | What changed | Elo | Games |
+  |---|---|---|---|---|
+  | clean-001 | the handcrafted evaluation | first network, 256 wide, round 1 (57 million positions kept) | +390.38 ± 44.17 | 544 |
+  | clean-002 | clean-001 | rounds 1–2 (176 million) | +304.39 ± 31.05 | 582 |
+  | clean-003 | clean-002 | result weight 0.4 instead of 0.75, same data | +55.38 ± 11.92 | 1,550 |
+  | clean-005 | clean-003 | 512 wide, more of round 2 (253 million) | +21.09 ± 7.19 | 3,942 |
+  | clean-006 | clean-005 | rounds 1–4 (875 million) | +103.09 ± 14.60 | 940 |
+
+  clean-004, 512 wide with result weight 0.75, was trained beside clean-005 and not tested.
 
 ## Earlier networks
 
