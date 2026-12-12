@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--hidden 512] [--superbatches 40] [--wdl 0.75] [--lr 0.001]
+//!       [--hidden 512] [--superbatches 40] [--wdl 0.4] [--lr 0.001]
 //!       [--lr-step 18] [--threads 4]
 //! ```
 //!
@@ -15,10 +15,12 @@
 //! and square from each side's point of view, one hidden layer per side
 //! with the same weights, activated by the squared clipped ReLU, and the
 //! output reads the side to move's half first. It is trained on
-//! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, and saved quantised:
-//! the hidden layer's weights and biases times [`QA`], the output weights
-//! times [`QB`], the output bias times `QA * QB`, all as rounded `i16`. The
-//! engine reads that layout in `crates/ferrook/src/nnue.rs`.
+//! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
+//! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
+//! SPRT on the same data), and saved quantised: the hidden layer's
+//! weights and biases times [`QA`], the output weights times [`QB`], the
+//! output bias times `QA * QB`, all as rounded `i16`. The engine reads
+//! that layout in `crates/ferrook/src/nnue.rs`.
 //!
 //! The setup follows bullet's `examples/simple.rs` (MIT licence, Jamie
 //! Whiting): 16,384 positions a batch, 6,104 batches a superbatch (100
@@ -82,7 +84,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         binpacks: Vec::new(),
         hidden: 512,
         superbatches: 40,
-        wdl: 0.75,
+        wdl: 0.4,
         lr: 0.001,
         lr_step: 18,
         threads: 4,
