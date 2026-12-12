@@ -82,7 +82,7 @@ use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Change, Network};
 use crate::see::see;
-use crate::time::{Budget, Limits};
+use crate::time::{self, Budget, Limits};
 use crate::tt::{Bound, TranspositionTable};
 use crate::tune;
 
@@ -302,6 +302,11 @@ impl<'a> Search<'a> {
         let mut last_end = Duration::ZERO;
         let mut last_length = None;
         let mut previous = DRAW;
+        // How many iterations in a row kept the best move, and how much of
+        // the soft limit to use (see time::time_scale).
+        let mut best = None;
+        let mut stable = 0;
+        let mut scale = 1.0;
         for depth in 1..=max_depth {
             self.seldepth = 0;
             self.root_depth = depth as i32;
@@ -309,7 +314,21 @@ impl<'a> Search<'a> {
             if self.aborted {
                 break;
             }
+            let drop = if depth > 1 && previous.abs() < MATE_BOUND && score.abs() < MATE_BOUND {
+                previous - score
+            } else {
+                0
+            };
             previous = score;
+            if best == Some(self.pv[0][0]) {
+                stable += 1;
+            } else {
+                best = Some(self.pv[0][0]);
+                stable = 0;
+            }
+            if depth >= time::TIME_SCALE_MIN_DEPTH {
+                scale = time::time_scale(stable, drop);
+            }
             self.completed_depth = depth;
             outcome = Outcome {
                 best_move: Some(self.pv[0][0]),
@@ -336,7 +355,7 @@ impl<'a> Search<'a> {
             if let Some(budget) = self.budget {
                 let elapsed = self.start.elapsed();
                 let length = elapsed.saturating_sub(last_end);
-                if !budget.starts_another(elapsed, length, last_length) {
+                if !budget.starts_another(elapsed, length, last_length, scale) {
                     break;
                 }
                 last_end = elapsed;
