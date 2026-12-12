@@ -15,13 +15,19 @@
 //! `stop`, even when the search has nothing left to do, as the protocol
 //! asks.
 //!
+//! With the Threads option above 1, the search thread starts helpers that
+//! search the same position through the shared transposition table (Lazy
+//! SMP); it keeps the clock, reports for all of them, stops them when its
+//! own search ends, and plays its own move. Each thread keeps its own
+//! histories from one search to the next.
+//!
 //! Ferrook does not offer pondering. Should a GUI send `go ponder` anyway,
 //! the search runs without a time limit, and `ponderhit` ends it like
 //! `stop`, so the move comes at once.
 
 use std::io::{self, BufRead};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -33,6 +39,7 @@ use crate::tt::TranspositionTable;
 
 const DEFAULT_HASH: usize = 16;
 const MAX_HASH: usize = 65_536;
+const MAX_THREADS: usize = 256;
 const MAX_MOVE_OVERHEAD: u64 = 5_000;
 
 /// The commands of the protocol. Words before the first of them on a line
@@ -70,14 +77,23 @@ struct Engine {
     history: Vec<u64>,
     /// `None` while a search has it.
     table: Option<TranspositionTable>,
-    /// What the game's searches have learnt about moves and evaluations;
-    /// `None` while a search has them.
-    histories: Option<Histories>,
+    /// What the game's searches have learnt about moves and evaluations,
+    /// one set per search thread; `None` while a search has them.
+    histories: Option<Vec<Histories>>,
     hash_megabytes: usize,
+    /// The Threads option.
+    threads: usize,
     /// Milliseconds kept back on every move: the Move Overhead option.
     move_overhead: u64,
     stop: Arc<AtomicBool>,
-    worker: Option<JoinHandle<(TranspositionTable, Histories)>>,
+    worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
+}
+
+/// Empty histories for `threads` search threads, for a new game.
+fn new_histories(threads: usize) -> Vec<Histories> {
+    std::iter::repeat_with(Histories::new)
+        .take(threads)
+        .collect()
 }
 
 impl Engine {
@@ -86,8 +102,9 @@ impl Engine {
             position: Position::startpos(),
             history: Vec::new(),
             table: Some(TranspositionTable::new(DEFAULT_HASH)),
-            histories: Some(Histories::new()),
+            histories: Some(new_histories(1)),
             hash_megabytes: DEFAULT_HASH,
+            threads: 1,
             move_overhead: MOVE_OVERHEAD,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -108,7 +125,7 @@ impl Engine {
             "ucinewgame" => {
                 self.stop_search();
                 self.table_mut().clear();
-                self.histories = Some(Histories::new());
+                self.histories = Some(new_histories(self.threads));
             }
             "position" => {
                 self.stop_search();
@@ -151,7 +168,7 @@ impl Engine {
                 );
                 (
                     TranspositionTable::new(self.hash_megabytes),
-                    Histories::new(),
+                    new_histories(self.threads),
                 )
             });
             self.table = Some(table);
@@ -202,31 +219,47 @@ impl Engine {
             .table
             .take()
             .unwrap_or_else(|| TranspositionTable::new(self.hash_megabytes));
-        let histories = self.histories.take().unwrap_or_default();
+        let mut histories = self.histories.take().unwrap_or_default();
+        // Threads added since the last search start with empty histories.
+        histories.resize_with(self.threads, Histories::new);
         self.stop.store(false, Ordering::Relaxed);
         let stop = Arc::clone(&self.stop);
         let position = self.position.clone();
         let history = self.history.clone();
         self.worker = Some(thread::spawn(move || {
             let (table, mut histories) = (table, histories);
-            let outcome = Search::new(
-                &table,
-                &mut histories,
-                &stop,
-                &limits,
-                &position,
-                &history,
-                start,
-                true,
-            )
-            .run(&position);
-            if limits.infinite || limits.ponder {
-                // No bestmove before stop in these modes. Spurious wake-ups
-                // just go around the loop.
-                while !stop.load(Ordering::Relaxed) {
-                    thread::park();
+            let helper_nodes = AtomicU64::new(0);
+            let (main, helpers) = histories
+                .split_first_mut()
+                .expect("one set of histories per thread, at least one");
+            let outcome = thread::scope(|scope| {
+                for histories in helpers {
+                    let (table, stop, limits) = (&table, &*stop, &limits);
+                    let (position, history, nodes) = (&position, &history, &helper_nodes);
+                    scope.spawn(move || {
+                        Search::new(
+                            table, histories, stop, limits, position, history, start, false,
+                        )
+                        .helper(nodes)
+                        .run(position);
+                    });
                 }
-            }
+                let outcome = Search::new(
+                    &table, main, &stop, &limits, &position, &history, start, true,
+                )
+                .with_helpers(&helper_nodes)
+                .run(&position);
+                if limits.infinite || limits.ponder {
+                    // No bestmove before stop in these modes. Spurious
+                    // wake-ups just go around the loop.
+                    while !stop.load(Ordering::Relaxed) {
+                        thread::park();
+                    }
+                }
+                // The main search is over: stop the helpers.
+                stop.store(true, Ordering::Relaxed);
+                outcome
+            });
             match outcome.best_move {
                 Some(mv) => println!("bestmove {mv}"),
                 None => println!("bestmove 0000"),
@@ -263,11 +296,10 @@ impl Engine {
                 Ok(millis) => self.move_overhead = millis.min(MAX_MOVE_OVERHEAD),
                 Err(_) => println!("info string ignoring Move Overhead: {value} is not a number"),
             },
-            "threads" => {
-                if value.trim() != "1" {
-                    println!("info string Ferrook searches with one thread for now");
-                }
-            }
+            "threads" => match value.trim().parse::<usize>() {
+                Ok(threads) => self.threads = threads.clamp(1, MAX_THREADS),
+                Err(_) => println!("info string ignoring Threads: {value} is not a number"),
+            },
             "evalfile" => {
                 if value.is_empty() || value == BUILT_IN_NETWORK {
                     crate::nnue::choose(None);
@@ -298,7 +330,7 @@ fn identify() {
     println!("id name Ferrook {}", env!("CARGO_PKG_VERSION"));
     println!("id author The Ferrook developers");
     println!("option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}");
-    println!("option name Threads type spin default 1 min 1 max 1");
+    println!("option name Threads type spin default 1 min 1 max {MAX_THREADS}");
     println!(
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
@@ -444,13 +476,33 @@ mod tests {
             thread::yield_now();
         }
         engine.stop_search();
-        let learnt = |engine: &Engine| !engine.histories.as_ref().unwrap().is_empty();
+        let learnt = |engine: &Engine| {
+            engine
+                .histories
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|histories| !histories.is_empty())
+        };
         assert!(learnt(&engine));
         // The next move of the game keeps them; a new game starts afresh.
         engine.handle("position startpos moves e2e4");
         assert!(learnt(&engine));
         engine.handle("ucinewgame");
         assert!(!learnt(&engine));
+    }
+
+    #[test]
+    fn the_threads_option_is_kept_within_bounds() {
+        let mut engine = Engine::new();
+        let threads = |engine: &mut Engine, value: &str| {
+            engine.set_option(&["name", "Threads", "value", value]);
+            engine.threads
+        };
+        assert_eq!(threads(&mut engine, "4"), 4);
+        assert_eq!(threads(&mut engine, "0"), 1);
+        assert_eq!(threads(&mut engine, "999"), MAX_THREADS);
+        assert_eq!(threads(&mut engine, "lots"), MAX_THREADS);
     }
 
     #[test]

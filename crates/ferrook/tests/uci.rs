@@ -318,3 +318,45 @@ fn quits_even_during_a_search() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn searches_with_several_threads() {
+    let mut engine = Engine::start();
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    let after = format!("{start} moves e2e4 e7e5");
+    engine.send("setoption name Threads value 4");
+    engine.send("position startpos moves e2e4 e7e5");
+    engine.send("go depth 8");
+    assert_legal(&after, best_move(&engine.until("bestmove")));
+    // With helpers too, an infinite search holds its move until stop.
+    engine.send("go infinite");
+    no_bestmove_for(&engine, Duration::from_millis(300));
+    engine.send("stop");
+    assert_legal(&after, best_move(&engine.until("bestmove")));
+    // Fewer threads, then more, and a new game in between.
+    engine.send("setoption name Threads value 2");
+    engine.send("go depth 6");
+    assert_legal(&after, best_move(&engine.until("bestmove")));
+    engine.send("setoption name Threads value 3");
+    engine.send("ucinewgame");
+    engine.send("position startpos");
+    engine.send("go movetime 200");
+    assert_legal(start, best_move(&engine.until("bestmove")));
+}
+
+#[test]
+fn quits_during_a_search_with_several_threads() {
+    let mut engine = Engine::start();
+    engine.send("setoption name Threads value 4");
+    engine.send("go infinite");
+    engine.send("quit");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(status) = engine.child.try_wait().expect("the engine's status") {
+            assert!(status.success());
+            return;
+        }
+        assert!(Instant::now() < deadline, "the engine did not quit");
+        thread::sleep(Duration::from_millis(20));
+    }
+}

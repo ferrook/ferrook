@@ -74,7 +74,7 @@
 //! if it passes an SPRT test.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
@@ -156,6 +156,13 @@ pub struct Search<'a> {
     computed: [bool; MAX_PLY + 1],
     /// The evaluation network, the current one when the search began.
     network: Arc<Network>,
+    /// A helper thread of a main search (see [`Search::helper`]).
+    helper: bool,
+    /// The nodes the helper threads have searched: a helper adds to it,
+    /// the main search reports them with its own.
+    shared_nodes: Option<&'a AtomicU64>,
+    /// How many of this helper's nodes are already in `shared_nodes`.
+    published_nodes: u64,
 }
 
 /// What searches learn about moves and static evaluations, kept from one
@@ -269,13 +276,55 @@ impl<'a> Search<'a> {
             changes: Box::new([Change::NONE; MAX_PLY + 1]),
             computed: std::array::from_fn(|ply| ply == 0),
             network,
+            helper: false,
+            shared_nodes: None,
+            published_nodes: 0,
+        }
+    }
+
+    /// Makes this search a helper thread of a main search (Lazy SMP, CPW
+    /// "Lazy SMP"): it searches the same root through the shared table,
+    /// prints nothing, has no clock, and stops when the stop flag is set;
+    /// it adds its nodes to `nodes`. The main search decides the move.
+    pub fn helper(mut self, nodes: &'a AtomicU64) -> Search<'a> {
+        self.helper = true;
+        self.verbose = false;
+        self.budget = None;
+        self.shared_nodes = Some(nodes);
+        self
+    }
+
+    /// Makes this main search report the nodes its helpers count in
+    /// `nodes` with its own.
+    pub fn with_helpers(mut self, nodes: &'a AtomicU64) -> Search<'a> {
+        self.shared_nodes = Some(nodes);
+        self
+    }
+
+    /// All nodes searched so far: this search's, and its helpers' when it
+    /// is a main search.
+    fn total_nodes(&self) -> u64 {
+        match self.shared_nodes {
+            Some(shared) if !self.helper => self.nodes + shared.load(Ordering::Relaxed),
+            _ => self.nodes,
+        }
+    }
+
+    /// Adds this helper's nodes since the last call to the shared count.
+    fn publish_nodes(&mut self) {
+        if let (true, Some(shared)) = (self.helper, self.shared_nodes) {
+            shared.fetch_add(self.nodes - self.published_nodes, Ordering::Relaxed);
+            self.published_nodes = self.nodes;
         }
     }
 
     /// Searches deeper and deeper until a limit is reached, and returns the
     /// best move of the last completed iteration.
     pub fn run(&mut self, root: &Position) -> Outcome {
-        self.table.new_search();
+        // Once per search: the main thread marks it, not its helpers.
+        if !self.helper {
+            self.table.new_search();
+        }
         let mut outcome = Outcome {
             best_move: self.root_moves.first().copied(),
             score: if self.root_moves.is_empty() && root.in_check() {
@@ -363,11 +412,13 @@ impl<'a> Search<'a> {
             }
         }
         outcome.nodes = self.nodes;
+        self.publish_nodes();
         if self.verbose {
             // The protocol asks for the final statistics before bestmove.
             let millis = self.start.elapsed().as_millis();
-            let nps = (u128::from(self.nodes) * 1000) / millis.max(1);
-            println!("info nodes {} nps {nps} time {millis}", self.nodes);
+            let nodes = self.total_nodes();
+            let nps = (u128::from(nodes) * 1000) / millis.max(1);
+            println!("info nodes {nodes} nps {nps} time {millis}");
         }
         outcome
     }
@@ -1034,6 +1085,7 @@ impl<'a> Search<'a> {
         if self.limits.nodes.is_some_and(|limit| self.nodes >= limit) {
             self.aborted = true;
         } else if self.nodes.is_multiple_of(1024) {
+            self.publish_nodes();
             let out_of_time = self.completed_depth >= 1
                 && self
                     .budget
@@ -1048,7 +1100,8 @@ impl<'a> Search<'a> {
     fn report(&self, depth: u32, score: Score) {
         let elapsed = self.start.elapsed();
         let millis = elapsed.as_millis();
-        let nps = (u128::from(self.nodes) * 1000) / millis.max(1);
+        let nodes = self.total_nodes();
+        let nps = (u128::from(nodes) * 1000) / millis.max(1);
         let pv: Vec<String> = self.pv[0][..self.pv_length[0]]
             .iter()
             .map(Move::to_string)
@@ -1057,7 +1110,7 @@ impl<'a> Search<'a> {
             "info depth {depth} seldepth {} score {} nodes {} nps {nps} hashfull {} time {millis} pv {}",
             self.seldepth.max(depth as usize),
             uci_score(score),
-            self.nodes,
+            nodes,
             self.table.hashfull(),
             pv.join(" ")
         );
