@@ -112,7 +112,7 @@ pub struct Outcome {
 }
 
 pub struct Search<'a> {
-    table: &'a mut TranspositionTable,
+    table: &'a TranspositionTable,
     stop: &'a AtomicBool,
     limits: &'a Limits,
     budget: Option<Budget>,
@@ -214,7 +214,7 @@ impl<'a> Search<'a> {
     // One argument more than Clippy's default limit, all of them needed.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        table: &'a mut TranspositionTable,
+        table: &'a TranspositionTable,
         histories: &'a mut Histories,
         stop: &'a AtomicBool,
         limits: &'a Limits,
@@ -1333,14 +1333,14 @@ mod tests {
 
     fn search_with(fen: &str, depth: u32, history: &[u64]) -> Outcome {
         let position = Position::from_fen(fen).unwrap();
-        let mut table = TranspositionTable::new(4);
+        let table = TranspositionTable::new(4);
         let stop = AtomicBool::new(false);
         let limits = Limits {
             depth: Some(depth),
             ..Limits::default()
         };
         Search::new(
-            &mut table,
+            &table,
             &mut Histories::new(),
             &stop,
             &limits,
@@ -1584,14 +1584,14 @@ mod tests {
         // to cut the line short: the table had the score but not the moves.
         let fen = "r2qkbnr/ppp2ppp/2np4/4N3/2B1P3/2N5/PPPP1PPP/R1BbK2R w KQkq - 0 6";
         let position = Position::from_fen(fen).unwrap();
-        let mut table = TranspositionTable::new(4);
+        let table = TranspositionTable::new(4);
         let stop = AtomicBool::new(false);
         let deep = Limits {
             depth: Some(6),
             ..Limits::default()
         };
         let outcome = Search::new(
-            &mut table,
+            &table,
             &mut Histories::new(),
             &stop,
             &deep,
@@ -1608,7 +1608,7 @@ mod tests {
                 ..Limits::default()
             };
             let outcome = Search::new(
-                &mut table,
+                &table,
                 &mut Histories::new(),
                 &stop,
                 &limits,
@@ -1630,12 +1630,12 @@ mod tests {
         // Black, not in check, has no legal move; the static evaluation
         // would say Black is a queen down.
         let position = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let mut histories = Histories::new();
         let stop = AtomicBool::new(false);
         let limits = Limits::default();
         let mut search = Search::new(
-            &mut table,
+            &table,
             &mut histories,
             &stop,
             &limits,
@@ -1650,12 +1650,12 @@ mod tests {
     #[test]
     fn the_correction_history_learns_a_pawn_structures_error() {
         let start = Position::startpos();
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let mut histories = Histories::new();
         let stop = AtomicBool::new(false);
         let limits = Limits::default();
         let mut search = Search::new(
-            &mut table,
+            &table,
             &mut histories,
             &stop,
             &limits,
@@ -1699,7 +1699,7 @@ mod tests {
     #[test]
     fn respects_search_moves_and_node_limits() {
         let position = Position::startpos();
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let stop = AtomicBool::new(false);
         let limits = Limits {
             depth: Some(3),
@@ -1707,7 +1707,7 @@ mod tests {
             ..Limits::default()
         };
         let outcome = Search::new(
-            &mut table,
+            &table,
             &mut Histories::new(),
             &stop,
             &limits,
@@ -1724,7 +1724,7 @@ mod tests {
             ..Limits::default()
         };
         let outcome = Search::new(
-            &mut table,
+            &table,
             &mut Histories::new(),
             &stop,
             &limits,
@@ -1741,7 +1741,7 @@ mod tests {
     #[test]
     fn a_stop_before_the_first_iteration_still_gives_a_legal_move() {
         let position = Position::startpos();
-        let mut table = TranspositionTable::new(1);
+        let table = TranspositionTable::new(1);
         let stop = AtomicBool::new(true);
         let limits = Limits {
             infinite: true,
@@ -1750,7 +1750,7 @@ mod tests {
         // The stop flag is read every 1,024 nodes, so depth 1 finishes or
         // the first move is played; either way the move is legal.
         let outcome = Search::new(
-            &mut table,
+            &table,
             &mut Histories::new(),
             &stop,
             &limits,

@@ -358,9 +358,9 @@ pub fn play_game(
         soft_nodes: Some(options.nodes),
         ..Limits::default()
     };
-    let mut search = |position: &Position, keys: &[u64], histories: &mut Histories| {
+    let search = |position: &Position, keys: &[u64], histories: &mut Histories| {
         Search::new(
-            &mut *table,
+            &*table,
             histories,
             &stop,
             &limits,

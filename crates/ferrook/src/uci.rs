@@ -208,9 +208,9 @@ impl Engine {
         let position = self.position.clone();
         let history = self.history.clone();
         self.worker = Some(thread::spawn(move || {
-            let (mut table, mut histories) = (table, histories);
+            let (table, mut histories) = (table, histories);
             let outcome = Search::new(
-                &mut table,
+                &table,
                 &mut histories,
                 &stop,
                 &limits,
