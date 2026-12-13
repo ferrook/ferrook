@@ -1,11 +1,15 @@
 [package]
 name = "ferrook-core"
 description = "Board representation and move generation for the Ferrook chess engine"
+readme = "README.md"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 # shakmaty is an independent implementation of the rules, used only to test
 # move generation against; nothing of it is in the engine.

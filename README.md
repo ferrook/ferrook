@@ -39,6 +39,14 @@ The engine is `target/release/ferrook`; point a UCI chess GUI at it. The UCI opt
 
 A change that alters how the engine plays is kept only if it passes a test of games: `tools/sprt.py` plays two commits against each other with fastchess until a sequential probability ratio test decides. `tools/spsa.py` tunes the search's parameters. `tools/README.md` explains both.
 
+## Credits
+
+Ferrook's code is written from published descriptions, mostly the pages of the [Chess Programming Wiki](https://www.chessprogramming.org/) and the papers they cite. The commit that adds a technique names where its idea came from.
+
+Some ideas came from other programs, through reports written in prose by a reader who studied their source, so that Ferrook's code was never written from theirs. The programs were the engines Stockfish, Ethereal, Weiss, Reckless, Viridithas, Stormphrax and Carp, the move-generation library cozy-chess, and the testing tools OpenBench and fastchess. One commit does not say so: ProbCut's modern form, with a quiescence search before the shallower search and a check of the transposition table, came from the report on Stockfish, Ethereal, Weiss, Reckless and Viridithas, though its commit credits only the Chess Programming Wiki and Buro. Its depths, and the depth at which aspiration windows start, match earlier versions of Stockfish.
+
+Ferrook relies on others' tools as well: [bullet](https://github.com/jw1912/bullet) trains its networks, [shakmaty](https://github.com/niklasf/shakmaty) checks its move generation in the tests, and [fastchess](https://github.com/Disservin/fastchess) plays its test matches.
+
 ## License
 
 Ferrook is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE) for the full text.

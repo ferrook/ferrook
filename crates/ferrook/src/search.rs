@@ -1210,8 +1210,8 @@ fn see_pruning_margin(depth: i32, quiet: bool) -> Score {
 const LMP_MAX_DEPTH: i32 = 6;
 
 /// How many quiet moves are searched at `depth` before late-move pruning
-/// skips the rest: three plus the square of the depth, or half as many when
-/// the side to move is not `improving`.
+/// skips the rest: `lmp_base` plus the square of the depth, or half as many
+/// when the side to move is not `improving`.
 fn late_move_count(depth: i32, improving: bool) -> usize {
     let count = (tune::lmp_base() + depth * depth) as usize;
     if improving { count } else { count / 2 }
