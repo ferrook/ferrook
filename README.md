@@ -11,7 +11,7 @@
 
 The name joins *ferrum*, Latin for iron, and *rook*.
 
-Status: early development, with no release yet. Ferrook plays chess over UCI. It evaluates positions with a neural network of the NNUE kind, 768 inputs and 512 hidden units per side, and searches with a principal-variation search that uses null-move pruning, late-move reductions, singular extensions, ProbCut and other pruning techniques, orders moves by killers and histories, and has its parameters tuned by SPSA. Each of these refinements, and each new network, was kept only after a test of games found that it made the engine stronger.
+Status: version 0.1.0, the first release. Ferrook plays chess over UCI. It evaluates positions with a neural network of the NNUE kind, 768 inputs and 512 hidden units per side, and searches with a principal-variation search that uses null-move pruning, late-move reductions, singular extensions, ProbCut and other pruning techniques, orders moves by killers and histories, has its parameters tuned by SPSA, and runs on as many threads as it is given (Lazy SMP). Each of these refinements, and each new network, was kept only after a test of games found that it made the engine stronger.
 
 ## Networks
 
@@ -21,6 +21,10 @@ Ferrook trains its networks itself, with [bullet](https://github.com/jw1912/bull
 
 [crates/ferrook/networks/README.md](crates/ferrook/networks/README.md) records each network's data, training and test results; [trainer/README.md](trainer/README.md) describes how the data is made and the networks are trained.
 
+## Downloads
+
+Each [release](https://github.com/ferrook/ferrook/releases) has ready-made engines for Windows and Linux on x86-64, at several CPU levels, and for 64-bit Arm on Linux and macOS; its notes say which build suits which CPU. `cargo install ferrook` builds the engine from [crates.io](https://crates.io/crates/ferrook) instead; add `RUSTFLAGS="-C target-cpu=native"` for your CPU's full speed.
+
 ## Building
 
 Ferrook builds with the Rust toolchain pinned in `rust-toolchain.toml`:
@@ -29,7 +33,7 @@ Ferrook builds with the Rust toolchain pinned in `rust-toolchain.toml`:
 cargo build --release
 ```
 
-The engine is `target/release/ferrook`; point a UCI chess GUI at it. The UCI option `EvalFile` loads another network file. A few commands help development:
+The engine is `target/release/ferrook`; point a UCI chess GUI at it. Its UCI options are `Hash` (MiB, default 16), `Threads` (1–256), `Move Overhead` (milliseconds kept back on each move, default 5) and `EvalFile` (another network file). A few commands help development:
 - `ferrook bench` searches a fixed set of positions and prints the node count, which identifies the search and the network, and the speed.
 - `ferrook perft <depth> [<fen>]` counts the legal move sequences of a given length from a position.
 - `ferrook eval [<fen>]` prints the network's evaluation of a position, for the side to move.
