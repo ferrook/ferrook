@@ -991,8 +991,7 @@ impl<'a> Search<'a> {
         }
         for next in valid + 1..=ply {
             let (before, after) = self.accumulators.split_at_mut(next);
-            after[0].clone_from(&before[next - 1]);
-            after[0].apply(&self.network, &self.changes[next]);
+            after[0].apply_from(&before[next - 1], &self.network, &self.changes[next]);
             self.computed[next] = true;
         }
         self.accumulators[ply]

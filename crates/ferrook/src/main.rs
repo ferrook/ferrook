@@ -22,6 +22,7 @@ mod nnue;
 mod perft;
 mod search;
 mod see;
+mod simd;
 mod time;
 mod tt;
 mod tune;

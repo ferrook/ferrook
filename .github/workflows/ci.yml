@@ -151,11 +151,70 @@ jobs:
       - name: Test (release)
         run: cargo test --workspace --locked --release
 
+  # The network's vector code (crates/ferrook/src/simd.rs): builds for AVX2
+  # and AVX-512, with and without VNNI, lint, test and bench it where the
+  # runner's CPU has the instructions; the arm64 jobs above cover NEON.
+  test-simd:
+    name: Test (x86-64 Linux, ${{ matrix.level }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { level: avx2, rustflags: '-C target-cpu=x86-64-v3', need: 'avx2 bmi2 fma' }
+          - { level: avx512, rustflags: '-C target-cpu=x86-64-v4', need: 'avx512f avx512bw avx512cd avx512dq avx512vl' }
+          - { level: avx512vnni, rustflags: '-C target-cpu=x86-64-v4 -C target-feature=+avx512vnni', need: 'avx512f avx512bw avx512cd avx512dq avx512vl avx512_vnni' }
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      CARGO_BUILD_WARNINGS: deny
+    steps:
+      - name: Check the CPU
+        id: cpu
+        run: |
+          for feature in ${{ matrix.need }}; do
+            if ! grep -m 1 '^flags' /proc/cpuinfo | grep -qw "$feature"; then
+              echo "::notice::this runner's CPU lacks $feature, so the ${{ matrix.level }} build is not tested"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+      - uses: actions/checkout@v7
+        if: steps.cpu.outputs.skip != 'true'
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain
+        if: steps.cpu.outputs.skip != 'true'
+        run: rustup toolchain install --no-self-update
+      - name: Clippy
+        if: steps.cpu.outputs.skip != 'true'
+        run: cargo clippy -p ferrook --all-targets --locked -- -D warnings
+      - name: Test (release)
+        if: steps.cpu.outputs.skip != 'true'
+        run: cargo test -p ferrook --locked --release
+      - name: Bench
+        if: steps.cpu.outputs.skip != 'true'
+        run: |
+          cargo build -p ferrook --locked --release
+          nodes=$(./target/release/ferrook bench | sed -nE 's/^([0-9]+) nodes [0-9]+ nps$/\1/p' | tail -n 1)
+          if [[ -z $nodes ]]; then
+            echo "::error::bench printed no '<nodes> nodes <nps> nps' line"
+            exit 1
+          fi
+          echo "$nodes x86-64-${{ matrix.level }} ubuntu-24.04" > "bench-simd-${{ matrix.level }}.txt"
+      - uses: actions/upload-artifact@v7
+        if: steps.cpu.outputs.skip != 'true'
+        with:
+          name: bench-simd-${{ matrix.level }}
+          path: bench-simd-${{ matrix.level }}.txt
+          if-no-files-found: error
+          retention-days: 7
+
   # The bench node count identifies the search; it must be the same on every
   # machine (OpenBench requires this too).
   bench:
     name: Bench agreement
-    needs: test
+    needs: [test, test-simd]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

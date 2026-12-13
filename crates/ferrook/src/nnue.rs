@@ -28,11 +28,12 @@ use std::sync::{Arc, LazyLock, RwLock};
 use ferrook_core::{Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
+use crate::simd;
 
 /// The width of each side's hidden layer.
 pub const HIDDEN: usize = 512;
 /// The scale of the hidden layer's weights and biases.
-const QA: i32 = 255;
+pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
 const QB: i32 = 64;
 /// Centipawns per unit of the network's output: the trainer fits
@@ -42,14 +43,7 @@ const SCALE: i32 = 400;
 const MAX_PIECES: i32 = 32;
 /// The largest output weight for which an activation times the weight fits
 /// in 16 bits: `QA * 128` is 32,640.
-const MAX_OUTPUT_WEIGHT: i32 = i16::MAX as i32 / QA;
-/// How many output terms [`dot`] adds in 32 bits before moving the sum to
-/// 64: each term is at most `QA² * MAX_OUTPUT_WEIGHT`, and 256 of them,
-/// 2,130,739,200, still fit.
-const CHUNK: usize = if HIDDEN < 256 { HIDDEN } else { 256 };
-const _: () =
-    assert!(CHUNK as i64 * (QA as i64 * QA as i64) * MAX_OUTPUT_WEIGHT as i64 <= i32::MAX as i64);
-const _: () = assert!(HIDDEN.is_multiple_of(CHUNK));
+pub(crate) const MAX_OUTPUT_WEIGHT: i32 = i16::MAX as i32 / QA;
 
 /// The network built into the engine.
 static BUILT_IN: &[u8] = include_bytes!("../networks/default.bin");
@@ -161,8 +155,8 @@ impl Network {
 
     /// Checks that no sum can overflow. An accumulator value is a bias plus
     /// at most one weight per piece, in 16 bits. An output weight times an
-    /// activation must fit in 16 bits too; [`dot`] then sums the output
-    /// terms exactly, whatever the width.
+    /// activation must fit in 16 bits too; [`simd::dot`] then sums the
+    /// output terms exactly, whatever the width.
     fn check_bounds(&self) -> Result<(), String> {
         let largest = |layer: &Layer| {
             layer
@@ -232,62 +226,46 @@ impl Accumulator {
         }
     }
 
-    fn remove(&mut self, network: &Network, piece: Piece, square: Square) {
+    /// The accumulators after a move, from `parent`, those before it (see
+    /// [`Change`]): for each side, the parent's layer minus the columns of
+    /// the pieces the move removes, plus those of the pieces it adds, in
+    /// one pass over the layer.
+    pub fn apply_from(&mut self, parent: &Accumulator, network: &Network, change: &Change) {
         for perspective in Color::ALL {
-            let column = &network.hidden_weights[input(perspective, piece, square)];
-            for (value, weight) in self.sides[perspective.index()].0.iter_mut().zip(&column.0) {
-                *value -= *weight;
+            let mut subtract = [&network.hidden_bias; 2];
+            let mut removed = 0;
+            for &(piece, square) in change.removed() {
+                subtract[removed] = &network.hidden_weights[input(perspective, piece, square)];
+                removed += 1;
             }
-        }
-    }
-
-    /// Updates the accumulators for a move: see [`Change`].
-    pub fn apply(&mut self, network: &Network, change: &Change) {
-        for &(piece, square) in change.removed() {
-            self.remove(network, piece, square);
-        }
-        for &(piece, square) in change.added() {
-            self.add(network, piece, square);
+            let mut add = [&network.hidden_bias; 2];
+            let mut added = 0;
+            for &(piece, square) in change.added() {
+                add[added] = &network.hidden_weights[input(perspective, piece, square)];
+                added += 1;
+            }
+            let side = perspective.index();
+            simd::update(
+                &mut self.sides[side],
+                &parent.sides[side],
+                &subtract[..removed],
+                &add[..added],
+            );
         }
     }
 
     /// The network's output in centipawns, for `side` to move.
     ///
-    /// [`dot`] sums the terms exactly in 64 bits, where even the widest
-    /// network's largest output is far from overflowing.
+    /// [`simd::dot`] sums the terms exactly in 64 bits, where even the
+    /// widest network's largest output is far from overflowing.
     pub fn evaluate(&self, network: &Network, side: Color) -> Score {
         let ours = &self.sides[side.index()];
         let theirs = &self.sides[(!side).index()];
-        let sum = dot(ours, &network.output_weights[0]) + dot(theirs, &network.output_weights[1]);
+        let sum = simd::dot(ours, &network.output_weights[0])
+            + simd::dot(theirs, &network.output_weights[1]);
         let output = sum / i64::from(QA) + i64::from(network.output_bias);
         (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
     }
-}
-
-/// The sum over the layer of `clamp(value, 0, QA)²` times the weight.
-///
-/// The activation times the weight fits in 16 bits, since
-/// [`Network::check_bounds`] keeps the output weights within
-/// [`MAX_OUTPUT_WEIGHT`]; multiplying that by the activation again in 32
-/// bits gives the same sum as the plain formula, in the shape of a
-/// multiply-add that vector units do in one step. The terms are added in
-/// 32 bits [`CHUNK`] at a time, which cannot overflow, and the chunks' sums
-/// in 64.
-fn dot(layer: &Layer, weights: &Layer) -> i64 {
-    let (values, _) = layer.0.as_chunks::<CHUNK>();
-    let (weights, _) = weights.0.as_chunks::<CHUNK>();
-    values
-        .iter()
-        .zip(weights)
-        .map(|(values, weights)| {
-            let mut sum = 0i32;
-            for (&value, &weight) in values.iter().zip(weights) {
-                let activation = value.clamp(0, QA as i16);
-                sum += i32::from(activation * weight) * i32::from(activation);
-            }
-            i64::from(sum)
-        })
-        .sum()
 }
 
 /// What a move changes on the board: at most two pieces removed and two
@@ -416,13 +394,13 @@ mod tests {
                 let mut child = position.clone();
                 child.play(mv);
                 let mut updated = start.clone();
-                updated.apply(&NETWORK, &Change::of(&position, mv));
+                updated.apply_from(&start, &NETWORK, &Change::of(&position, mv));
                 assert_eq!(updated, Accumulator::new(&NETWORK, &child), "{fen} {mv}");
                 for &reply in &child.legal_moves() {
                     let mut grandchild = child.clone();
                     grandchild.play(reply);
                     let mut twice = updated.clone();
-                    twice.apply(&NETWORK, &Change::of(&child, reply));
+                    twice.apply_from(&updated, &NETWORK, &Change::of(&child, reply));
                     assert_eq!(
                         twice,
                         Accumulator::new(&NETWORK, &grandchild),
@@ -444,9 +422,11 @@ mod tests {
     #[test]
     fn a_null_move_changes_nothing() {
         let position = Position::startpos();
-        let mut accumulator = Accumulator::new(&NETWORK, &position);
-        accumulator.apply(&NETWORK, &Change::NONE);
-        assert_eq!(accumulator, Accumulator::new(&NETWORK, &position));
+        let accumulator = Accumulator::new(&NETWORK, &position);
+        // Overwritten whole: start from another position's accumulators.
+        let mut after = Accumulator::new(&NETWORK, &Position::from_fen(FENS[1]).unwrap());
+        after.apply_from(&accumulator, &NETWORK, &Change::NONE);
+        assert_eq!(after, accumulator);
     }
 
     #[test]
