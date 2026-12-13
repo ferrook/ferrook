@@ -1,0 +1,154 @@
+name: Release
+
+# Builds Ferrook for each platform and CPU level and checks each build's bench
+# where the runner's CPU can run it. A tag v* also drafts a GitHub release with
+# the archives, the clean lineage's network and SHA256SUMS; a pull request that
+# changes this file, or a manual run, only builds and checks.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86-64 at four levels: v2 (SSE4.2 and POPCNT); avx2 (x86-64-v3
+        # without BMI2, for AMD CPUs before Zen 3, whose PEXT is slow); bmi2
+        # (x86-64-v3, slider attacks indexed by PEXT); avx512 (x86-64-v4).
+        # Linux builds link musl statically, so they run on any distribution;
+        # Windows builds link the C runtime statically.
+        include:
+          - { name: linux-x86-64-v2, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: v2, rustflags: '-C target-cpu=x86-64-v2' }
+          - { name: linux-x86-64-avx2, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: avx2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=-bmi2' }
+          - { name: linux-x86-64-bmi2, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: bmi2, rustflags: '-C target-cpu=x86-64-v3' }
+          - { name: linux-x86-64-avx512, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: avx512, rustflags: '-C target-cpu=x86-64-v4' }
+          - { name: windows-x86-64-v2, os: windows-2025, target: x86_64-pc-windows-msvc, level: v2, rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+crt-static' }
+          - { name: windows-x86-64-avx2, os: windows-2025, target: x86_64-pc-windows-msvc, level: avx2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=-bmi2,+crt-static' }
+          - { name: windows-x86-64-bmi2, os: windows-2025, target: x86_64-pc-windows-msvc, level: bmi2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static' }
+          - { name: windows-x86-64-avx512, os: windows-2025, target: x86_64-pc-windows-msvc, level: avx512, rustflags: '-C target-cpu=x86-64-v4 -C target-feature=+crt-static' }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, level: any, rustflags: '' }
+          - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin, level: any, rustflags: '' }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # The whole history, to find the last "Bench:" line.
+          fetch-depth: 0
+      - name: Install the pinned toolchain and the target
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add ${{ matrix.target }}
+      # With --target, RUSTFLAGS reach only the engine, not build.rs, which
+      # runs on the runner itself.
+      - name: Build
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+          MACOSX_DEPLOYMENT_TARGET: '11.0'
+        run: cargo build --release --locked -p ferrook --target ${{ matrix.target }}
+      - name: Check the bench, if this runner's CPU can run the build
+        run: |
+          exe=target/${{ matrix.target }}/release/ferrook
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=$exe.exe; fi
+          case "${{ matrix.level }}/$RUNNER_OS" in
+            avx2/Linux) need="avx2 fma bmi1" ;;
+            bmi2/Linux) need="avx2 fma bmi1 bmi2" ;;
+            avx512/Linux) need="avx512f avx512bw avx512cd avx512dq avx512vl" ;;
+            avx2/Windows) need="Avx2 Fma Bmi1" ;;
+            bmi2/Windows) need="Avx2 Fma Bmi1 Bmi2" ;;
+            avx512/Windows) need="Avx512F Avx512BW Avx512CD Avx512DQ Avx512F+VL" ;;
+            *) need="" ;;
+          esac
+          for feature in $need; do
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              grep -m 1 '^flags' /proc/cpuinfo | grep -qw "$feature" && continue
+            else
+              [[ $(pwsh -NoProfile -Command "[System.Runtime.Intrinsics.X86.$feature]::IsSupported") == True* ]] && continue
+            fi
+            echo "::notice::${{ matrix.name }}: this runner's CPU lacks $feature, so its bench is not checked"
+            exit 0
+          done
+          # The last commit whose message has a Bench line; nothing in this
+          # pipeline stops reading early, so git gets no SIGPIPE.
+          expected=$(git log -1 -E --grep='^Bench: [0-9]+$' --format=%B | grep -E '^Bench: [0-9]+$' | tail -n 1 | cut -d ' ' -f 2)
+          if [[ -z "$expected" ]]; then
+            echo "::error::no Bench line in the history"
+            exit 1
+          fi
+          result=$("$exe" bench | tail -n 1)
+          echo "$result (expected $expected nodes)"
+          if [[ "${result%% *}" != "$expected" ]]; then
+            echo "::error::${{ matrix.name }}: bench gives ${result%% *} nodes, the history says $expected"
+            exit 1
+          fi
+      - name: Package
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#v}; else version=dev-${GITHUB_SHA::8}; fi
+          name=ferrook-$version-${{ matrix.name }}
+          mkdir "$name"
+          exe=target/${{ matrix.target }}/release/ferrook
+          # The engine is named like its archive, version and level included, as
+          # CCRL's testers ask, so that several builds can sit side by side.
+          if [[ "$RUNNER_OS" == Windows ]]; then cp "$exe.exe" "$name/$name.exe"; else cp "$exe" "$name/$name"; fi
+          cp README.md LICENSE "$name/"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            echo "ARCHIVE=$name.zip" >> "$GITHUB_ENV"
+          else
+            tar -czf "$name.tar.gz" "$name"
+            echo "ARCHIVE=$name.tar.gz" >> "$GITHUB_ENV"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    name: Draft the release
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Add the clean network and the checksums
+        run: |
+          cp crates/ferrook/networks/clean.bin "dist/ferrook-${GITHUB_REF_NAME#v}-clean.bin"
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
+          --draft --verify-tag --title "Ferrook ${GITHUB_REF_NAME#v}"
+          --notes "Release notes follow."
