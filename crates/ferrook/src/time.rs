@@ -21,6 +21,13 @@
 //! it, the clock settles between about 0.35 and 0.75 s at 8+0.08 for any
 //! k up to 3.
 //!
+//! That reserve, about nine increments, protects a small increment; with a
+//! big one it only hoards: at 1+2 the clock settled near 19 s. So the
+//! increments are counted in units of at most [`RESERVE_UNIT`]: of a bigger
+//! increment, the part beyond the unit is spent in full, fading over the
+//! same window as the rest, and the reserve stays that of a 100 ms
+//! increment, until the cap of four-fifths of the clock takes over.
+//!
 //! An iteration that does not finish is thrown away, so the search does not
 //! start one that is unlikely to finish: see [`Budget::starts_another`]. That
 //! keeps the time per move near the soft limit on average. Without it, an
@@ -35,6 +42,10 @@ use ferrook_core::Color;
 /// The default of the Move Overhead option: milliseconds kept back on
 /// every move for the GUI and the operating system.
 pub const MOVE_OVERHEAD: u64 = 5;
+
+/// The largest increment, in milliseconds, that the clock's reserve is
+/// measured in: see the module's description.
+pub const RESERVE_UNIT: u64 = 100;
 
 /// The parameters of a `go` command. Times are in milliseconds.
 #[derive(Clone, Debug, Default)]
@@ -149,10 +160,16 @@ impl Limits {
         let available = time.saturating_sub(self.move_overhead).max(1);
         let most = available * 4 / 5;
         let moves = self.moves_to_go.map_or(30, |moves| moves.clamp(1, 50));
-        // Three quarters of the increment above 10 increments on the clock,
-        // none below 2, and in between in proportion.
-        let ramp = time.saturating_sub(2 * increment).min(8 * increment);
-        let planned_increment = 3 * ramp / 32;
+        // Three quarters of the increment above 10 units on the clock, none
+        // below 2, and in between in proportion; the part of the increment
+        // beyond the unit counts in full, in the same proportion.
+        let unit = increment.min(RESERVE_UNIT);
+        let ramp = time.saturating_sub(2 * unit).min(8 * unit);
+        let planned_increment = if unit == 0 {
+            0
+        } else {
+            3 * ramp / 32 + (increment - unit) * ramp / (8 * unit)
+        };
         let soft = (time / moves + planned_increment)
             .saturating_sub(self.move_overhead)
             .min(most)
@@ -206,6 +223,22 @@ mod tests {
         assert_eq!(soft(800), (81, 243)); // 26 + 60 - 5
         assert_eq!(soft(400), (30, 90)); // 13 + 22 - 5
         assert_eq!(soft(160), (1, 3)); // 5 + 0 - 5, but at least 1
+    }
+
+    #[test]
+    fn a_big_increment_is_spent_almost_whole() {
+        // 1+2 with 20 s left: a thirtieth of the clock, 666 ms, plus three
+        // quarters of the 100 ms unit, 75, plus the other 1,900 ms of the
+        // increment, less the 5 ms overhead.
+        let soft = |time| millis(clock(time, 2_000, None).budget(Color::White).unwrap());
+        assert_eq!(soft(20_000), (2_636, 7_908));
+        // Below 10 units (1 s) the whole increment fades, as a 100 ms one
+        // would: with 600 ms, half of it counts (20 + 37 + 950 - 5), but no
+        // more than four-fifths of the clock.
+        assert_eq!(soft(600), (476, 476));
+        // Up to the unit, nothing changes: 10 s at 100 ms is 333 + 75 - 5.
+        let budget = clock(10_000, 100, None).budget(Color::White).unwrap();
+        assert_eq!(millis(budget), (403, 1_209));
     }
 
     #[test]
