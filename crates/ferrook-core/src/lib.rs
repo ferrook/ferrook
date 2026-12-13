@@ -42,6 +42,7 @@ pub mod record;
 pub mod rng;
 mod sliders;
 mod square;
+pub mod syzygy;
 mod unmake;
 mod zobrist;
 
