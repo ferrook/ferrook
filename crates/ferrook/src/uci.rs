@@ -41,6 +41,10 @@ const DEFAULT_HASH: usize = 16;
 const MAX_HASH: usize = 65_536;
 const MAX_THREADS: usize = 256;
 const MAX_MOVE_OVERHEAD: u64 = 5_000;
+/// The largest Syzygy tables there are, and SyzygyProbeLimit's default.
+const MAX_SYZYGY_PIECES: u32 = 7;
+/// The largest SyzygyProbeDepth.
+const MAX_SYZYGY_DEPTH: u32 = 100;
 
 /// The commands of the protocol. Words before the first of them on a line
 /// are skipped, as the protocol asks.
@@ -85,6 +89,11 @@ struct Engine {
     threads: usize,
     /// Milliseconds kept back on every move: the Move Overhead option.
     move_overhead: u64,
+    /// The SyzygyProbeLimit, SyzygyProbeDepth and Syzygy50MoveRule options
+    /// (SyzygyPath opens the tables at once: see [`crate::tablebase`]).
+    syzygy_probe_limit: u32,
+    syzygy_probe_depth: u32,
+    syzygy_rule50: bool,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
 }
@@ -106,6 +115,9 @@ impl Engine {
             hash_megabytes: DEFAULT_HASH,
             threads: 1,
             move_overhead: MOVE_OVERHEAD,
+            syzygy_probe_limit: MAX_SYZYGY_PIECES,
+            syzygy_probe_depth: 1,
+            syzygy_rule50: true,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -215,6 +227,9 @@ impl Engine {
     fn go(&mut self, args: &[&str], start: Instant) {
         let mut limits = parse_go(args);
         limits.move_overhead = self.move_overhead;
+        limits.syzygy_probe_limit = self.syzygy_probe_limit;
+        limits.syzygy_probe_depth = self.syzygy_probe_depth;
+        limits.syzygy_rule50 = self.syzygy_rule50;
         let table = self
             .table
             .take()
@@ -316,6 +331,26 @@ impl Engine {
                     }
                 }
             }
+            "syzygypath" => println!("info string {}", crate::tablebase::choose(&value)),
+            "syzygyprobelimit" => match value.trim().parse::<u32>() {
+                Ok(pieces) => self.syzygy_probe_limit = pieces.min(MAX_SYZYGY_PIECES),
+                Err(_) => {
+                    println!("info string ignoring SyzygyProbeLimit: {value} is not a number")
+                }
+            },
+            "syzygyprobedepth" => match value.trim().parse::<u32>() {
+                Ok(depth) => self.syzygy_probe_depth = depth.clamp(1, MAX_SYZYGY_DEPTH),
+                Err(_) => {
+                    println!("info string ignoring SyzygyProbeDepth: {value} is not a number")
+                }
+            },
+            "syzygy50moverule" => match value.trim().to_ascii_lowercase().as_str() {
+                "true" => self.syzygy_rule50 = true,
+                "false" => self.syzygy_rule50 = false,
+                _ => {
+                    println!("info string ignoring Syzygy50MoveRule: {value} is not true or false")
+                }
+            },
             #[cfg(feature = "tune")]
             other if crate::tune::set(other, &value) => {}
             _ => println!("info string ignoring the unknown option {name}"),
@@ -335,6 +370,12 @@ fn identify() {
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
     println!("option name EvalFile type string default {BUILT_IN_NETWORK}");
+    println!("option name SyzygyPath type string default <empty>");
+    println!(
+        "option name SyzygyProbeLimit type spin default {MAX_SYZYGY_PIECES} min 0 max {MAX_SYZYGY_PIECES}"
+    );
+    println!("option name SyzygyProbeDepth type spin default 1 min 1 max {MAX_SYZYGY_DEPTH}");
+    println!("option name Syzygy50MoveRule type check default true");
     #[cfg(feature = "tune")]
     for &(name, default, min, max) in crate::tune::OPTIONS {
         println!("option name {name} type spin default {default} min {min} max {max}");
@@ -490,6 +531,25 @@ mod tests {
         assert!(learnt(&engine));
         engine.handle("ucinewgame");
         assert!(!learnt(&engine));
+    }
+
+    #[test]
+    fn the_syzygy_options_are_kept_within_bounds() {
+        let mut engine = Engine::new();
+        engine.set_option(&["name", "SyzygyProbeLimit", "value", "5"]);
+        assert_eq!(engine.syzygy_probe_limit, 5);
+        engine.set_option(&["name", "SyzygyProbeLimit", "value", "9"]);
+        assert_eq!(engine.syzygy_probe_limit, MAX_SYZYGY_PIECES);
+        engine.set_option(&["name", "SyzygyProbeDepth", "value", "0"]);
+        assert_eq!(engine.syzygy_probe_depth, 1);
+        engine.set_option(&["name", "SyzygyProbeDepth", "value", "12"]);
+        assert_eq!(engine.syzygy_probe_depth, 12);
+        engine.set_option(&["name", "Syzygy50MoveRule", "value", "false"]);
+        assert!(!engine.syzygy_rule50);
+        engine.set_option(&["name", "Syzygy50MoveRule", "value", "maybe"]);
+        assert!(!engine.syzygy_rule50);
+        engine.set_option(&["name", "Syzygy50MoveRule", "value", "True"]);
+        assert!(engine.syzygy_rule50);
     }
 
     #[test]

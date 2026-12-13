@@ -360,3 +360,76 @@ fn quits_during_a_search_with_several_threads() {
         thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// The directories of Syzygy tables for the tests that need them, from the
+/// environment variable `FERROOK_SYZYGY_PATH` (the 3-4-5-piece set); without
+/// it those tests pass without checking anything.
+fn syzygy_path() -> Option<String> {
+    let path = std::env::var("FERROOK_SYZYGY_PATH").ok();
+    if path.is_none() {
+        eprintln!("skipped: FERROOK_SYZYGY_PATH is not set");
+    }
+    path
+}
+
+/// The score of the last info line with one, in centipawns.
+fn last_centipawns(lines: &[String]) -> Option<i32> {
+    lines.iter().rev().find_map(|line| {
+        let mut words = line.split_whitespace();
+        words.position(|word| word == "cp")?;
+        words.next()?.parse().ok()
+    })
+}
+
+#[test]
+fn reports_when_no_tables_are_found() {
+    let mut engine = Engine::start();
+    engine.send("setoption name SyzygyPath value /nonexistent/ferrook-syzygy");
+    engine.send("isready");
+    let lines = engine.until("readyok");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "info string no Syzygy tables found"),
+        "{lines:?}"
+    );
+    engine.send("position startpos");
+    engine.send("go depth 4");
+    let lines = engine.until("bestmove");
+    assert!(
+        lines.iter().all(|line| !line.contains("tbhits")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn the_tablebases_rank_the_root_and_cut_the_search() {
+    let Some(path) = syzygy_path() else { return };
+    let mut engine = Engine::start();
+    engine.send(&format!("setoption name SyzygyPath value {path}"));
+    engine.send("isready");
+    let lines = engine.until("readyok");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("info string found 145 WDL")),
+        "{lines:?}"
+    );
+    // K+Q against K: the tables rank the root's moves, and the search keeps
+    // to the best (it says so in tbhits).
+    engine.send("position fen 8/8/8/4k3/8/8/8/3QK3 w - - 0 1");
+    engine.send("go depth 8");
+    let lines = engine.until("bestmove");
+    assert!(
+        lines.iter().any(|line| line.contains(" tbhits 21 ")),
+        "{lines:?}"
+    );
+    assert_legal("8/8/8/4k3/8/8/8/3QK3 w - - 0 1", best_move(&lines));
+    // Six pieces: taking the rook leads into a won five-piece ending, which
+    // the search finds in the tables.
+    engine.send("position fen 8/5p2/3k4/8/2r2R2/8/3K1P2/8 w - - 0 1");
+    engine.send("go depth 8");
+    let lines = engine.until("bestmove");
+    assert_eq!(best_move(&lines), "f4c4", "{lines:?}");
+    assert_eq!(last_centipawns(&lines), Some(30_000), "{lines:?}");
+}

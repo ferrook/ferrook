@@ -71,6 +71,17 @@ pub struct Limits {
     /// Milliseconds kept back on every move for the GUI and the operating
     /// system. Not part of `go`: it comes from the Move Overhead option.
     pub move_overhead: u64,
+    /// The most pieces a position may have for the search to consult the
+    /// Syzygy tablebases, if any are loaded; 0 for never. Not part of `go`:
+    /// it comes from the SyzygyProbeLimit option.
+    pub syzygy_probe_limit: u32,
+    /// The least remaining depth at which the search probes a position with
+    /// exactly `syzygy_probe_limit` pieces; fewer are probed at any depth.
+    /// From the SyzygyProbeDepth option.
+    pub syzygy_probe_depth: u32,
+    /// Whether the fifty-move rule turns a tablebase win or loss it would
+    /// cut short into a draw: the Syzygy50MoveRule option.
+    pub syzygy_rule50: bool,
 }
 
 /// How long the search may run.

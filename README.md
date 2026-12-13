@@ -11,7 +11,7 @@
 
 The name joins *ferrum*, Latin for iron, and *rook*.
 
-Status: version 0.1.1. Ferrook plays chess over UCI. It evaluates positions with a neural network of the NNUE kind, 768 inputs and 512 hidden units per side, and searches with a principal-variation search that uses null-move pruning, late-move reductions, singular extensions, ProbCut and other pruning techniques, orders moves by killers and histories, has its parameters tuned by SPSA, and runs on as many threads as it is given (Lazy SMP). Each of these refinements, and each new network, was kept only after a test of games found that it made the engine stronger.
+Status: version 0.1.1. Ferrook plays chess over UCI. It evaluates positions with a neural network of the NNUE kind, 768 inputs and 512 hidden units per side, and searches with a principal-variation search that uses null-move pruning, late-move reductions, singular extensions, ProbCut and other pruning techniques, orders moves by killers and histories, has its parameters tuned by SPSA, and runs on as many threads as it is given (Lazy SMP). It plays endgames of up to seven pieces perfectly from Syzygy tablebases, when it is given them. Each of these refinements, and each new network, was kept only after a test of games found that it made the engine stronger.
 
 ## Networks
 
@@ -33,7 +33,7 @@ Ferrook builds with the Rust toolchain pinned in `rust-toolchain.toml`:
 cargo build --release
 ```
 
-The engine is `target/release/ferrook`; point a UCI chess GUI at it. Its UCI options are `Hash` (MiB, default 16), `Threads` (1–256), `Move Overhead` (milliseconds kept back on each move, default 5) and `EvalFile` (another network file). A few commands help development:
+The engine is `target/release/ferrook`; point a UCI chess GUI at it. Its UCI options are `Hash` (MiB, default 16), `Threads` (1–256), `Move Overhead` (milliseconds kept back on each move, default 5), `EvalFile` (another network file), and for Syzygy tablebases `SyzygyPath` (their directories, separated by `:`, or `;` on Windows), `SyzygyProbeLimit` (the most pieces to probe, default 7), `SyzygyProbeDepth` (the least depth to probe at that limit, default 1) and `Syzygy50MoveRule` (whether the fifty-move rule counts, default true). A few commands help development:
 - `ferrook bench` searches a fixed set of positions and prints the node count, which identifies the search and the network, and the speed.
 - `ferrook perft <depth> [<fen>]` counts the legal move sequences of a given length from a position.
 - `ferrook eval [<fen>]` prints the network's evaluation of a position, for the side to move.
@@ -45,7 +45,7 @@ A change that alters how the engine plays is kept only if it passes a test of ga
 
 ## Credits
 
-Ferrook's code is written from published descriptions, mostly the pages of the [Chess Programming Wiki](https://www.chessprogramming.org/) and the papers they cite. The commit that adds a technique names where its idea came from.
+Ferrook's code is written from published descriptions, mostly the pages of the [Chess Programming Wiki](https://www.chessprogramming.org/) and the papers they cite. The commit that adds a technique names where its idea came from. One part is ported instead: the Syzygy tablebase probing in `crates/ferrook-core/src/syzygy/` is a port to Rust of [Fathom](https://github.com/jdart1/Fathom) (MIT licence; by Ronald de Man, basil00 and Jon Dart), whose notice those files keep. The search's use of the tables follows the usual form, best known from Stockfish (Viridithas and Reckless have it too): a win or a loss from the tables bounds the node's score, the result is stored six plies deeper than the node, a position with exactly the probe limit's number of pieces is probed only from the probe depth on, and the options take Stockfish's names, defaults and ranges, as GUIs expect.
 
 Some ideas came from other programs, through reports written in prose by a reader who studied their source, so that Ferrook's code was never written from theirs. The programs were the engines Stockfish, Ethereal, Weiss, Reckless, Viridithas, Stormphrax and Carp, the move-generation library cozy-chess, and the testing tools OpenBench and fastchess. One commit does not say so: ProbCut's modern form, with a quiescence search before the shallower search and a check of the transposition table, came from the report on Stockfish, Ethereal, Weiss, Reckless and Viridithas, though its commit credits only the Chess Programming Wiki and Buro. Its depths, and the depth at which aspiration windows start, match earlier versions of Stockfish.
 

@@ -77,11 +77,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Change, Network};
 use crate::see::see;
+use crate::tablebase;
 use crate::time::{self, Budget, Limits};
 use crate::tt::{Bound, TranspositionTable};
 use crate::tune;
@@ -156,6 +158,13 @@ pub struct Search<'a> {
     computed: [bool; MAX_PLY + 1],
     /// The evaluation network, the current one when the search began.
     network: Arc<Network>,
+    /// The Syzygy tablebases loaded when the search began, if any.
+    tablebases: Option<Arc<Tablebases>>,
+    /// Whether the tablebases ranked the root's moves; the search then keeps
+    /// to the best-ranked ones and probes no further.
+    root_in_tablebases: bool,
+    /// Tablebase probes that found a result, for the info lines' `tbhits`.
+    tb_hits: u64,
     /// A helper thread of a main search (see [`Search::helper`]).
     helper: bool,
     /// The nodes the helper threads have searched: a helper adds to it,
@@ -241,11 +250,15 @@ impl<'a> Search<'a> {
                     .any(|text| *text == mv.to_string())
             })
             .collect();
-        let root_moves = if chosen.is_empty() {
+        let mut root_moves = if chosen.is_empty() {
             legal.to_vec()
         } else {
             chosen
         };
+        let tablebases = tablebase::current();
+        let root_probes = tablebases.as_deref().and_then(|tablebases| {
+            rank_root_moves(tablebases, root, history, limits, &mut root_moves)
+        });
         let mut keys = history.to_vec();
         keys.push(root.key());
         let network = nnue::current();
@@ -276,6 +289,9 @@ impl<'a> Search<'a> {
             changes: Box::new([Change::NONE; MAX_PLY + 1]),
             computed: std::array::from_fn(|ply| ply == 0),
             network,
+            tablebases,
+            root_in_tablebases: root_probes.is_some(),
+            tb_hits: root_probes.unwrap_or(0),
             helper: false,
             shared_nodes: None,
             published_nodes: 0,
@@ -501,6 +517,51 @@ impl<'a> Search<'a> {
             }
         }
 
+        // A position the tablebases know needs no search. They are probed
+        // only after a capture or a pawn move, where the fifty-move counter
+        // is 0 and the table's result stands, without castling rights, and
+        // with few enough pieces. A draw is exact; a win is a lower bound
+        // and a loss an upper one, since a mate may be nearer. A bound that
+        // does not cut off still holds: a win becomes the floor of the
+        // node's result, a loss its ceiling.
+        let mut tablebase_floor = None;
+        let mut tablebase_ceiling = None;
+        if !root
+            && !self.root_in_tablebases
+            && excluded.is_none()
+            && position.halfmove_clock() == 0
+            && position.castling_rights().is_empty()
+            && let Some(wdl) = self.probe_tablebases(position, depth)
+        {
+            self.tb_hits += 1;
+            let score = tablebase::score(wdl, self.limits.syzygy_rule50);
+            let bound = if score >= tablebase::WIN {
+                Bound::Lower
+            } else if score <= -tablebase::WIN {
+                Bound::Upper
+            } else {
+                Bound::Exact
+            };
+            let cutoff = match bound {
+                Bound::Exact => true,
+                Bound::Lower => score >= beta,
+                Bound::Upper => score <= alpha,
+            };
+            if cutoff {
+                let stored = (depth + TABLEBASE_DEPTH).clamp(0, i32::from(u8::MAX)) as u8;
+                self.table.store(key, None, score, stored, bound, ply);
+                return score;
+            }
+            match bound {
+                Bound::Lower => {
+                    tablebase_floor = Some(score);
+                    alpha = alpha.max(score);
+                }
+                Bound::Upper => tablebase_ceiling = Some(score),
+                Bound::Exact => {}
+            }
+        }
+
         let mut moves = if root {
             let mut list = MoveList::new();
             for &mv in &self.root_moves {
@@ -718,7 +779,7 @@ impl<'a> Search<'a> {
         });
         let mut quiets_tried = MoveList::new();
         let original_alpha = alpha;
-        let mut best_score = -INFINITY;
+        let mut best_score = tablebase_floor.unwrap_or(-INFINITY);
         let mut best_move = None;
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
@@ -851,6 +912,9 @@ impl<'a> Search<'a> {
             };
         }
 
+        if let Some(ceiling) = tablebase_ceiling {
+            best_score = best_score.min(ceiling);
+        }
         let bound = if best_score >= beta {
             Bound::Lower
         } else if best_score > original_alpha {
@@ -1096,6 +1160,22 @@ impl<'a> Search<'a> {
         self.aborted
     }
 
+    /// The tablebases' result for `position` at `depth`, if they are
+    /// loaded, cover it and the probe limits allow: at most
+    /// SyzygyProbeLimit pieces, and at exactly that many only from
+    /// SyzygyProbeDepth on.
+    fn probe_tablebases(&self, position: &Position, depth: i32) -> Option<Wdl> {
+        let tablebases = self.tablebases.as_deref()?;
+        let limit = tablebases
+            .max_pieces()
+            .min(self.limits.syzygy_probe_limit as usize);
+        let pieces = position.occupied().count() as usize;
+        if pieces > limit || (pieces == limit && depth < self.limits.syzygy_probe_depth as i32) {
+            return None;
+        }
+        tablebases.probe_wdl(position)
+    }
+
     fn report(&self, depth: u32, score: Score) {
         let elapsed = self.start.elapsed();
         let millis = elapsed.as_millis();
@@ -1105,8 +1185,13 @@ impl<'a> Search<'a> {
             .iter()
             .map(Move::to_string)
             .collect();
+        // This thread's tablebase hits, when tables are loaded.
+        let tb_hits = match self.tablebases {
+            Some(_) => format!(" tbhits {}", self.tb_hits),
+            None => String::new(),
+        };
         println!(
-            "info depth {depth} seldepth {} score {} nodes {} nps {nps} hashfull {} time {millis} pv {}",
+            "info depth {depth} seldepth {} score {} nodes {} nps {nps} hashfull {}{tb_hits} time {millis} pv {}",
             self.seldepth.max(depth as usize),
             uci_score(score),
             nodes,
@@ -1114,6 +1199,57 @@ impl<'a> Search<'a> {
             pv.join(" ")
         );
     }
+}
+
+/// How much deeper than its node a tablebase result is stored in the
+/// table: it is exact, and should outlast ordinary entries.
+const TABLEBASE_DEPTH: i32 = 6;
+
+/// Keeps, of `root_moves`, those the tablebases rank best for `root`, if
+/// they cover it and the probe limit allows: by DTZ where the DTZ tables are
+/// there, which also makes progress towards a win, else by WDL. Returns how
+/// many moves they ranked, or `None` if they did not.
+fn rank_root_moves(
+    tablebases: &Tablebases,
+    root: &Position,
+    history: &[u64],
+    limits: &Limits,
+    root_moves: &mut Vec<Move>,
+) -> Option<u64> {
+    let limit = tablebases
+        .max_pieces()
+        .min(limits.syzygy_probe_limit as usize);
+    if root.occupied().count() as usize > limit || !root.castling_rights().is_empty() {
+        return None;
+    }
+    // Whether a position since the last capture or pawn move has occurred
+    // twice: the root and the positions before it that the fifty-move
+    // counter covers.
+    let recent: Vec<u64> = history
+        .iter()
+        .rev()
+        .take(usize::from(root.halfmove_clock()))
+        .copied()
+        .chain([root.key()])
+        .collect();
+    let has_repeated = recent
+        .iter()
+        .enumerate()
+        .any(|(i, key)| recent[i + 1..].contains(key));
+    let ranked = tablebases
+        .root_probe_dtz(root, has_repeated, limits.syzygy_rule50)
+        .or_else(|| tablebases.root_probe_wdl(root, limits.syzygy_rule50))?;
+    let best = ranked
+        .iter()
+        .filter(|ranked| root_moves.contains(&ranked.mv))
+        .map(|ranked| ranked.rank)
+        .max()?;
+    root_moves.retain(|mv| {
+        ranked
+            .iter()
+            .any(|ranked| ranked.mv == *mv && ranked.rank == best)
+    });
+    Some(ranked.len() as u64)
 }
 
 /// Whether the last of `keys` draws by repetition. It does if it repeats a

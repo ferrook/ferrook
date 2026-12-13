@@ -23,6 +23,7 @@ mod perft;
 mod search;
 mod see;
 mod simd;
+mod tablebase;
 mod time;
 mod tt;
 mod tune;
