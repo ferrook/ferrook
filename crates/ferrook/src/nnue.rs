@@ -2,16 +2,22 @@
 // Copyright (C) 2026 The Ferrook developers
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The evaluation network: a perspective network `(768 -> HIDDEN)x2 -> 1`,
-//! as bullet's documentation describes it ("NNUE Basics").
+//! The evaluation network: a perspective network `(768 x B -> HIDDEN)x2 -> 1`,
+//! as bullet's documentation describes it ("NNUE Basics"), where B is the
+//! number of input buckets that the kings choose (1 for a network without).
 //!
 //! Each side sees the board from its own point of view: an input per piece
 //! kind, owner (its own or the opponent's) and square, the square mirrored
-//! top to bottom for Black, 768 in all. A hidden layer of [`HIDDEN`] values
-//! per side, the accumulator, sums the weights of the inputs present and a
-//! bias; the same weights serve both sides. The output reads the side to
-//! move's accumulator, then the other, each value through the squared
-//! clipped ReLU (`clamp(x, 0, 1)²`), times its output weight, plus a bias.
+//! top to bottom for Black, 768 in all. A network with king buckets has B
+//! sets of these inputs, as bullet's `ChessBucketsMirrored` defines them:
+//! the square of a side's own king, as that side sees it, picks the set its
+//! view uses (the network's layout says which), and in a mirrored network a
+//! side whose king stands on files e–h sees the board mirrored left to
+//! right as well. A hidden layer of [`HIDDEN`] values per side, the
+//! accumulator, sums the weights of the inputs present and a bias; the same
+//! weights serve both sides. The output reads the side to move's
+//! accumulator, then the other, each value through the squared clipped ReLU
+//! (`clamp(x, 0, 1)²`), times its output weight, plus a bias.
 //!
 //! The arithmetic is in integers, quantised as the trainer saves the
 //! network: hidden weights and biases times [`QA`], output weights times
@@ -21,11 +27,14 @@
 //! centipawns.
 //!
 //! A move changes at most four inputs, so the search updates the
-//! accumulators instead of summing them afresh: see [`Change`].
+//! accumulators instead of summing them afresh: see [`Change`]. A king that
+//! moves to another bucket, or across the middle of the board in a mirrored
+//! network, changes every input of its side's view; that side is then summed
+//! again, through a [`Cache`] that holds the sums last made for each bucket.
 
 use std::sync::{Arc, LazyLock, RwLock};
 
-use ferrook_core::{Color, Move, Piece, PieceKind, Position, Square};
+use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
 use crate::simd;
@@ -44,6 +53,12 @@ const MAX_PIECES: i32 = 32;
 /// The largest output weight for which an activation times the weight fits
 /// in 16 bits: `QA * 128` is 32,640.
 pub(crate) const MAX_OUTPUT_WEIGHT: i32 = i16::MAX as i32 / QA;
+/// The most input buckets: one per king square of files a–d.
+const MAX_BUCKETS: usize = 32;
+/// The length of a network file's header.
+const HEADER: usize = 64;
+/// The network file format this engine reads.
+const FORMAT: u16 = 1;
 
 /// The network built into the engine.
 static BUILT_IN: &[u8] = include_bytes!("../networks/default.bin");
@@ -86,10 +101,25 @@ pub struct Layer(pub [i16; HIDDEN]);
 pub struct Network {
     /// Where it came from: a file name, or "built-in".
     pub name: String,
-    /// A 64-bit FNV-1a hash of the file, to tell networks apart in logs.
+    /// A 64-bit FNV-1a hash of the weights, the file after its header, to
+    /// tell networks apart in logs: the same hash as the whole file had
+    /// before files had headers, so logs of older data still match.
     pub hash: u64,
-    /// The hidden layer's weights, one column of [`HIDDEN`] per input.
-    hidden_weights: Box<[Layer; 768]>,
+    /// The bucket a king square selects, for the square as the king's own
+    /// side sees it (its first rank is rank 1).
+    buckets: [u8; 64],
+    /// How many buckets there are: the hidden weights have 768 columns for
+    /// each.
+    bucket_count: usize,
+    /// Whether a side whose king stands on files e–h sees the board
+    /// mirrored left to right.
+    mirrored: bool,
+    /// Whether a king move can change a side's inputs: with buckets or
+    /// mirroring.
+    refreshes: bool,
+    /// The hidden layer's weights, one column of [`HIDDEN`] per input,
+    /// bucket after bucket.
+    hidden_weights: Box<[Layer]>,
     hidden_bias: Layer,
     /// The output weights for the side to move's activations, then the
     /// other side's.
@@ -98,22 +128,88 @@ pub struct Network {
 }
 
 impl Network {
-    /// The number of `i16` values in a network file, before its padding.
-    const VALUES: usize = 768 * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
-
-    /// Reads a network as the trainer saves it: little-endian `i16`s, the
-    /// hidden weights input by input, the hidden biases, the output
+    /// Reads a network file: a header of [`HEADER`] bytes, then the weights
+    /// as the trainer saves them, little-endian `i16`s: the hidden weights
+    /// input by input, bucket after bucket, the hidden biases, the output
     /// weights, the output bias, then padding up to a multiple of 64 bytes
     /// (bullet fills it with the word "bullet", repeated).
+    ///
+    /// The header (the trainer's `netfile.rs` writes it): the magic `FRKN`;
+    /// the format version (u16 at byte 4); the number of input buckets (u16
+    /// at 6); the bucket of each king square of files a–d, rank 1 first (32
+    /// bytes at 8), files e–h taking the bucket of their mirror image; 1 at
+    /// byte 40 if a side's view is mirrored when its king stands on files
+    /// e–h; the hidden layer's width (u16 at 42); the number of output
+    /// buckets (u16 at 44); QA, QB and SCALE (u16s at 46, 48 and 50). Every
+    /// field must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
     pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Network, String> {
-        let length = (2 * Network::VALUES).next_multiple_of(64);
-        if bytes.len() != length {
-            return Err(format!("a network has {length} bytes, not {}", bytes.len()));
+        if bytes.get(..4) != Some(b"FRKN".as_slice()) {
+            return Err(
+                "not a Ferrook network file: the networks of Ferrook 0.1 and 0.2 have \
+                        no header, which the trainer's `pack --buckets none` adds"
+                    .into(),
+            );
         }
-        let mut values = bytes
+        if bytes.len() < HEADER {
+            return Err("the header is cut short".into());
+        }
+        let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let format = word(4);
+        if format != FORMAT {
+            return Err(format!(
+                "network format {format}, where this engine reads {FORMAT}"
+            ));
+        }
+        let bucket_count = usize::from(word(6));
+        if !(1..=MAX_BUCKETS).contains(&bucket_count) {
+            return Err(format!("{bucket_count} input buckets"));
+        }
+        let layout = &bytes[8..40];
+        if let Some(bucket) = layout.iter().find(|&&b| usize::from(b) >= bucket_count) {
+            return Err(format!(
+                "the layout names bucket {bucket}, of {bucket_count}"
+            ));
+        }
+        let mirrored = match bytes[40] {
+            0 => false,
+            1 => true,
+            other => return Err(format!("a mirroring flag of {other}")),
+        };
+        let hidden = usize::from(word(42));
+        if hidden != HIDDEN {
+            return Err(format!(
+                "a hidden layer of {hidden}, where this engine has {HIDDEN}"
+            ));
+        }
+        let outputs = word(44);
+        if outputs != 1 {
+            return Err(format!("{outputs} output buckets, where this engine has 1"));
+        }
+        let quantisation = (word(46), word(48), word(50));
+        if quantisation != (QA as u16, QB as u16, SCALE as u16) {
+            return Err(format!(
+                "quantisation {quantisation:?}, where this engine has ({QA}, {QB}, {SCALE})"
+            ));
+        }
+        let columns = 768 * bucket_count;
+        let values = columns * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
+        let length = HEADER + (2 * values).next_multiple_of(64);
+        if bytes.len() != length {
+            return Err(format!(
+                "a network of {bucket_count} buckets has {length} bytes, not {}",
+                bytes.len()
+            ));
+        }
+        let mut buckets = [0u8; 64];
+        for (square, bucket) in buckets.iter_mut().enumerate() {
+            let file = [0, 1, 2, 3, 3, 2, 1, 0][square % 8];
+            *bucket = layout[square / 8 * 4 + file];
+        }
+        let weights = &bytes[HEADER..];
+        let mut values = weights
             .as_chunks::<2>()
             .0
             .iter()
@@ -125,18 +221,17 @@ impl Network {
             }
             layer
         };
-        let hidden_weights: Box<[Layer; 768]> = (0..768)
-            .map(|_| layer())
-            .collect::<Vec<_>>()
-            .into_boxed_slice()
-            .try_into()
-            .expect("768 columns");
+        let hidden_weights: Box<[Layer]> = (0..columns).map(|_| layer()).collect();
         let hidden_bias = layer();
         let output_weights = [layer(), layer()];
         let output_bias = values.next().expect("the length was checked");
         let network = Network {
             name: name.to_string(),
-            hash: fnv1a(bytes),
+            hash: fnv1a(weights),
+            buckets,
+            bucket_count,
+            mirrored,
+            refreshes: bucket_count > 1 || mirrored,
             hidden_weights,
             hidden_bias,
             output_weights,
@@ -176,6 +271,21 @@ impl Network {
         }
         Ok(())
     }
+
+    /// What `perspective`'s king on `king` makes of that side's inputs.
+    fn key(&self, perspective: Color, king: Square) -> Key {
+        let own = seen_by(perspective, king.index());
+        Key {
+            offset: 768 * usize::from(self.buckets[own]),
+            flip: if self.mirrored && own % 8 > 3 { 7 } else { 0 },
+        }
+    }
+
+    /// Where a [`Cache`] keeps `perspective`'s sums for `key`.
+    fn slot(&self, perspective: Color, key: Key) -> usize {
+        let bucket = key.offset / 768;
+        (perspective.index() * self.bucket_count + bucket) * 2 + usize::from(key.flip != 0)
+    }
 }
 
 /// The 64-bit FNV-1a hash of `bytes` (Fowler, Noll and Vo).
@@ -185,14 +295,44 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// The input for `piece` on `square`, as `perspective` sees it.
-fn input(perspective: Color, piece: Piece, square: Square) -> usize {
+/// What a side's king square makes of that side's inputs: the first column
+/// of its bucket, and the XOR that mirrors a square left to right (7), or
+/// leaves it as it is (0).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    offset: usize,
+    flip: usize,
+}
+
+impl Key {
+    /// The first bucket, unmirrored: the only key of a network without
+    /// buckets or mirroring.
+    const NONE: Key = Key { offset: 0, flip: 0 };
+}
+
+/// The index of `square` as `perspective` sees it: mirrored top to bottom
+/// for Black.
+fn seen_by(perspective: Color, square: usize) -> usize {
+    match perspective {
+        Color::White => square,
+        Color::Black => square ^ 56,
+    }
+}
+
+/// The input for `piece` on `square`, as `perspective` sees it while its
+/// king gives `key`.
+fn input(perspective: Color, piece: Piece, square: Square, key: Key) -> usize {
     let theirs = usize::from(piece.color() != perspective);
-    let square = match perspective {
-        Color::White => square.index(),
-        Color::Black => square.index() ^ 56,
-    };
-    384 * theirs + 64 * piece.kind().index() + square
+    key.offset
+        + 384 * theirs
+        + 64 * piece.kind().index()
+        + (seen_by(perspective, square.index()) ^ key.flip)
+}
+
+/// The board of `position` as the network's refreshes take it: a bitboard
+/// per piece, in the order of [`Piece::index`].
+pub fn pieces(position: &Position) -> [u64; 12] {
+    Piece::ALL.map(|piece| position.pieces(piece.color(), piece.kind()).0)
 }
 
 /// Both sides' hidden layers for one position, before activation.
@@ -200,58 +340,127 @@ fn input(perspective: Color, piece: Piece, square: Square) -> usize {
 pub struct Accumulator {
     /// White's, then Black's.
     sides: [Layer; 2],
+    /// What each side's king makes of its inputs, White's then Black's.
+    keys: [Key; 2],
 }
+
+/// Which sides an update left for [`Accumulator::refresh`], White's then
+/// Black's: those whose king moved to another bucket or mirroring.
+pub type Refresh = [bool; 2];
 
 impl Accumulator {
     /// Sums the accumulators of `position` afresh.
     pub fn new(network: &Network, position: &Position) -> Accumulator {
-        let mut accumulator = Accumulator {
-            sides: [network.hidden_bias; 2],
-        };
-        for square in position.occupied() {
-            let piece = position
-                .piece_at(square)
-                .expect("an occupied square holds a piece");
-            accumulator.add(network, piece, square);
-        }
-        accumulator
-    }
-
-    fn add(&mut self, network: &Network, piece: Piece, square: Square) {
+        let keys =
+            Color::ALL.map(|perspective| network.key(perspective, position.king(perspective)));
+        let mut sides = [network.hidden_bias; 2];
         for perspective in Color::ALL {
-            let column = &network.hidden_weights[input(perspective, piece, square)];
-            for (value, weight) in self.sides[perspective.index()].0.iter_mut().zip(&column.0) {
-                *value += *weight;
+            let key = keys[perspective.index()];
+            let layer = &mut sides[perspective.index()];
+            for square in position.occupied() {
+                let piece = position
+                    .piece_at(square)
+                    .expect("an occupied square holds a piece");
+                let column = &network.hidden_weights[input(perspective, piece, square, key)];
+                for (value, weight) in layer.0.iter_mut().zip(&column.0) {
+                    *value += *weight;
+                }
             }
         }
+        Accumulator { sides, keys }
     }
 
     /// The accumulators after a move, from `parent`, those before it (see
     /// [`Change`]): for each side, the parent's layer minus the columns of
     /// the pieces the move removes, plus those of the pieces it adds, in
     /// one pass over the layer.
-    pub fn apply_from(&mut self, parent: &Accumulator, network: &Network, change: &Change) {
-        for perspective in Color::ALL {
-            let mut subtract = [&network.hidden_bias; 2];
-            let mut removed = 0;
-            for &(piece, square) in change.removed() {
-                subtract[removed] = &network.hidden_weights[input(perspective, piece, square)];
-                removed += 1;
+    ///
+    /// A side whose king moved to another bucket or mirroring sees every
+    /// input change: its layer is left alone and the result says so, and
+    /// the caller sums it again with [`Accumulator::refresh`], from the
+    /// board after the move.
+    #[must_use]
+    pub fn apply_from(
+        &mut self,
+        parent: &Accumulator,
+        network: &Network,
+        change: &Change,
+    ) -> Refresh {
+        if !network.refreshes {
+            // No buckets and no mirroring: the inputs never depend on the
+            // kings, and every key stays the same.
+            for perspective in Color::ALL {
+                self.update(parent, network, change, perspective, Key::NONE);
             }
-            let mut add = [&network.hidden_bias; 2];
-            let mut added = 0;
-            for &(piece, square) in change.added() {
-                add[added] = &network.hidden_weights[input(perspective, piece, square)];
-                added += 1;
-            }
-            let side = perspective.index();
-            simd::update(
-                &mut self.sides[side],
-                &parent.sides[side],
-                &subtract[..removed],
-                &add[..added],
-            );
+            return [false; 2];
         }
+        self.keys = parent.keys;
+        let mut refresh = [false; 2];
+        for &(piece, square) in change.added() {
+            if piece.kind() == PieceKind::King {
+                let side = piece.color().index();
+                self.keys[side] = network.key(piece.color(), square);
+                refresh[side] = self.keys[side] != parent.keys[side];
+            }
+        }
+        for perspective in Color::ALL {
+            let side = perspective.index();
+            if !refresh[side] {
+                self.update(parent, network, change, perspective, self.keys[side]);
+            }
+        }
+        refresh
+    }
+
+    /// `perspective`'s layer after `change`, from `parent`'s, its king
+    /// giving `key` before and after the move.
+    #[inline(always)]
+    fn update(
+        &mut self,
+        parent: &Accumulator,
+        network: &Network,
+        change: &Change,
+        perspective: Color,
+        key: Key,
+    ) {
+        let mut subtract = [&network.hidden_bias; 2];
+        let mut removed = 0;
+        for &(piece, square) in change.removed() {
+            subtract[removed] = &network.hidden_weights[input(perspective, piece, square, key)];
+            removed += 1;
+        }
+        let mut add = [&network.hidden_bias; 2];
+        let mut added = 0;
+        for &(piece, square) in change.added() {
+            add[added] = &network.hidden_weights[input(perspective, piece, square, key)];
+            added += 1;
+        }
+        let side = perspective.index();
+        simd::update(
+            &mut self.sides[side],
+            &parent.sides[side],
+            &subtract[..removed],
+            &add[..added],
+        );
+    }
+
+    /// Sums `perspective`'s layer again, for the board of `pieces` (see
+    /// [`pieces`]), through `cache`.
+    pub fn refresh(
+        &mut self,
+        network: &Network,
+        cache: &mut Cache,
+        perspective: Color,
+        pieces: &[u64; 12],
+    ) {
+        let side = perspective.index();
+        cache.refresh(
+            network,
+            perspective,
+            self.keys[side],
+            pieces,
+            &mut self.sides[side],
+        );
     }
 
     /// The network's output in centipawns, for `side` to move.
@@ -265,6 +474,65 @@ impl Accumulator {
             + simd::dot(theirs, &network.output_weights[1]);
         let output = sum / i64::from(QA) + i64::from(network.output_bias);
         (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
+    }
+}
+
+/// The accumulator cache of a search thread, the "Finny tables" of Cosmo
+/// Bobak's "NNUE performance improvements" (1 June 2024): for each side and
+/// each bucket and mirroring of its king, the layer last summed there and
+/// the board it was summed for. Summing a side again then adds and removes
+/// only the pieces that differ between that board and the new one. Each
+/// entry starts as the bias over an empty board.
+pub struct Cache {
+    entries: Box<[CacheEntry]>,
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    layer: Layer,
+    pieces: [u64; 12],
+}
+
+impl Cache {
+    /// An empty cache for `network`.
+    pub fn new(network: &Network) -> Cache {
+        let entry = CacheEntry {
+            layer: network.hidden_bias,
+            pieces: [0; 12],
+        };
+        Cache {
+            entries: vec![entry; 2 * network.bucket_count * 2].into_boxed_slice(),
+        }
+    }
+
+    /// Sets `out` to `perspective`'s layer for the board of `pieces`, where
+    /// its king gives `key`.
+    fn refresh(
+        &mut self,
+        network: &Network,
+        perspective: Color,
+        key: Key,
+        pieces: &[u64; 12],
+        out: &mut Layer,
+    ) {
+        let entry = &mut self.entries[network.slot(perspective, key)];
+        let mut subtract = [&network.hidden_bias; MAX_PIECES as usize];
+        let mut add = [&network.hidden_bias; MAX_PIECES as usize];
+        let (mut removed, mut added) = (0, 0);
+        for piece in Piece::ALL {
+            let index = piece.index();
+            for square in Bitboard(entry.pieces[index] & !pieces[index]) {
+                subtract[removed] = &network.hidden_weights[input(perspective, piece, square, key)];
+                removed += 1;
+            }
+            for square in Bitboard(pieces[index] & !entry.pieces[index]) {
+                add[added] = &network.hidden_weights[input(perspective, piece, square, key)];
+                added += 1;
+            }
+        }
+        simd::update_in_place(&mut entry.layer, &subtract[..removed], &add[..added]);
+        entry.pieces = *pieces;
+        *out = entry.layer;
     }
 }
 
@@ -336,6 +604,17 @@ impl Change {
     fn added(&self) -> impl Iterator<Item = &(Piece, Square)> {
         self.added.iter().flatten()
     }
+
+    /// Takes the change back on the board of `pieces` (see [`pieces`]):
+    /// the board before the move, from the board after it.
+    pub fn undo(&self, pieces: &mut [u64; 12]) {
+        for &(piece, square) in self.added() {
+            pieces[piece.index()] &= !square.bitboard().0;
+        }
+        for &(piece, square) in self.removed() {
+            pieces[piece.index()] |= square.bitboard().0;
+        }
+    }
 }
 
 /// The evaluation of `position` from scratch, for the side to move: for
@@ -349,6 +628,7 @@ pub fn evaluate(position: &Position) -> Score {
 mod tests {
     use super::*;
     use ferrook_core::STARTPOS_FEN;
+    use ferrook_core::rng::SplitMix64;
 
     static NETWORK: LazyLock<Arc<Network>> = LazyLock::new(|| Arc::clone(&BUILT_IN_NETWORK));
 
@@ -359,6 +639,26 @@ mod tests {
         "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
         "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
         "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+    ];
+
+    /// Positions where the kings castle, walk across buckets and across the
+    /// middle of the board, and where pawns take en passant and promote.
+    const KING_FENS: &[&str] = &[
+        "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+        "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        "8/2k5/8/8/8/8/5K2/8 b - - 0 1",
+        "8/1P4k1/8/8/8/8/6p1/4K3 w - - 0 1",
+        "2r3k1/5ppp/8/8/8/8/5PPP/2R3K1 w - - 0 1",
+    ];
+
+    /// The four buckets of the trainer's `kb4` layout.
+    #[rustfmt::skip]
+    const KB4: [u8; 32] = [
+        0, 0, 1, 1,
+        2, 2, 2, 2,
+        3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3,
+        3, 3, 3, 3, 3, 3, 3, 3,
     ];
 
     /// The same position with the colours swapped and the board mirrored,
@@ -382,11 +682,106 @@ mod tests {
         Position::from_fen(&format!("{} {side} - - 0 1", placement.join("/"))).unwrap()
     }
 
+    /// The same position mirrored left to right, files a–h becoming h–a,
+    /// without castling rights (which the network does not see).
+    fn mirrored_left_right(position: &Position) -> Position {
+        let fen = position.to_fen();
+        let fields: Vec<&str> = fen.split(' ').collect();
+        let placement: Vec<String> = fields[0]
+            .split('/')
+            .map(|row| row.chars().rev().collect())
+            .collect();
+        let en_passant: String = match fields[3] {
+            "-" => "-".into(),
+            square => {
+                let file = (b'a' + b'h' - square.as_bytes()[0]) as char;
+                format!("{file}{}", &square[1..])
+            }
+        };
+        let fen = format!(
+            "{} {} - {en_passant} {} {}",
+            placement.join("/"),
+            fields[1],
+            fields[4],
+            fields[5]
+        );
+        Position::from_fen(&fen).unwrap()
+    }
+
+    /// A network file of `buckets` buckets laid out as `layout`, with
+    /// random weights from `seed`, small enough to pass the bounds: hidden
+    /// weights and biases within ±200 (200 + 32 × 200 is far below 32,767).
+    fn synthetic_bytes(layout: &[u8; 32], buckets: u16, mirrored: bool, seed: u64) -> Vec<u8> {
+        let mut rng = SplitMix64::new(seed);
+        let columns = 768 * usize::from(buckets);
+        let values = columns * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
+        let mut bytes = vec![0u8; HEADER + (2 * values).next_multiple_of(64)];
+        bytes[0..4].copy_from_slice(b"FRKN");
+        bytes[4..6].copy_from_slice(&FORMAT.to_le_bytes());
+        bytes[6..8].copy_from_slice(&buckets.to_le_bytes());
+        bytes[8..40].copy_from_slice(layout);
+        bytes[40] = u8::from(mirrored);
+        bytes[42..44].copy_from_slice(&(HIDDEN as u16).to_le_bytes());
+        bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+        bytes[46..48].copy_from_slice(&(QA as u16).to_le_bytes());
+        bytes[48..50].copy_from_slice(&(QB as u16).to_le_bytes());
+        bytes[50..52].copy_from_slice(&(SCALE as u16).to_le_bytes());
+        let mut weights = Vec::with_capacity(values);
+        for _ in 0..columns * HIDDEN + HIDDEN {
+            weights.push(rng.below(401) as i16 - 200);
+        }
+        for _ in 0..2 * HIDDEN {
+            weights.push(
+                rng.below(2 * MAX_OUTPUT_WEIGHT as u64 + 1) as i16 - MAX_OUTPUT_WEIGHT as i16,
+            );
+        }
+        weights.push(rng.below(2_001) as i16 - 1_000);
+        for (pair, weight) in bytes[HEADER..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(weights)
+        {
+            *pair = weight.to_le_bytes();
+        }
+        bytes
+    }
+
+    fn synthetic(layout: &[u8; 32], buckets: u16, mirrored: bool, seed: u64) -> Network {
+        Network::from_bytes(
+            &synthetic_bytes(layout, buckets, mirrored, seed),
+            "synthetic",
+        )
+        .unwrap()
+    }
+
+    /// Random positions reached from `fens`, `plies` random moves deep.
+    fn random_positions(fens: &[&str], seed: u64, games: usize, plies: usize) -> Vec<Position> {
+        let mut rng = SplitMix64::new(seed);
+        let mut positions = Vec::new();
+        for fen in fens {
+            for _ in 0..games {
+                let mut position = Position::from_fen(fen).unwrap();
+                for _ in 0..plies {
+                    positions.push(position.clone());
+                    let moves = position.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    position.play(moves[rng.below(moves.len() as u64) as usize]);
+                }
+            }
+        }
+        positions
+    }
+
     #[test]
     fn updates_match_a_fresh_sum() {
         // Every legal move from each position, and two plies deep from
         // the first two: quiet moves, captures, castling, en passant and
-        // promotions all occur.
+        // promotions all occur. The built-in network has no buckets, so
+        // no update asks for a refresh.
+        let unchanged = [false; 2];
         for fen in FENS {
             let position = Position::from_fen(fen).unwrap();
             let start = Accumulator::new(&NETWORK, &position);
@@ -394,13 +789,15 @@ mod tests {
                 let mut child = position.clone();
                 child.play(mv);
                 let mut updated = start.clone();
-                updated.apply_from(&start, &NETWORK, &Change::of(&position, mv));
+                let refresh = updated.apply_from(&start, &NETWORK, &Change::of(&position, mv));
+                assert_eq!(refresh, unchanged, "{fen} {mv}");
                 assert_eq!(updated, Accumulator::new(&NETWORK, &child), "{fen} {mv}");
                 for &reply in &child.legal_moves() {
                     let mut grandchild = child.clone();
                     grandchild.play(reply);
                     let mut twice = updated.clone();
-                    twice.apply_from(&updated, &NETWORK, &Change::of(&child, reply));
+                    let refresh = twice.apply_from(&updated, &NETWORK, &Change::of(&child, reply));
+                    assert_eq!(refresh, unchanged, "{fen} {mv} {reply}");
                     assert_eq!(
                         twice,
                         Accumulator::new(&NETWORK, &grandchild),
@@ -412,21 +809,168 @@ mod tests {
     }
 
     #[test]
+    fn bucketed_updates_match_a_fresh_sum() {
+        // Random games in which the kings change bucket and mirroring: an
+        // update asks for a refresh exactly when a king does, and every
+        // ply's accumulators, updated incrementally or summed again through
+        // the cache, equal a fresh sum.
+        let network = synthetic(&KB4, 4, true, 1);
+        let mut rng = SplitMix64::new(7);
+        let mut refreshes = 0;
+        for fen in FENS.iter().chain(KING_FENS) {
+            for _ in 0..6 {
+                let mut cache = Cache::new(&network);
+                let mut position = Position::from_fen(fen).unwrap();
+                let mut accumulator = Accumulator::new(&network, &position);
+                for _ in 0..120 {
+                    let moves = position.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let mv = moves[rng.below(moves.len() as u64) as usize];
+                    let mover = position.side_to_move();
+                    let before = network.key(mover, position.king(mover));
+                    let mut next = accumulator.clone();
+                    let refresh =
+                        next.apply_from(&accumulator, &network, &Change::of(&position, mv));
+                    position.play(mv);
+                    let moved = network.key(mover, position.king(mover)) != before;
+                    let expected = Color::ALL.map(|side| side == mover && moved);
+                    assert_eq!(refresh, expected, "{fen} {mv}");
+                    let board = pieces(&position);
+                    for perspective in Color::ALL {
+                        if refresh[perspective.index()] {
+                            next.refresh(&network, &mut cache, perspective, &board);
+                            refreshes += 1;
+                        }
+                    }
+                    assert_eq!(next, Accumulator::new(&network, &position), "{fen} {mv}");
+                    accumulator = next;
+                }
+            }
+        }
+        assert!(refreshes > 100, "only {refreshes} refreshes");
+    }
+
+    #[test]
+    fn changes_taken_back_restore_the_board() {
+        // As the search rebuilds the board of an earlier ply: from the last
+        // board, every change taken back in turn gives each earlier one.
+        let mut rng = SplitMix64::new(9);
+        for fen in FENS.iter().chain(KING_FENS) {
+            let mut position = Position::from_fen(fen).unwrap();
+            let mut boards = vec![pieces(&position)];
+            let mut changes = Vec::new();
+            for _ in 0..80 {
+                let moves = position.legal_moves();
+                if moves.is_empty() {
+                    break;
+                }
+                let mv = moves[rng.below(moves.len() as u64) as usize];
+                changes.push(Change::of(&position, mv));
+                position.play(mv);
+                boards.push(pieces(&position));
+            }
+            let mut board = pieces(&position);
+            for (change, before) in changes.iter().zip(&boards).rev() {
+                change.undo(&mut board);
+                assert_eq!(&board, before, "{fen}");
+            }
+        }
+    }
+
+    /// The inputs as bullet's `ChessBucketsMirrored` over `Chess768` maps
+    /// them, written from bullet's description rather than from this
+    /// module: the board as the side to move sees it (bulletformat's
+    /// `ChessBoard`), the other side's king from its own side, the bucket of
+    /// a king square from the 32-entry layout mirrored onto files e–h, and
+    /// every input of a view XORed with 7 when its king stands on files e–h.
+    /// Sorted, for the side to move and then the other.
+    fn bullet_inputs(layout: &[u8; 32], position: &Position) -> (Vec<usize>, Vec<usize>) {
+        let stm = position.side_to_move();
+        let view = |square: Square| match stm {
+            Color::White => square.index(),
+            Color::Black => square.index() ^ 56,
+        };
+        let bucket = |square: usize| {
+            usize::from(layout[square / 8 * 4 + [0, 1, 2, 3, 3, 2, 1, 0][square % 8]])
+        };
+        let flip = |square: usize| if square % 8 > 3 { 7 } else { 0 };
+        let our_king = view(position.king(stm));
+        let their_king = view(position.king(!stm)) ^ 56;
+        let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+        for square in position.occupied() {
+            let piece = position.piece_at(square).unwrap();
+            let c = usize::from(piece.color() != stm);
+            let kind = piece.kind().index();
+            let stm_input = [0, 384][c] + 64 * kind + view(square);
+            let ntm_input = [384, 0][c] + 64 * kind + (view(square) ^ 56);
+            ours.push(768 * bucket(our_king) + (stm_input ^ flip(our_king)));
+            theirs.push(768 * bucket(their_king) + (ntm_input ^ flip(their_king)));
+        }
+        ours.sort_unstable();
+        theirs.sort_unstable();
+        (ours, theirs)
+    }
+
+    #[test]
+    fn the_inputs_are_bullets() {
+        let network = synthetic(&KB4, 4, true, 4);
+        for position in random_positions(&[FENS, KING_FENS].concat(), 5, 4, 60) {
+            let engine = |perspective: Color| {
+                let key = network.key(perspective, position.king(perspective));
+                let mut inputs: Vec<usize> = position
+                    .occupied()
+                    .into_iter()
+                    .map(|square| {
+                        input(perspective, position.piece_at(square).unwrap(), square, key)
+                    })
+                    .collect();
+                inputs.sort_unstable();
+                inputs
+            };
+            let stm = position.side_to_move();
+            let (ours, theirs) = bullet_inputs(&KB4, &position);
+            assert_eq!(engine(stm), ours, "{}", position.to_fen());
+            assert_eq!(engine(!stm), theirs, "{}", position.to_fen());
+        }
+    }
+
+    #[test]
     fn mirrored_positions_evaluate_the_same() {
         for fen in FENS {
             let position = Position::from_fen(fen).unwrap();
             assert_eq!(evaluate(&position), evaluate(&mirrored(&position)), "{fen}");
         }
+        // A bucketed network, mirrored left to right too: whatever its
+        // weights, a position, its colour-swapped mirror image and its
+        // left-right mirror image give the same inputs.
+        let network = synthetic(&KB4, 4, true, 2);
+        let eval = |position: &Position| {
+            Accumulator::new(&network, position).evaluate(&network, position.side_to_move())
+        };
+        for position in random_positions(&[FENS, KING_FENS].concat(), 6, 3, 40) {
+            let fen = position.to_fen();
+            assert_eq!(eval(&position), eval(&mirrored(&position)), "{fen}");
+            assert_eq!(
+                eval(&position),
+                eval(&mirrored_left_right(&position)),
+                "{fen}"
+            );
+        }
     }
 
     #[test]
     fn a_null_move_changes_nothing() {
-        let position = Position::startpos();
-        let accumulator = Accumulator::new(&NETWORK, &position);
-        // Overwritten whole: start from another position's accumulators.
-        let mut after = Accumulator::new(&NETWORK, &Position::from_fen(FENS[1]).unwrap());
-        after.apply_from(&accumulator, &NETWORK, &Change::NONE);
-        assert_eq!(after, accumulator);
+        for network in [Arc::clone(&NETWORK), Arc::new(synthetic(&KB4, 4, true, 3))] {
+            let position = Position::startpos();
+            let accumulator = Accumulator::new(&network, &position);
+            // Overwritten whole: start from another position's accumulators.
+            let mut after = Accumulator::new(&network, &Position::from_fen(FENS[1]).unwrap());
+            let refresh = after.apply_from(&accumulator, &network, &Change::NONE);
+            assert_eq!(refresh, [false; 2]);
+            assert_eq!(after, accumulator);
+        }
     }
 
     #[test]
@@ -448,8 +992,44 @@ mod tests {
         assert!(Network::from_bytes(&BUILT_IN[..BUILT_IN.len() - 64], "short").is_err());
         // Hidden weights so large that 32 pieces would overflow.
         let mut huge = BUILT_IN.to_vec();
-        huge[..2].copy_from_slice(&2_000i16.to_le_bytes());
+        huge[HEADER..HEADER + 2].copy_from_slice(&2_000i16.to_le_bytes());
         assert!(Network::from_bytes(&huge, "huge").is_err());
+    }
+
+    #[test]
+    fn headers_are_checked() {
+        let good = synthetic_bytes(&KB4, 4, true, 8);
+        assert!(Network::from_bytes(&good, "good").is_ok());
+        // A network saved before the header existed.
+        let old = Network::from_bytes(&BUILT_IN[HEADER..], "old")
+            .err()
+            .unwrap();
+        assert!(old.contains("no header"), "{old}");
+        let broken = |at: usize, bytes: &[u8]| {
+            let mut file = good.clone();
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+            Network::from_bytes(&file, "broken")
+        };
+        assert!(broken(4, &2u16.to_le_bytes()).is_err(), "format");
+        assert!(broken(6, &0u16.to_le_bytes()).is_err(), "no buckets");
+        assert!(broken(6, &3u16.to_le_bytes()).is_err(), "bucket 3 of 3");
+        assert!(broken(8, &[4]).is_err(), "bucket 4 of 4");
+        assert!(broken(40, &[2]).is_err(), "mirroring");
+        assert!(broken(42, &256u16.to_le_bytes()).is_err(), "width");
+        assert!(broken(44, &8u16.to_le_bytes()).is_err(), "outputs");
+        assert!(broken(46, &256u16.to_le_bytes()).is_err(), "QA");
+        assert!(broken(48, &32u16.to_le_bytes()).is_err(), "QB");
+        assert!(broken(50, &410u16.to_le_bytes()).is_err(), "SCALE");
+        assert!(Network::from_bytes(&good[..good.len() - 64], "short").is_err());
+    }
+
+    #[test]
+    fn repacked_networks_keep_their_hashes() {
+        // The hashes that logs recorded for the two shipped networks before
+        // files had headers: the weights are unchanged.
+        assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
+        let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
+        assert_eq!(clean.hash, 0x465c_4c7a_bef7_76c4);
     }
 
     #[test]
@@ -458,7 +1038,7 @@ mod tests {
         // activation at its ceiling: 2 * HIDDEN terms of QA² * 128, more
         // than 32 bits hold once HIDDEN reaches 256.
         let mut bytes = BUILT_IN.to_vec();
-        let start = 2 * (768 * HIDDEN + HIDDEN);
+        let start = HEADER + 2 * (768 * HIDDEN + HIDDEN);
         for pair in bytes[start..start + 4 * HIDDEN].as_chunks_mut::<2>().0 {
             *pair = (MAX_OUTPUT_WEIGHT as i16).to_le_bytes();
         }
@@ -466,6 +1046,7 @@ mod tests {
         let network = Network::from_bytes(&bytes, "largest").unwrap();
         let accumulator = Accumulator {
             sides: [Layer([QA as i16; HIDDEN]); 2],
+            keys: [Key::NONE; 2],
         };
         // (2 * HIDDEN * QA² * 128 / QA) * SCALE / (QA * QB) = 1,600 * HIDDEN.
         assert_eq!(

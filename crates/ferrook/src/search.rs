@@ -81,7 +81,7 @@ use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, is_insufficient_material};
-use crate::nnue::{self, Accumulator, Change, Network};
+use crate::nnue::{self, Accumulator, Cache, Change, Network};
 use crate::see::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits};
@@ -156,6 +156,8 @@ pub struct Search<'a> {
     accumulators: Box<[Accumulator]>,
     changes: Box<[Change; MAX_PLY + 1]>,
     computed: [bool; MAX_PLY + 1],
+    /// The sums kept for each king bucket, for this thread's refreshes.
+    cache: Cache,
     /// The evaluation network, the current one when the search began.
     network: Arc<Network>,
     /// The Syzygy tablebases loaded when the search began, if any.
@@ -291,6 +293,7 @@ impl<'a> Search<'a> {
             accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
             changes: Box::new([Change::NONE; MAX_PLY + 1]),
             computed: std::array::from_fn(|ply| ply == 0),
+            cache: Cache::new(&network),
             network,
             tablebases,
             root_in_tablebases: root_ranking.is_some(),
@@ -1060,7 +1063,22 @@ impl<'a> Search<'a> {
         }
         for next in valid + 1..=ply {
             let (before, after) = self.accumulators.split_at_mut(next);
-            after[0].apply_from(&before[next - 1], &self.network, &self.changes[next]);
+            let refresh =
+                after[0].apply_from(&before[next - 1], &self.network, &self.changes[next]);
+            if refresh.contains(&true) {
+                // A king changed bucket: that side is summed again from the
+                // board at `next`, the one at `ply` with the later moves
+                // taken back.
+                let mut pieces = nnue::pieces(position);
+                for change in self.changes[next + 1..=ply].iter().rev() {
+                    change.undo(&mut pieces);
+                }
+                for perspective in Color::ALL {
+                    if refresh[perspective.index()] {
+                        after[0].refresh(&self.network, &mut self.cache, perspective, &pieces);
+                    }
+                }
+            }
             self.computed[next] = true;
         }
         self.accumulators[ply]

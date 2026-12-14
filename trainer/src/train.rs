@@ -6,15 +6,25 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--hidden 512] [--superbatches 40] [--wdl 0.4] [--lr 0.001]
-//!       [--lr-step 18] [--threads 4]
+//!       [--buckets none] [--hidden 512] [--superbatches 40] [--wdl 0.4]
+//!       [--lr 0.001] [--lr-step 18] [--threads 4]
 //! ```
 //!
 //! The network is a perspective network, `(768 -> hidden)x2 -> 1`, as
 //! bullet's documentation describes ("NNUE Basics"): the inputs are piece
 //! and square from each side's point of view, one hidden layer per side
 //! with the same weights, activated by the squared clipped ReLU, and the
-//! output reads the side to move's half first. It is trained on
+//! output reads the side to move's half first.
+//!
+//! `--buckets kb4` gives the inputs king buckets, as bullet's
+//! `ChessBucketsMirrored` defines them: each side's king square picks one
+//! of four sets of 768 inputs (see `netfile.rs` for the layout), and a side
+//! whose king stands on files e–h sees the board mirrored left to right.
+//! As in bullet's `examples/progression/3_input_buckets.rs`, a factoriser,
+//! 768 columns shared by every bucket, trains alongside the buckets and is
+//! added into each when the network is saved, so that rare king squares
+//! still learn what the common ones share; the hidden weights and the
+//! factoriser are clipped to ±0.99, so their sum stays within ±1.98. It is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
 //! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
 //! SPRT on the same data), and saved quantised: the hidden layer's
@@ -35,14 +45,22 @@
 //! Data comes either from `convert`, already shuffled (`--data`), or from
 //! Stockfish-format binpacks such as the Lc0 data of the fast lineage
 //! (`--binpack`), filtered as [`binpack_filter`] says. Checkpoints go to
-//! `<out>/<id>-<superbatch>/`, every ten superbatches and at the end; the
-//! engine's network is `quantised.bin` there.
+//! `<out>/<id>-<superbatch>/`, every ten superbatches and at the end. The
+//! final one is also packed into the engine's network file,
+//! `<id>.nnue` beside its `quantised.bin`: the same weights after a header
+//! that names the layout (`netfile.rs`; `pack` does it for any other
+//! checkpoint).
+
+mod netfile;
 
 use std::process::ExitCode;
 
 use bullet_lib::{
-    game::inputs::Chess768,
-    nn::optimiser::AdamW,
+    game::inputs::{Chess768, ChessBucketsMirrored, SparseInputType},
+    nn::{
+        InitSettings, Shape,
+        optimiser::{AdamW, AdamWParams},
+    },
     trainer::{
         save::SavedFormat,
         schedule::{TrainingSchedule, TrainingSteps, lr, wdl},
@@ -50,22 +68,24 @@ use bullet_lib::{
     },
     value::{ValueTrainerBuilder, loader},
 };
+use bulletformat::ChessBoard;
 
-/// The quantisation of the hidden layer.
-const QA: i16 = 255;
-/// The quantisation of the output weights.
-const QB: i16 = 64;
-/// Centipawns per unit of the network's output, before the sigmoid.
-const SCALE: i32 = 400;
+use netfile::{Layout, QA, QB, SCALE};
+
+/// The clipping of the hidden weights and the factoriser in a bucketed
+/// network, as in bullet's input-bucket example.
+const FACTORISED_CLIP: f32 = 0.99;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] [--lr-step <n>] [--threads <n>]";
+                     [--buckets <none|kb4>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] \
+                     [--lr-step <n>] [--threads <n>]";
 
 struct Options {
     id: String,
     out: String,
     data: Vec<String>,
     binpacks: Vec<String>,
+    layout: Layout,
     hidden: usize,
     superbatches: usize,
     wdl: f32,
@@ -82,6 +102,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         out: String::new(),
         data: Vec::new(),
         binpacks: Vec::new(),
+        layout: Layout::NONE,
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
@@ -100,6 +121,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--out" => options.out = value.clone(),
             "--data" => options.data.push(value.clone()),
             "--binpack" => options.binpacks.push(value.clone()),
+            "--buckets" => options.layout = Layout::by_name(value).ok_or_else(bad)?,
             "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
             "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
@@ -140,34 +162,75 @@ fn binpack_filter(entry: &loader::sfbinpack::TrainingDataEntry) -> bool {
         && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
 }
 
-fn train(options: &Options) {
+fn train(options: &Options) -> Result<(), String> {
+    if options.layout == Layout::NONE {
+        run(options, Chess768)
+    } else {
+        run(options, ChessBucketsMirrored::new(options.layout.squares))
+    }
+}
+
+fn run<I>(options: &Options, inputs: I) -> Result<(), String>
+where
+    I: SparseInputType<RequiredDataType = ChessBoard>,
+{
     let hidden = options.hidden;
+    let buckets = options.layout.buckets;
+    let factorised = buckets > 1;
+    let hidden_weights = if factorised {
+        // The engine sees plain bucketed weights: the factoriser is added
+        // into every bucket's columns.
+        SavedFormat::id("l0w").transform(move |store, weights| {
+            let factoriser = store.get("l0f").values.f32().repeat(buckets);
+            weights
+                .into_iter()
+                .zip(factoriser)
+                .map(|(weight, shared)| weight + shared)
+                .collect()
+        })
+    } else {
+        SavedFormat::id("l0w")
+    };
     let mut trainer = ValueTrainerBuilder::default()
         .dual_perspective()
         .optimiser(AdamW)
-        .inputs(Chess768)
+        .inputs(inputs)
         .save_format(&[
-            SavedFormat::id("l0w").round().quantise::<i16>(QA),
+            hidden_weights.round().quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
             SavedFormat::id("l1w").round().quantise::<i16>(QB),
             SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
         ])
         .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(|builder, stm_inputs, ntm_inputs| {
-            let l0 = builder.new_affine("l0", 768, hidden);
+        .build(move |builder, stm_inputs, ntm_inputs| {
+            let mut l0 = builder.new_affine("l0", 768 * buckets, hidden);
+            if factorised {
+                let shared =
+                    builder.new_weights("l0f", Shape::new(hidden, 768), InitSettings::Zeroed);
+                l0.weights = l0.weights + shared.repeat(buckets);
+            }
             let l1 = builder.new_affine("l1", 2 * hidden, 1);
             let stm_hidden = l0.forward(stm_inputs).screlu();
             let ntm_hidden = l0.forward(ntm_inputs).screlu();
             l1.forward(stm_hidden.concat(ntm_hidden))
         });
+    if factorised {
+        let clipped = AdamWParams {
+            max_weight: FACTORISED_CLIP,
+            min_weight: -FACTORISED_CLIP,
+            ..Default::default()
+        };
+        trainer.optimiser.set_params_for_weight("l0w", clipped);
+        trainer.optimiser.set_params_for_weight("l0f", clipped);
+    }
 
     if let (Some(checkpoint), Some(fens)) = (&options.check, &options.fens) {
         trainer.load_from_checkpoint(checkpoint);
-        let text = std::fs::read_to_string(fens).expect("the FEN file is readable");
+        let text = std::fs::read_to_string(fens).map_err(|error| format!("{fens}: {error}"))?;
         for fen in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
             println!("{fen} | {:.2}", trainer.eval(fen) * SCALE as f32);
         }
-        return;
+        return Ok(());
     }
 
     let schedule = TrainingSchedule {
@@ -208,15 +271,32 @@ fn train(options: &Options) {
         );
         trainer.run(&schedule, &settings, &data);
     }
+
+    // The engine's file for the final checkpoint.
+    let last = format!("{}/{}-{}", options.out, options.id, options.superbatches);
+    let weights = format!("{last}/quantised.bin");
+    let bytes = std::fs::read(&weights).map_err(|error| format!("{weights}: {error}"))?;
+    let file = netfile::pack(&options.layout, hidden, &bytes)?;
+    let packed = format!("{last}/{}.nnue", options.id);
+    std::fs::write(&packed, &file).map_err(|error| format!("{packed}: {error}"))?;
+    println!(
+        "packed {packed}: {} layout, {} bytes",
+        options.layout.name,
+        file.len()
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
-        Ok(options) => {
-            train(&options);
-            ExitCode::SUCCESS
-        }
+        Ok(options) => match train(&options) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(why) => {
+                eprintln!("{why}");
+                ExitCode::FAILURE
+            }
+        },
         Err(why) => {
             eprintln!("{why}\n{USAGE}");
             ExitCode::from(2)

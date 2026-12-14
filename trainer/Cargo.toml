@@ -38,6 +38,10 @@ name = "seeds"
 path = "src/seeds.rs"
 
 [[bin]]
+name = "pack"
+path = "src/pack.rs"
+
+[[bin]]
 name = "train"
 path = "src/train.rs"
 required-features = ["train"]

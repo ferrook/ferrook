@@ -60,6 +60,25 @@ pub fn update(out: &mut Layer, from: &Layer, subtract: &[&Layer], add: &[&Layer]
 }
 
 /// [`update`] for `S` layers off and `A` on.
+/// `layer` minus the columns of `subtract` and plus those of `add`, any
+/// number of each, in place: for the accumulator cache's refreshes (see
+/// [`crate::nnue::Cache`]), which happen only when a king changes bucket, so
+/// these plain loops are left to the compiler to vectorise. The arithmetic
+/// wraps, as every version's does; the result is exact whenever it fits in
+/// 16 bits, which the network's bounds ensure.
+pub fn update_in_place(layer: &mut Layer, subtract: &[&Layer], add: &[&Layer]) {
+    for column in subtract {
+        for (value, weight) in layer.0.iter_mut().zip(&column.0) {
+            *value = value.wrapping_sub(*weight);
+        }
+    }
+    for column in add {
+        for (value, weight) in layer.0.iter_mut().zip(&column.0) {
+            *value = value.wrapping_add(*weight);
+        }
+    }
+}
+
 #[inline(always)]
 fn fixed<const S: usize, const A: usize>(
     out: &mut Layer,

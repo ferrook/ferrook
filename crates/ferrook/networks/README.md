@@ -2,11 +2,13 @@
 
 `default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another). `clean.bin` is the clean lineage's latest network, for `EvalFile`. Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
 
+A network file is a 64-byte header (the magic `FRKN`, the format version, the input buckets and their layout, mirroring, the widths and the quantisation; `trainer/src/netfile.rs` describes it and `nnue.rs` checks it) followed by the weights exactly as bullet saves them. The two networks below were trained before the header existed and were repacked with `pack --buckets none`, their weights unchanged: each entry gives the file's checksum and the weights' own, which is the checksum of the file as it was trained. The hash the engine logs for a network (FNV-1a) covers only the weights, so it is the same as before.
+
 ## Current: fast-006
 
 - **Lineage:** fast.
 - **Architecture:** `(768 -> 512)x2 -> 1`, squared clipped ReLU, quantised to `i16` (hidden layer ×255, output weights ×64). The engine reads only networks of this width (`HIDDEN` in `crates/ferrook/src/nnue.rs`).
-- **File:** `default.bin`, 789,568 bytes, SHA-256 `c81a9ee5715e4f77b52ce546f820270d3c9a49b1bf840a9ae345d49f32fa8368`.
+- **File:** `default.bin`, 789,632 bytes, SHA-256 `1e3df2e2dee7ef61e08a231692ea9275d830a561f7ea776b3496b64b4f8d9038`; its weights (bullet's `quantised.bin`, 789,568 bytes) SHA-256 `c81a9ee5715e4f77b52ce546f820270d3c9a49b1bf840a9ae345d49f32fa8368`.
 - **Data:** the Leela Chess Zero training data of January and February 2025 from its test80 run, as Stockfish-format binpacks from [xushawn/t80-binpacks-raw-old](https://huggingface.co/datasets/xushawn/t80-binpacks-raw-old):
   - `test80-2025-01-jan-69gb6p.binpack`, 12,823,506,230 bytes, SHA-256 `c6c817da57a28384e59030d6307632abc8e28f0dd6a2134f7da386edb152c124`;
   - `test80-2025-02-feb-69gb6p.binpack`, 52,759,373,994 bytes, SHA-256 `fd00bf5a08af0efd55bc89283e3d840e3d85709caf049fe5dcaae0fb4b902abd`.
@@ -20,7 +22,7 @@
 
 - **Lineage:** clean. It learned only from Ferrook's own games and searches: no other engine's evaluations and no results of human games.
 - **Architecture:** the same as fast-006.
-- **File:** `clean.bin`, 789,568 bytes, SHA-256 `208ff72b0b662bf2e09d7c71712243c52e93dbc92ea6204ee1a7c15aca833d8c`. The engine does not build it in: load it with the UCI option `EvalFile`.
+- **File:** `clean.bin`, 789,632 bytes, SHA-256 `e2648102ab28cce4571fb649256132c51a56078abb00139e0ce80dfbbcd784c4`; its weights (789,568 bytes) SHA-256 `208ff72b0b662bf2e09d7c71712243c52e93dbc92ea6204ee1a7c15aca833d8c`. The engine does not build it in: load it with the UCI option `EvalFile`.
 - **Data:** 15,333,128 games the engine played against itself with `ferrook datagen` at 5,000 nodes a move (`crates/ferrook/src/datagen.rs` describes the openings and when a game is adjudicated). Each round was played with the best clean evaluation of its time, so no fast-lineage network ever generated this data:
   - round 1, with the handcrafted evaluation (commit `5bb7740`): about 82 million positions;
   - round 2, with clean-001: about 259 million;
