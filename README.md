@@ -11,7 +11,7 @@
 
 The name joins *ferrum*, Latin for iron, and *rook*.
 
-Status: version 0.1.0, the first release. Ferrook plays chess over UCI. It evaluates positions with a neural network of the NNUE kind, 768 inputs and 512 hidden units per side, and searches with a principal-variation search that uses null-move pruning, late-move reductions, singular extensions, ProbCut and other pruning techniques, orders moves by killers and histories, has its parameters tuned by SPSA, and runs on as many threads as it is given (Lazy SMP). Each of these refinements, and each new network, was kept only after a test of games found that it made the engine stronger.
+Status: version 0.1.1. Ferrook plays chess over UCI. It evaluates positions with a neural network of the NNUE kind, 768 inputs and 512 hidden units per side, and searches with a principal-variation search that uses null-move pruning, late-move reductions, singular extensions, ProbCut and other pruning techniques, orders moves by killers and histories, has its parameters tuned by SPSA, and runs on as many threads as it is given (Lazy SMP). Each of these refinements, and each new network, was kept only after a test of games found that it made the engine stronger.
 
 ## Networks
 
