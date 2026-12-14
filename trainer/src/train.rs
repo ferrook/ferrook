@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--buckets none] [--hidden 512] [--superbatches 40] [--wdl 0.4]
+//!       [--buckets none] [--outputs 1] [--hidden 512] [--superbatches 40] [--wdl 0.4]
 //!       [--lr 0.001] [--lr-step 18] [--threads 4]
 //! ```
 //!
@@ -24,7 +24,13 @@
 //! 768 columns shared by every bucket, trains alongside the buckets and is
 //! added into each when the network is saved, so that rare king squares
 //! still learn what the common ones share; the hidden weights and the
-//! factoriser are clipped to ±0.99, so their sum stays within ±1.98. It is trained on
+//! factoriser are clipped to ±0.99, so their sum stays within ±1.98.
+//!
+//! `--outputs 8` gives the output layer eight buckets, chosen by the number
+//! of pieces on the board as bullet's `MaterialCount` does (two to five
+//! pieces, kings included, use the first, and so on by fours), as in
+//! bullet's `examples/progression/2_output_buckets.rs`: positions with few
+//! pieces get output weights of their own. It is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
 //! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
 //! SPRT on the same data), and saved quantised: the hidden layer's
@@ -56,7 +62,10 @@ mod netfile;
 use std::process::ExitCode;
 
 use bullet_lib::{
-    game::inputs::{Chess768, ChessBucketsMirrored, SparseInputType},
+    game::{
+        inputs::{Chess768, ChessBucketsMirrored, SparseInputType},
+        outputs::MaterialCount,
+    },
     nn::{
         InitSettings, Shape,
         optimiser::{AdamW, AdamWParams},
@@ -77,7 +86,7 @@ use netfile::{Layout, QA, QB, SCALE};
 const FACTORISED_CLIP: f32 = 0.99;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|8>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -86,6 +95,7 @@ struct Options {
     data: Vec<String>,
     binpacks: Vec<String>,
     layout: Layout,
+    outputs: usize,
     hidden: usize,
     superbatches: usize,
     wdl: f32,
@@ -103,6 +113,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         data: Vec::new(),
         binpacks: Vec::new(),
         layout: Layout::NONE,
+        outputs: 1,
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
@@ -122,6 +133,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--data" => options.data.push(value.clone()),
             "--binpack" => options.binpacks.push(value.clone()),
             "--buckets" => options.layout = Layout::by_name(value).ok_or_else(bad)?,
+            "--outputs" => options.outputs = value.parse().map_err(|_| bad())?,
             "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
             "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
@@ -176,6 +188,7 @@ where
 {
     let hidden = options.hidden;
     let buckets = options.layout.buckets;
+    let outputs = options.outputs;
     let factorised = buckets > 1;
     let hidden_weights = if factorised {
         // The engine sees plain bucketed weights: the factoriser is added
@@ -191,97 +204,148 @@ where
     } else {
         SavedFormat::id("l0w")
     };
-    let mut trainer = ValueTrainerBuilder::default()
-        .dual_perspective()
-        .optimiser(AdamW)
-        .inputs(inputs)
-        .save_format(&[
-            hidden_weights.round().quantise::<i16>(QA),
-            SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            SavedFormat::id("l1w").round().quantise::<i16>(QB),
-            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
-        ])
-        .loss_fn(|output, target| output.sigmoid().squared_error(target))
-        .build(move |builder, stm_inputs, ntm_inputs| {
-            let mut l0 = builder.new_affine("l0", 768 * buckets, hidden);
+    // bullet keeps the output weights input by input; the engine reads
+    // them bucket by bucket, as bullet's output-bucket example saves them.
+    let output_weights = SavedFormat::id("l1w").round().quantise::<i16>(QB);
+    let output_weights = if outputs > 1 {
+        output_weights.transpose()
+    } else {
+        output_weights
+    };
+    let save = [
+        hidden_weights.round().quantise::<i16>(QA),
+        SavedFormat::id("l0b").round().quantise::<i16>(QA),
+        output_weights,
+        SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+    ];
+
+    // The hidden layer, with the factoriser when there are buckets.
+    macro_rules! hidden_layer {
+        ($builder:ident) => {{
+            let mut l0 = $builder.new_affine("l0", 768 * buckets, hidden);
             if factorised {
                 let shared =
-                    builder.new_weights("l0f", Shape::new(hidden, 768), InitSettings::Zeroed);
+                    $builder.new_weights("l0f", Shape::new(hidden, 768), InitSettings::Zeroed);
                 l0.weights = l0.weights + shared.repeat(buckets);
             }
-            let l1 = builder.new_affine("l1", 2 * hidden, 1);
-            let stm_hidden = l0.forward(stm_inputs).screlu();
-            let ntm_hidden = l0.forward(ntm_inputs).screlu();
-            l1.forward(stm_hidden.concat(ntm_hidden))
-        });
-    if factorised {
-        let clipped = AdamWParams {
-            max_weight: FACTORISED_CLIP,
-            min_weight: -FACTORISED_CLIP,
-            ..Default::default()
-        };
-        trainer.optimiser.set_params_for_weight("l0w", clipped);
-        trainer.optimiser.set_params_for_weight("l0f", clipped);
+            l0
+        }};
     }
 
-    if let (Some(checkpoint), Some(fens)) = (&options.check, &options.fens) {
-        trainer.load_from_checkpoint(checkpoint);
-        let text = std::fs::read_to_string(fens).map_err(|error| format!("{fens}: {error}"))?;
-        for fen in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            println!("{fen} | {:.2}", trainer.eval(fen) * SCALE as f32);
+    // What every trainer does once built: clipping, then checking or
+    // training, then packing the final checkpoint.
+    macro_rules! train_with {
+        ($trainer:ident) => {{
+            if factorised {
+                let clipped = AdamWParams {
+                    max_weight: FACTORISED_CLIP,
+                    min_weight: -FACTORISED_CLIP,
+                    ..Default::default()
+                };
+                $trainer.optimiser.set_params_for_weight("l0w", clipped);
+                $trainer.optimiser.set_params_for_weight("l0f", clipped);
+            }
+            if let (Some(checkpoint), Some(fens)) = (&options.check, &options.fens) {
+                $trainer.load_from_checkpoint(checkpoint);
+                let text =
+                    std::fs::read_to_string(fens).map_err(|error| format!("{fens}: {error}"))?;
+                for fen in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                    println!("{fen} | {:.2}", $trainer.eval(fen) * SCALE as f32);
+                }
+                return Ok(());
+            }
+            let schedule = TrainingSchedule {
+                net_id: options.id.clone(),
+                eval_scale: SCALE as f32,
+                steps: TrainingSteps {
+                    batch_size: 16_384,
+                    batches_per_superbatch: 6_104,
+                    start_superbatch: 1,
+                    end_superbatch: options.superbatches,
+                },
+                wdl_scheduler: wdl::ConstantWDL { value: options.wdl },
+                lr_scheduler: lr::StepLR {
+                    start: options.lr,
+                    gamma: 0.1,
+                    step: options.lr_step,
+                },
+                save_rate: 10,
+            };
+            let settings = LocalSettings {
+                threads: options.threads,
+                test_set: None,
+                output_directory: &options.out,
+                batch_queue_size: 64,
+            };
+            if options.binpacks.is_empty() {
+                let files: Vec<&str> = options.data.iter().map(String::as_str).collect();
+                let data = loader::DirectSequentialDataLoader::new(&files);
+                $trainer.run(&schedule, &settings, &data);
+            } else {
+                let files: Vec<&str> = options.binpacks.iter().map(String::as_str).collect();
+                let data = loader::SfBinpackLoader::new_concat_multiple(
+                    &files,
+                    1024,
+                    options.threads,
+                    binpack_filter,
+                );
+                $trainer.run(&schedule, &settings, &data);
+            }
+            pack_final(options)
+        }};
+    }
+
+    match outputs {
+        1 => {
+            let mut trainer = ValueTrainerBuilder::default()
+                .dual_perspective()
+                .optimiser(AdamW)
+                .inputs(inputs)
+                .save_format(&save)
+                .loss_fn(|output, target| output.sigmoid().squared_error(target))
+                .build(move |builder, stm_inputs, ntm_inputs| {
+                    let l0 = hidden_layer!(builder);
+                    let l1 = builder.new_affine("l1", 2 * hidden, 1);
+                    let stm_hidden = l0.forward(stm_inputs).screlu();
+                    let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                    l1.forward(stm_hidden.concat(ntm_hidden))
+                });
+            train_with!(trainer)
         }
-        return Ok(());
+        8 => {
+            let mut trainer = ValueTrainerBuilder::default()
+                .dual_perspective()
+                .optimiser(AdamW)
+                .inputs(inputs)
+                .output_buckets(MaterialCount::<8>)
+                .save_format(&save)
+                .loss_fn(|output, target| output.sigmoid().squared_error(target))
+                .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
+                    let l0 = hidden_layer!(builder);
+                    let l1 = builder.new_affine("l1", 2 * hidden, 8);
+                    let stm_hidden = l0.forward(stm_inputs).screlu();
+                    let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                    l1.forward(stm_hidden.concat(ntm_hidden))
+                        .select(output_buckets)
+                });
+            train_with!(trainer)
+        }
+        other => Err(format!("{other} output buckets: train knows 1 and 8")),
     }
+}
 
-    let schedule = TrainingSchedule {
-        net_id: options.id.clone(),
-        eval_scale: SCALE as f32,
-        steps: TrainingSteps {
-            batch_size: 16_384,
-            batches_per_superbatch: 6_104,
-            start_superbatch: 1,
-            end_superbatch: options.superbatches,
-        },
-        wdl_scheduler: wdl::ConstantWDL { value: options.wdl },
-        lr_scheduler: lr::StepLR {
-            start: options.lr,
-            gamma: 0.1,
-            step: options.lr_step,
-        },
-        save_rate: 10,
-    };
-    let settings = LocalSettings {
-        threads: options.threads,
-        test_set: None,
-        output_directory: &options.out,
-        batch_queue_size: 64,
-    };
-
-    if options.binpacks.is_empty() {
-        let files: Vec<&str> = options.data.iter().map(String::as_str).collect();
-        let data = loader::DirectSequentialDataLoader::new(&files);
-        trainer.run(&schedule, &settings, &data);
-    } else {
-        let files: Vec<&str> = options.binpacks.iter().map(String::as_str).collect();
-        let data = loader::SfBinpackLoader::new_concat_multiple(
-            &files,
-            1024,
-            options.threads,
-            binpack_filter,
-        );
-        trainer.run(&schedule, &settings, &data);
-    }
-
-    // The engine's file for the final checkpoint.
+/// Packs the final checkpoint into the engine's network file.
+fn pack_final(options: &Options) -> Result<(), String> {
     let last = format!("{}/{}-{}", options.out, options.id, options.superbatches);
     let weights = format!("{last}/quantised.bin");
     let bytes = std::fs::read(&weights).map_err(|error| format!("{weights}: {error}"))?;
-    let file = netfile::pack(&options.layout, hidden, &bytes)?;
+    let file = netfile::pack(&options.layout, options.hidden, options.outputs, &bytes)?;
     let packed = format!("{last}/{}.nnue", options.id);
     std::fs::write(&packed, &file).map_err(|error| format!("{packed}: {error}"))?;
     println!(
-        "packed {packed}: {} layout, {} bytes",
+        "packed {packed}: {} layout, {} output buckets, {} bytes",
         options.layout.name,
+        options.outputs,
         file.len()
     );
     Ok(())

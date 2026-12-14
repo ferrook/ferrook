@@ -55,6 +55,8 @@ const MAX_PIECES: i32 = 32;
 pub(crate) const MAX_OUTPUT_WEIGHT: i32 = i16::MAX as i32 / QA;
 /// The most input buckets: one per king square of files a–d.
 const MAX_BUCKETS: usize = 32;
+/// The most output buckets: one per number of pieces beside the kings.
+const MAX_OUTPUT_BUCKETS: usize = 32;
 /// The length of a network file's header.
 const HEADER: usize = 64;
 /// The network file format this engine reads.
@@ -121,10 +123,14 @@ pub struct Network {
     /// bucket after bucket.
     hidden_weights: Box<[Layer]>,
     hidden_bias: Layer,
-    /// The output weights for the side to move's activations, then the
-    /// other side's.
-    output_weights: [Layer; 2],
-    output_bias: i16,
+    /// The output weights of each output bucket: for the side to move's
+    /// activations, then the other side's.
+    output_weights: Box<[[Layer; 2]]>,
+    /// The output bias of each output bucket.
+    output_bias: Box<[i16]>,
+    /// A position's pieces, kings included, less two and divided by this,
+    /// give its output bucket, as bullet's `MaterialCount` defines it.
+    material_divisor: u32,
 }
 
 impl Network {
@@ -184,9 +190,9 @@ impl Network {
                 "a hidden layer of {hidden}, where this engine has {HIDDEN}"
             ));
         }
-        let outputs = word(44);
-        if outputs != 1 {
-            return Err(format!("{outputs} output buckets, where this engine has 1"));
+        let outputs = usize::from(word(44));
+        if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
+            return Err(format!("{outputs} output buckets"));
         }
         let quantisation = (word(46), word(48), word(50));
         if quantisation != (QA as u16, QB as u16, SCALE as u16) {
@@ -195,7 +201,7 @@ impl Network {
             ));
         }
         let columns = 768 * bucket_count;
-        let values = columns * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
+        let values = columns * HIDDEN + HIDDEN + outputs * (2 * HIDDEN + 1);
         let length = HEADER + (2 * values).next_multiple_of(64);
         if bytes.len() != length {
             return Err(format!(
@@ -223,8 +229,10 @@ impl Network {
         };
         let hidden_weights: Box<[Layer]> = (0..columns).map(|_| layer()).collect();
         let hidden_bias = layer();
-        let output_weights = [layer(), layer()];
-        let output_bias = values.next().expect("the length was checked");
+        let output_weights: Box<[[Layer; 2]]> = (0..outputs).map(|_| [layer(), layer()]).collect();
+        let output_bias: Box<[i16]> = (0..outputs)
+            .map(|_| values.next().expect("the length was checked"))
+            .collect();
         let network = Network {
             name: name.to_string(),
             hash: fnv1a(weights),
@@ -236,6 +244,7 @@ impl Network {
             hidden_bias,
             output_weights,
             output_bias,
+            material_divisor: 32u32.div_ceil(outputs as u32),
         };
         network.check_bounds()?;
         Ok(network)
@@ -266,7 +275,15 @@ impl Network {
         if bias + MAX_PIECES * weight > i32::from(i16::MAX) {
             return Err("the hidden layer could overflow 16 bits".into());
         }
-        if self.output_weights.iter().map(largest).max().unwrap_or(0) > MAX_OUTPUT_WEIGHT {
+        if self
+            .output_weights
+            .iter()
+            .flatten()
+            .map(largest)
+            .max()
+            .unwrap_or(0)
+            > MAX_OUTPUT_WEIGHT
+        {
             return Err(format!("an output weight exceeds {MAX_OUTPUT_WEIGHT}"));
         }
         Ok(())
@@ -463,16 +480,19 @@ impl Accumulator {
         );
     }
 
-    /// The network's output in centipawns, for `side` to move.
+    /// The network's output in centipawns, for `side` to move in a position
+    /// of `pieces` pieces, kings included, which pick the output bucket.
     ///
     /// [`simd::dot`] sums the terms exactly in 64 bits, where even the
     /// widest network's largest output is far from overflowing.
-    pub fn evaluate(&self, network: &Network, side: Color) -> Score {
+    pub fn evaluate(&self, network: &Network, side: Color, pieces: u32) -> Score {
+        let bucket = (pieces.saturating_sub(2) / network.material_divisor) as usize;
+        let bucket = bucket.min(network.output_weights.len() - 1);
+        let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let ours = &self.sides[side.index()];
         let theirs = &self.sides[(!side).index()];
-        let sum = simd::dot(ours, &network.output_weights[0])
-            + simd::dot(theirs, &network.output_weights[1]);
-        let output = sum / i64::from(QA) + i64::from(network.output_bias);
+        let sum = simd::dot(ours, ours_weights) + simd::dot(theirs, theirs_weights);
+        let output = sum / i64::from(QA) + i64::from(network.output_bias[bucket]);
         (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
     }
 }
@@ -621,7 +641,11 @@ impl Change {
 /// tests and for callers outside the search.
 pub fn evaluate(position: &Position) -> Score {
     let network = current();
-    Accumulator::new(&network, position).evaluate(&network, position.side_to_move())
+    Accumulator::new(&network, position).evaluate(
+        &network,
+        position.side_to_move(),
+        position.occupied().count(),
+    )
 }
 
 #[cfg(test)]
@@ -711,10 +735,16 @@ mod tests {
     /// A network file of `buckets` buckets laid out as `layout`, with
     /// random weights from `seed`, small enough to pass the bounds: hidden
     /// weights and biases within ±200 (200 + 32 × 200 is far below 32,767).
-    fn synthetic_bytes(layout: &[u8; 32], buckets: u16, mirrored: bool, seed: u64) -> Vec<u8> {
+    fn synthetic_bytes(
+        layout: &[u8; 32],
+        buckets: u16,
+        mirrored: bool,
+        outputs: u16,
+        seed: u64,
+    ) -> Vec<u8> {
         let mut rng = SplitMix64::new(seed);
         let columns = 768 * usize::from(buckets);
-        let values = columns * HIDDEN + HIDDEN + 2 * HIDDEN + 1;
+        let values = columns * HIDDEN + HIDDEN + usize::from(outputs) * (2 * HIDDEN + 1);
         let mut bytes = vec![0u8; HEADER + (2 * values).next_multiple_of(64)];
         bytes[0..4].copy_from_slice(b"FRKN");
         bytes[4..6].copy_from_slice(&FORMAT.to_le_bytes());
@@ -722,7 +752,7 @@ mod tests {
         bytes[8..40].copy_from_slice(layout);
         bytes[40] = u8::from(mirrored);
         bytes[42..44].copy_from_slice(&(HIDDEN as u16).to_le_bytes());
-        bytes[44..46].copy_from_slice(&1u16.to_le_bytes());
+        bytes[44..46].copy_from_slice(&outputs.to_le_bytes());
         bytes[46..48].copy_from_slice(&(QA as u16).to_le_bytes());
         bytes[48..50].copy_from_slice(&(QB as u16).to_le_bytes());
         bytes[50..52].copy_from_slice(&(SCALE as u16).to_le_bytes());
@@ -730,12 +760,14 @@ mod tests {
         for _ in 0..columns * HIDDEN + HIDDEN {
             weights.push(rng.below(401) as i16 - 200);
         }
-        for _ in 0..2 * HIDDEN {
+        for _ in 0..usize::from(outputs) * 2 * HIDDEN {
             weights.push(
                 rng.below(2 * MAX_OUTPUT_WEIGHT as u64 + 1) as i16 - MAX_OUTPUT_WEIGHT as i16,
             );
         }
-        weights.push(rng.below(2_001) as i16 - 1_000);
+        for _ in 0..outputs {
+            weights.push(rng.below(2_001) as i16 - 1_000);
+        }
         for (pair, weight) in bytes[HEADER..]
             .as_chunks_mut::<2>()
             .0
@@ -748,11 +780,8 @@ mod tests {
     }
 
     fn synthetic(layout: &[u8; 32], buckets: u16, mirrored: bool, seed: u64) -> Network {
-        Network::from_bytes(
-            &synthetic_bytes(layout, buckets, mirrored, seed),
-            "synthetic",
-        )
-        .unwrap()
+        let bytes = synthetic_bytes(layout, buckets, mirrored, 1, seed);
+        Network::from_bytes(&bytes, "synthetic").unwrap()
     }
 
     /// Random positions reached from `fens`, `plies` random moves deep.
@@ -775,37 +804,46 @@ mod tests {
         positions
     }
 
-    #[test]
-    fn updates_match_a_fresh_sum() {
-        // Every legal move from each position, and two plies deep from
-        // the first two: quiet moves, captures, castling, en passant and
-        // promotions all occur. The built-in network has no buckets, so
-        // no update asks for a refresh.
-        let unchanged = [false; 2];
+    /// Every legal move from each position, and two plies deep from the
+    /// first two (quiet moves, captures, castling, en passant and
+    /// promotions all occur): the accumulators updated, and summed again
+    /// through a cache where a king changed bucket, equal a fresh sum. A
+    /// network without buckets never asks for a refresh.
+    fn check_updates(network: &Network) {
+        let mut cache = Cache::new(network);
+        let mut update = |from: &Accumulator, position: &Position, mv: Move| {
+            let mut child = position.clone();
+            child.play(mv);
+            let mut updated = from.clone();
+            let refresh = updated.apply_from(from, network, &Change::of(position, mv));
+            assert!(network.refreshes || refresh == [false; 2], "{mv}");
+            let board = pieces(&child);
+            for perspective in Color::ALL {
+                if refresh[perspective.index()] {
+                    updated.refresh(network, &mut cache, perspective, &board);
+                }
+            }
+            assert_eq!(updated, Accumulator::new(network, &child), "{mv}");
+            (child, updated)
+        };
         for fen in FENS {
             let position = Position::from_fen(fen).unwrap();
-            let start = Accumulator::new(&NETWORK, &position);
+            let start = Accumulator::new(network, &position);
             for &mv in &position.legal_moves() {
-                let mut child = position.clone();
-                child.play(mv);
-                let mut updated = start.clone();
-                let refresh = updated.apply_from(&start, &NETWORK, &Change::of(&position, mv));
-                assert_eq!(refresh, unchanged, "{fen} {mv}");
-                assert_eq!(updated, Accumulator::new(&NETWORK, &child), "{fen} {mv}");
+                let (child, updated) = update(&start, &position, mv);
                 for &reply in &child.legal_moves() {
-                    let mut grandchild = child.clone();
-                    grandchild.play(reply);
-                    let mut twice = updated.clone();
-                    let refresh = twice.apply_from(&updated, &NETWORK, &Change::of(&child, reply));
-                    assert_eq!(refresh, unchanged, "{fen} {mv} {reply}");
-                    assert_eq!(
-                        twice,
-                        Accumulator::new(&NETWORK, &grandchild),
-                        "{fen} {mv} {reply}"
-                    );
+                    update(&updated, &child, reply);
                 }
             }
         }
+    }
+
+    #[test]
+    fn updates_match_a_fresh_sum() {
+        check_updates(&NETWORK);
+        let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
+        assert!(!clean.refreshes);
+        check_updates(&clean);
     }
 
     #[test]
@@ -937,6 +975,34 @@ mod tests {
     }
 
     #[test]
+    fn output_buckets_follow_the_material() {
+        // Eight output buckets with no output weights and a bias of their
+        // own: each position scores its bucket's bias, and its bucket is
+        // bullet's MaterialCount, (pieces - 2) / ceil(32 / 8), kings
+        // included in the pieces.
+        let mut bytes = synthetic_bytes(&KB4, 4, true, 8, 11);
+        let weights = HEADER + 2 * (768 * 4 * HIDDEN + HIDDEN);
+        let biases = weights + 2 * 8 * 2 * HIDDEN;
+        bytes[weights..biases].fill(0);
+        for bucket in 0..8 {
+            let bias = (1_000 * (bucket as i16 + 1)).to_le_bytes();
+            bytes[biases + 2 * bucket..biases + 2 * bucket + 2].copy_from_slice(&bias);
+        }
+        let network = Network::from_bytes(&bytes, "outputs").unwrap();
+        let mut seen = [false; 8];
+        for position in random_positions(&[FENS, KING_FENS].concat(), 12, 3, 80) {
+            let pieces = position.occupied().count();
+            let bucket = (pieces as usize - 2) / 32usize.div_ceil(8);
+            seen[bucket] = true;
+            let expected = 1_000 * (bucket as i64 + 1) * i64::from(SCALE) / i64::from(QA * QB);
+            let accumulator = Accumulator::new(&network, &position);
+            let score = accumulator.evaluate(&network, position.side_to_move(), pieces);
+            assert_eq!(i64::from(score), expected, "{}", position.to_fen());
+        }
+        assert!(seen.iter().filter(|&&seen| seen).count() >= 6, "{seen:?}");
+    }
+
+    #[test]
     fn mirrored_positions_evaluate_the_same() {
         for fen in FENS {
             let position = Position::from_fen(fen).unwrap();
@@ -947,7 +1013,11 @@ mod tests {
         // left-right mirror image give the same inputs.
         let network = synthetic(&KB4, 4, true, 2);
         let eval = |position: &Position| {
-            Accumulator::new(&network, position).evaluate(&network, position.side_to_move())
+            Accumulator::new(&network, position).evaluate(
+                &network,
+                position.side_to_move(),
+                position.occupied().count(),
+            )
         };
         for position in random_positions(&[FENS, KING_FENS].concat(), 6, 3, 40) {
             let fen = position.to_fen();
@@ -988,6 +1058,30 @@ mod tests {
     }
 
     #[test]
+    fn bare_endings_point_the_right_way() {
+        // A rook against a bare king, and a queen against a rook, with the
+        // kings on their first ranks (castled or not), on their second and
+        // further up: the stronger side, to move, must stand clearly
+        // better. Positions like these are rare in the training data, and
+        // a four-bucket network (fast-kb4-001) judged them the wrong way
+        // round when the kings stood on their first ranks.
+        for fen in [
+            "4k3/8/8/8/8/8/8/R3K3 w - - 0 1",
+            "6k1/8/8/8/8/8/8/R5K1 w - - 0 1",
+            "8/4k3/8/8/8/8/4K3/R7 w - - 0 1",
+            "8/8/8/4k3/8/4K3/8/R7 w - - 0 1",
+            "4k3/8/8/3q4/8/8/8/2R1K3 b - - 0 1",
+            "6k1/8/8/3q4/8/8/8/2R3K1 b - - 0 1",
+            "8/4k3/8/3q4/8/8/4K3/2R5 b - - 0 1",
+            "8/8/3q4/4k3/8/4K3/8/2R5 b - - 0 1",
+        ] {
+            let position = Position::from_fen(fen).unwrap();
+            let score = evaluate(&position);
+            assert!(score > 100, "{fen}: {score}");
+        }
+    }
+
+    #[test]
     fn malformed_networks_are_refused() {
         assert!(Network::from_bytes(&BUILT_IN[..BUILT_IN.len() - 64], "short").is_err());
         // Hidden weights so large that 32 pieces would overflow.
@@ -998,7 +1092,7 @@ mod tests {
 
     #[test]
     fn headers_are_checked() {
-        let good = synthetic_bytes(&KB4, 4, true, 8);
+        let good = synthetic_bytes(&KB4, 4, true, 1, 8);
         assert!(Network::from_bytes(&good, "good").is_ok());
         // A network saved before the header existed.
         let old = Network::from_bytes(&BUILT_IN[HEADER..], "old")
@@ -1016,7 +1110,12 @@ mod tests {
         assert!(broken(8, &[4]).is_err(), "bucket 4 of 4");
         assert!(broken(40, &[2]).is_err(), "mirroring");
         assert!(broken(42, &256u16.to_le_bytes()).is_err(), "width");
-        assert!(broken(44, &8u16.to_le_bytes()).is_err(), "outputs");
+        assert!(broken(44, &0u16.to_le_bytes()).is_err(), "no outputs");
+        assert!(broken(44, &33u16.to_le_bytes()).is_err(), "33 outputs");
+        assert!(
+            broken(44, &8u16.to_le_bytes()).is_err(),
+            "8 outputs, 1 in the file"
+        );
         assert!(broken(46, &256u16.to_le_bytes()).is_err(), "QA");
         assert!(broken(48, &32u16.to_le_bytes()).is_err(), "QB");
         assert!(broken(50, &410u16.to_le_bytes()).is_err(), "SCALE");
@@ -1038,7 +1137,8 @@ mod tests {
         // activation at its ceiling: 2 * HIDDEN terms of QA² * 128, more
         // than 32 bits hold once HIDDEN reaches 256.
         let mut bytes = BUILT_IN.to_vec();
-        let start = HEADER + 2 * (768 * HIDDEN + HIDDEN);
+        let buckets = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let start = HEADER + 2 * (768 * buckets * HIDDEN + HIDDEN);
         for pair in bytes[start..start + 4 * HIDDEN].as_chunks_mut::<2>().0 {
             *pair = (MAX_OUTPUT_WEIGHT as i16).to_le_bytes();
         }
@@ -1050,7 +1150,7 @@ mod tests {
         };
         // (2 * HIDDEN * QA² * 128 / QA) * SCALE / (QA * QB) = 1,600 * HIDDEN.
         assert_eq!(
-            accumulator.evaluate(&network, Color::White),
+            accumulator.evaluate(&network, Color::White, 32),
             1_600 * HIDDEN as Score
         );
     }

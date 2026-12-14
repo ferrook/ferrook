@@ -81,15 +81,17 @@ impl Layout {
             .find(|layout| layout.name == name)
     }
 
-    /// The length of bullet's `quantised.bin` for this layout and a hidden
-    /// layer of `hidden`: every `i16`, padded to a multiple of 64 bytes.
-    pub fn weights_length(&self, hidden: usize) -> usize {
-        let values = 768 * self.buckets * hidden + hidden + 2 * hidden + 1;
+    /// The length of bullet's `quantised.bin` for this layout, a hidden
+    /// layer of `hidden` and `outputs` output buckets: every `i16`, padded
+    /// to a multiple of 64 bytes.
+    pub fn weights_length(&self, hidden: usize, outputs: usize) -> usize {
+        let values = 768 * self.buckets * hidden + hidden + outputs * (2 * hidden + 1);
         (2 * values).next_multiple_of(64)
     }
 
-    /// The header for this layout and a hidden layer of `hidden`.
-    pub fn header(&self, hidden: usize) -> [u8; HEADER] {
+    /// The header for this layout, a hidden layer of `hidden` and `outputs`
+    /// output buckets.
+    pub fn header(&self, hidden: usize, outputs: usize) -> [u8; HEADER] {
         let mut header = [0u8; HEADER];
         header[0..4].copy_from_slice(b"FRKN");
         header[4..6].copy_from_slice(&VERSION.to_le_bytes());
@@ -99,7 +101,7 @@ impl Layout {
         }
         header[40] = u8::from(self.mirrored);
         header[42..44].copy_from_slice(&(hidden as u16).to_le_bytes());
-        header[44..46].copy_from_slice(&1u16.to_le_bytes());
+        header[44..46].copy_from_slice(&(outputs as u16).to_le_bytes());
         header[46..48].copy_from_slice(&(QA as u16).to_le_bytes());
         header[48..50].copy_from_slice(&(QB as u16).to_le_bytes());
         header[50..52].copy_from_slice(&(SCALE as u16).to_le_bytes());
@@ -109,16 +111,21 @@ impl Layout {
 
 /// The engine's network: `weights`, bullet's `quantised.bin`, after the
 /// header. Refuses weights of the wrong length for the layout and width.
-pub fn pack(layout: &Layout, hidden: usize, weights: &[u8]) -> Result<Vec<u8>, String> {
-    let length = layout.weights_length(hidden);
+pub fn pack(
+    layout: &Layout,
+    hidden: usize,
+    outputs: usize,
+    weights: &[u8],
+) -> Result<Vec<u8>, String> {
+    let length = layout.weights_length(hidden, outputs);
     if weights.len() != length {
         return Err(format!(
-            "weights of {} bytes, but the {} layout with {hidden} hidden needs {length}",
+            "weights of {} bytes, but the {} layout with {hidden} hidden and {outputs} outputs needs {length}",
             weights.len(),
             layout.name
         ));
     }
-    let mut file = layout.header(hidden).to_vec();
+    let mut file = layout.header(hidden, outputs).to_vec();
     file.extend_from_slice(weights);
     Ok(file)
 }
@@ -140,7 +147,7 @@ mod tests {
 
     #[test]
     fn the_header_holds_every_field() {
-        let header = Layout::KB4.header(512);
+        let header = Layout::KB4.header(512, 8);
         assert_eq!(&header[0..4], b"FRKN");
         assert_eq!(u16::from_le_bytes([header[4], header[5]]), VERSION);
         assert_eq!(u16::from_le_bytes([header[6], header[7]]), 4);
@@ -149,7 +156,7 @@ mod tests {
         assert!(header[16..40].iter().all(|&bucket| bucket == 3));
         assert_eq!(header[40], 1);
         assert_eq!(u16::from_le_bytes([header[42], header[43]]), 512);
-        assert_eq!(u16::from_le_bytes([header[44], header[45]]), 1);
+        assert_eq!(u16::from_le_bytes([header[44], header[45]]), 8);
         assert_eq!(u16::from_le_bytes([header[46], header[47]]), 255);
         assert_eq!(u16::from_le_bytes([header[48], header[49]]), 64);
         assert_eq!(u16::from_le_bytes([header[50], header[51]]), 400);
@@ -159,10 +166,13 @@ mod tests {
     #[test]
     fn packing_checks_the_length() {
         // The 0.1 networks: 768 x 512, 789,568 bytes with bullet's padding.
-        assert_eq!(Layout::NONE.weights_length(512), 789_568);
-        let weights = vec![0u8; Layout::NONE.weights_length(512)];
-        let file = pack(&Layout::NONE, 512, &weights).unwrap();
+        assert_eq!(Layout::NONE.weights_length(512, 1), 789_568);
+        let weights = vec![0u8; Layout::NONE.weights_length(512, 1)];
+        let file = pack(&Layout::NONE, 512, 1, &weights).unwrap();
         assert_eq!(file.len(), HEADER + weights.len());
-        assert!(pack(&Layout::KB4, 512, &weights).is_err());
+        assert!(pack(&Layout::KB4, 512, 1, &weights).is_err());
+        assert!(pack(&Layout::NONE, 512, 8, &weights).is_err());
+        // fast-kb4-001: four buckets, one output, 3,148,928 bytes packed.
+        assert_eq!(HEADER + Layout::KB4.weights_length(512, 1), 3_148_928);
     }
 }

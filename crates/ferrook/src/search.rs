@@ -1082,7 +1082,11 @@ impl<'a> Search<'a> {
             self.computed[next] = true;
         }
         self.accumulators[ply]
-            .evaluate(&self.network, position.side_to_move())
+            .evaluate(
+                &self.network,
+                position.side_to_move(),
+                position.occupied().count(),
+            )
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
