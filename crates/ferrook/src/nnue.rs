@@ -840,9 +840,10 @@ mod tests {
 
     #[test]
     fn updates_match_a_fresh_sum() {
+        // The built-in network has no buckets, so it never asks for a
+        // refresh; the clean one has king buckets, so it does.
         check_updates(&NETWORK);
         let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        assert!(!clean.refreshes);
         check_updates(&clean);
     }
 
@@ -1072,7 +1073,10 @@ mod tests {
         // further up: the stronger side, to move, must stand clearly
         // better. Positions like these are rare in the training data, and
         // a four-bucket network (fast-kb4-001) judged them the wrong way
-        // round when the kings stood on their first ranks.
+        // round when the kings stood on their first ranks. Every network
+        // Ferrook ships must pass: the built-in one and the clean one.
+        let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
+        let networks = [Arc::clone(&NETWORK), Arc::new(clean)];
         for fen in [
             "4k3/8/8/8/8/8/8/R3K3 w - - 0 1",
             "6k1/8/8/8/8/8/8/R5K1 w - - 0 1",
@@ -1084,8 +1088,14 @@ mod tests {
             "8/8/3q4/4k3/8/4K3/8/2R5 b - - 0 1",
         ] {
             let position = Position::from_fen(fen).unwrap();
-            let score = evaluate(&position);
-            assert!(score > 100, "{fen}: {score}");
+            for network in &networks {
+                let score = Accumulator::new(network, &position).evaluate(
+                    network,
+                    position.side_to_move(),
+                    position.occupied().count(),
+                );
+                assert!(score > 100, "{}, {fen}: {score}", network.name);
+            }
         }
     }
 
@@ -1134,11 +1144,10 @@ mod tests {
     fn network_hashes_cover_the_weights() {
         // A network's hash is that of its weights alone, so it is the same
         // with or without a header: the built-in one's, and the hash that
-        // the clean data's logs record for clean-008, which generated round
-        // 9 with a build that read headerless files.
+        // the clean data's logs record for clean-kb4-ob8-001.
         assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
         let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        assert_eq!(clean.hash, 0xc2f9_be34_dae1_b84c);
+        assert_eq!(clean.hash, 0x41b5_dc8b_709f_a569);
     }
 
     #[test]

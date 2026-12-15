@@ -18,11 +18,11 @@ A network file is a 64-byte header (the magic `FRKN`, the format version, the in
 - **Tested:** it replaced fast-004 after an SPRT at 8+0.08: Elo +56.45 ± 11.46 over 1,428 games.
 - **Licence of the data:** Contains information from the Leela Chess Zero training data, which is made available here under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/1-0/); individual contents are under the [Database Contents License](https://opendatacommons.org/licenses/dbcl/1-0/). The processing method is the source of `trainer/`.
 
-## Clean lineage: clean-008
+## Clean lineage: clean-kb4-ob8-001
 
 - **Lineage:** clean. It learned only from Ferrook's own games and searches: no other engine's evaluations and no results of human games.
-- **Architecture:** the same as fast-006.
-- **File:** `clean.bin`, 789,632 bytes, SHA-256 `7b3ec62d7eb41a2134067fd7eb7a4304901e5f01f567402a21978d2b5509225c`; its weights (789,568 bytes) SHA-256 `189e3153d1a92e5158ccea59929a9762155dc5a21bb1702be538b32ef3597fcb`, logged by `datagen` as `c2f9be34dae1b84c`. The engine does not build it in: load it with the UCI option `EvalFile`.
+- **Architecture:** `(768 × 4 -> 512)x2 -> 1 × 8`: four king buckets, mirrored left to right (`train --buckets kb4`: each side's king picks one of four sets of inputs by its square, and a side whose king stands on files e–h sees the board mirrored), and eight output buckets chosen by the number of pieces (`--outputs 8`); squared clipped ReLU, quantised to `i16` as fast-006.
+- **File:** `clean.bin`, 3,163,264 bytes, SHA-256 `aab243331aa600c2ff1b0ea1989eeef1f0971dfcf71b525e1da6d1284516d1bb`; its weights SHA-256 `f17bd35d474f7b979c7e53da7eb84b846e1e31508bae31826f510a55d3187571`, logged by `datagen` as `41b5dc8b709fa569`. The engine does not build it in: load it with the UCI option `EvalFile`.
 - **Data:** 19,508,076 games the engine played against itself with `ferrook datagen` at 5,000 nodes a move (`crates/ferrook/src/datagen.rs` describes the openings and when a game is adjudicated). Each round was played with the best clean evaluation of its time, so no fast-lineage network ever generated this data:
   - round 1, with the handcrafted evaluation (commit `5bb7740`): about 82 million positions;
   - round 2, with clean-001: about 259 million;
@@ -34,7 +34,7 @@ A network file is a 64-byte header (the magic `FRKN`, the format version, the in
   - round 8, with clean-007, as far as it had gone on 14 December at about 11:50: about 522 million.
 
   Round 1 started every game with 8 random plies. Later rounds started about half to two thirds of their games from one of 2,000,000 positions of public-domain (CC0) Lichess games followed by 2 random plies, and the rest with 8 random plies. The Lichess positions come from the rated games of November 2026, one per game, between plies 16 and 40, with bots' games left out and only the moves read (`seeds --count 2000000 --seed 20261211`). `convert --seed 1` kept the quiet positions, not in check, not followed by a capture or promotion and scored within 3,000 centipawns: 1,892,903,391 of 2,520,008,933, shuffled.
-- **Training:** `train --id clean-008 --data <the converted file> --superbatches 40 --lr-step 18 --hidden 512 --wdl 0.4 --threads 4`: 40 superbatches of 100 million positions (about 2.1 passes over the data), AdamW, learning rate 0.001 cut tenfold every 18 superbatches, target 0.4 × result + 0.6 × sigmoid(score / 400). bullet at commit d8a6bee, on an RTX 4090, about 5.6 s a superbatch.
+- **Training:** `train --id clean-kb4-ob8-001 --data <the converted file> --superbatches 40 --lr-step 18 --hidden 512 --wdl 0.4 --threads 4 --buckets kb4 --outputs 8`, with a factoriser shared by the four buckets and those weights clipped to ±0.99: 40 superbatches of 100 million positions (about 2.1 passes over the data), AdamW, learning rate 0.001 cut tenfold every 18 superbatches, target 0.4 × result + 0.6 × sigmoid(score / 400). bullet at commit d8a6bee, on an RTX 4090, about 7.4 s a superbatch. The same data and schedule as clean-008, so the test against it measures the architecture alone.
 - **Tested:** each clean network passed an SPRT at 8+0.08 against the one before it:
 
   | Network | Against | What changed | Elo | Games |
@@ -46,11 +46,13 @@ A network file is a 64-byte header (the magic `FRKN`, the format version, the in
   | clean-006 | clean-005 | rounds 1–4 (875 million) | +103.09 ± 14.60 | 940 |
   | clean-007 | clean-006 | rounds 1–6 (1,486 million) | +19.78 ± 6.66 | 3,850 |
   | clean-008 | clean-007 | rounds 1–8 (1,893 million) | +6.42 ± 3.59 | 12,928 |
+  | clean-kb4-ob8-001 | clean-008 | king and output buckets, same data | +23.50 ± 7.15 | 3,110 |
 
   clean-004, 512 wide with result weight 0.75, was trained beside clean-005 and not tested.
 
 ## Earlier networks
 
+- **clean-008** (clean lineage, `(768 -> 512)x2 -> 1`), committed as the clean network on 15 December 2026 and replaced the same day, before any release. Weights SHA-256 `189e3153d1a92e5158ccea59929a9762155dc5a21bb1702be538b32ef3597fcb` (logged as `c2f9be34dae1b84c`; it generated round 9). Rounds 1–8, trained as clean-kb4-ob8-001 but without buckets.
 - **clean-007** (clean lineage, `(768 -> 512)x2 -> 1`), the clean network from 0.1.0 to 0.2.0. Weights SHA-256 `208ff72b0b662bf2e09d7c71712243c52e93dbc92ea6204ee1a7c15aca833d8c` (logged as `465c4c7abef776c4`). Rounds 1–6 (1,485,690,797 positions kept of 1,979,901,141), trained as clean-008 was.
 Networks 256 wide no longer load in the engine since fast-006.
 
