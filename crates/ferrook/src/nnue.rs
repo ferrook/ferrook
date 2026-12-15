@@ -1131,12 +1131,14 @@ mod tests {
     }
 
     #[test]
-    fn repacked_networks_keep_their_hashes() {
-        // The hashes that logs recorded for the two shipped networks before
-        // files had headers: the weights are unchanged.
+    fn network_hashes_cover_the_weights() {
+        // A network's hash is that of its weights alone, so it is the same
+        // with or without a header: the built-in one's, and the hash that
+        // the clean data's logs record for clean-008, which generated round
+        // 9 with a build that read headerless files.
         assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
         let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        assert_eq!(clean.hash, 0x465c_4c7a_bef7_76c4);
+        assert_eq!(clean.hash, 0xc2f9_be34_dae1_b84c);
     }
 
     #[test]
