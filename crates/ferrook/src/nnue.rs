@@ -26,6 +26,11 @@
 //! leaves `QA * QB`, the bias's scale, and [`SCALE`] turns the result into
 //! centipawns.
 //!
+//! A network may have several output buckets, chosen by the number of
+//! pieces on the board as bullet's `MaterialCount` does. In a network of
+//! format 2, each output bucket holds a stack of small dense layers instead
+//! of an output layer, as in bullet's multi-layer example: see [`Stacks`].
+//!
 //! A move changes at most four inputs, so the search updates the
 //! accumulators instead of summing them afresh: see [`Change`]. A king that
 //! moves to another bucket, or across the middle of the board in a mirrored
@@ -59,8 +64,20 @@ const MAX_BUCKETS: usize = 32;
 const MAX_OUTPUT_BUCKETS: usize = 32;
 /// The length of a network file's header.
 const HEADER: usize = 64;
-/// The network file format this engine reads.
+/// The network file format of one output layer per output bucket.
 const FORMAT: u16 = 1;
+/// The network file format of a stack of small dense layers per output
+/// bucket: see [`Stacks`].
+const FORMAT_STACKS: u16 = 2;
+/// The scale of a stack layer's weights, int8: 64 per 1.0 (bullet's
+/// multi-layer example).
+const QW: i32 = 64;
+/// The scale of a stack layer's inputs, bytes: 127 per 1.0.
+const QI: i32 = 127;
+/// The scale of a stack layer's sums and biases, int32: 8,128 per 1.0.
+pub(crate) const QS: i32 = QI * QW;
+/// The most neurons a stack layer may have.
+const MAX_STACK_WIDTH: usize = 64;
 
 /// The network built into the engine.
 static BUILT_IN: &[u8] = include_bytes!("../networks/default.bin");
@@ -131,6 +148,58 @@ pub struct Network {
     /// A position's pieces, kings included, less two and divided by this,
     /// give its output bucket, as bullet's `MaterialCount` defines it.
     material_divisor: u32,
+    /// How many output buckets there are.
+    outputs: usize,
+    /// In a network of format 2, the dense layers after the accumulator,
+    /// which then take the place of the output layers.
+    stacks: Option<Stacks>,
+}
+
+/// The dense layers of a network of format 2, one stack per output bucket,
+/// as in bullet's multi-layer example: each perspective's accumulator
+/// halves are clipped to [0, 1] and multiplied pairwise into bytes (side to
+/// move first, [`HIDDEN`] bytes in all), then a layer of `first` neurons,
+/// one of `second`, and one output, with the squared clipped ReLU between
+/// them. Weights are int8 at [`QW`], inputs bytes at [`QI`], sums and
+/// biases int32 at [`QS`]: integers, so every build gives the same result.
+struct Stacks {
+    first: usize,
+    second: usize,
+    /// Per output bucket and neuron, [`HIDDEN`] weights.
+    first_weights: Box<[i8]>,
+    first_bias: Box<[i32]>,
+    /// Per output bucket and neuron, `first` weights.
+    second_weights: Box<[i8]>,
+    second_bias: Box<[i32]>,
+    /// Per output bucket, `second` weights.
+    output_weights: Box<[i8]>,
+    output_bias: Box<[i32]>,
+    /// For stacks of 16 and 32 neurons, the weights of the first two
+    /// layers again, in the order of the vector versions.
+    grouped: Option<Grouped>,
+}
+
+/// The weights of stacks of 16 and 32 neurons in the order that
+/// [`simd::first_layer`] and [`simd::second_layer`] take, per output
+/// bucket.
+struct Grouped {
+    first: Box<[i8]>,
+    second: Box<[i8]>,
+}
+
+/// `rows` (one row of `inputs` weights per neuron, `outputs` neurons per
+/// output bucket) in the order of [`simd::portable::dense`]: per output
+/// bucket, for each group of four inputs, the four weights of each neuron.
+fn grouped(rows: &[i8], inputs: usize, outputs: usize) -> Box<[i8]> {
+    let mut grouped = Vec::with_capacity(rows.len());
+    for bucket in rows.chunks_exact(inputs * outputs) {
+        for group in 0..inputs / 4 {
+            for row in bucket.chunks_exact(inputs) {
+                grouped.extend_from_slice(&row[4 * group..4 * group + 4]);
+            }
+        }
+    }
+    grouped.into_boxed_slice()
 }
 
 impl Network {
@@ -138,7 +207,10 @@ impl Network {
     /// as the trainer saves them, little-endian `i16`s: the hidden weights
     /// input by input, bucket after bucket, the hidden biases, the output
     /// weights, the output bias, then padding up to a multiple of 64 bytes
-    /// (bullet fills it with the word "bullet", repeated).
+    /// (bullet fills it with the word "bullet", repeated). In format 2 the
+    /// stacks take the output layers' place: per output bucket and layer,
+    /// the int8 weights a neuron at a time, then the int32 biases (see
+    /// [`Stacks`]).
     ///
     /// The header (the trainer's `netfile.rs` writes it): the magic `FRKN`;
     /// the format version (u16 at byte 4); the number of input buckets (u16
@@ -146,8 +218,9 @@ impl Network {
     /// bytes at 8), files e–h taking the bucket of their mirror image; 1 at
     /// byte 40 if a side's view is mirrored when its king stands on files
     /// e–h; the hidden layer's width (u16 at 42); the number of output
-    /// buckets (u16 at 44); QA, QB and SCALE (u16s at 46, 48 and 50). Every
-    /// field must be one this engine runs.
+    /// buckets (u16 at 44); QA, QB and SCALE (u16s at 46, 48 and 50); in
+    /// format 2, the widths of the stacks' two dense layers (u16s at 52 and
+    /// 54). Every field must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
@@ -164,10 +237,17 @@ impl Network {
         }
         let word = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
         let format = word(4);
-        if format != FORMAT {
+        if format != FORMAT && format != FORMAT_STACKS {
             return Err(format!(
-                "network format {format}, where this engine reads {FORMAT}"
+                "network format {format}, where this engine reads {FORMAT} and {FORMAT_STACKS}"
             ));
+        }
+        // Format 2's stack widths, in fields format 1 leaves at zero.
+        let (first, second) = (usize::from(word(52)), usize::from(word(54)));
+        if format == FORMAT_STACKS
+            && !((1..=MAX_STACK_WIDTH).contains(&first) && (1..=MAX_STACK_WIDTH).contains(&second))
+        {
+            return Err(format!("stack layers of {first} and {second}"));
         }
         let bucket_count = usize::from(word(6));
         if !(1..=MAX_BUCKETS).contains(&bucket_count) {
@@ -201,8 +281,12 @@ impl Network {
             ));
         }
         let columns = 768 * bucket_count;
-        let values = columns * HIDDEN + HIDDEN + outputs * (2 * HIDDEN + 1);
-        let length = HEADER + (2 * values).next_multiple_of(64);
+        let output_bytes = if format == FORMAT_STACKS {
+            outputs * (first * HIDDEN + 4 * first + second * first + 4 * second + second + 4)
+        } else {
+            2 * outputs * (2 * HIDDEN + 1)
+        };
+        let length = HEADER + (2 * (columns * HIDDEN + HIDDEN) + output_bytes).next_multiple_of(64);
         if bytes.len() != length {
             return Err(format!(
                 "a network of {bucket_count} buckets has {length} bytes, not {}",
@@ -229,10 +313,43 @@ impl Network {
         };
         let hidden_weights: Box<[Layer]> = (0..columns).map(|_| layer()).collect();
         let hidden_bias = layer();
-        let output_weights: Box<[[Layer; 2]]> = (0..outputs).map(|_| [layer(), layer()]).collect();
-        let output_bias: Box<[i16]> = (0..outputs)
-            .map(|_| values.next().expect("the length was checked"))
-            .collect();
+        let (output_weights, output_bias, stacks) = if format == FORMAT_STACKS {
+            let mut rest = &weights[2 * (columns * HIDDEN + HIDDEN)..];
+            let mut bytes = |count: usize| -> Box<[i8]> {
+                let (taken, left) = rest.split_at(count);
+                rest = left;
+                taken.iter().map(|&byte| byte as i8).collect()
+            };
+            let first_weights = bytes(outputs * first * HIDDEN);
+            let first_bias = words(&bytes(4 * outputs * first));
+            let second_weights = bytes(outputs * second * first);
+            let second_bias = words(&bytes(4 * outputs * second));
+            let output_weights = bytes(outputs * second);
+            let output_bias = words(&bytes(4 * outputs));
+            let grouped = ((first, second) == (16, 32)).then(|| Grouped {
+                first: grouped(&first_weights, HIDDEN, first),
+                second: grouped(&second_weights, first, second),
+            });
+            let stacks = Stacks {
+                grouped,
+                first,
+                second,
+                first_weights,
+                first_bias,
+                second_weights,
+                second_bias,
+                output_weights,
+                output_bias,
+            };
+            (Box::default(), Box::default(), Some(stacks))
+        } else {
+            let output_weights: Box<[[Layer; 2]]> =
+                (0..outputs).map(|_| [layer(), layer()]).collect();
+            let output_bias: Box<[i16]> = (0..outputs)
+                .map(|_| values.next().expect("the length was checked"))
+                .collect();
+            (output_weights, output_bias, None)
+        };
         let network = Network {
             name: name.to_string(),
             hash: fnv1a(weights),
@@ -245,6 +362,8 @@ impl Network {
             output_weights,
             output_bias,
             material_divisor: 32u32.div_ceil(outputs as u32),
+            outputs,
+            stacks,
         };
         network.check_bounds()?;
         Ok(network)
@@ -286,6 +405,19 @@ impl Network {
         {
             return Err(format!("an output weight exceeds {MAX_OUTPUT_WEIGHT}"));
         }
+        // A stack layer's sum is a bias plus at most HIDDEN products of a
+        // byte and an int8 weight, under 2^23: biases within 2^24 keep it
+        // far from overflowing 32 bits.
+        if let Some(stacks) = &self.stacks {
+            let biases = stacks
+                .first_bias
+                .iter()
+                .chain(&*stacks.second_bias)
+                .chain(&*stacks.output_bias);
+            if biases.map(|b| b.unsigned_abs()).max().unwrap_or(0) > 1 << 24 {
+                return Err("a stack layer's bias exceeds 2^24".into());
+            }
+        }
         Ok(())
     }
 
@@ -303,6 +435,16 @@ impl Network {
         let bucket = key.offset / 768;
         (perspective.index() * self.bucket_count + bucket) * 2 + usize::from(key.flip != 0)
     }
+}
+
+/// Little-endian `i32`s from their bytes (as `i8`s).
+fn words(bytes: &[i8]) -> Box<[i32]> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|word| i32::from_le_bytes(word.map(|byte| byte as u8)))
+        .collect()
 }
 
 /// The 64-bit FNV-1a hash of `bytes` (Fowler, Noll and Vo).
@@ -487,13 +629,63 @@ impl Accumulator {
     /// widest network's largest output is far from overflowing.
     pub fn evaluate(&self, network: &Network, side: Color, pieces: u32) -> Score {
         let bucket = (pieces.saturating_sub(2) / network.material_divisor) as usize;
-        let bucket = bucket.min(network.output_weights.len() - 1);
+        let bucket = bucket.min(network.outputs - 1);
+        if let Some(stacks) = &network.stacks {
+            return self.evaluate_stacks(stacks, side, bucket);
+        }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let ours = &self.sides[side.index()];
         let theirs = &self.sides[(!side).index()];
         let sum = simd::dot(ours, ours_weights) + simd::dot(theirs, theirs_weights);
         let output = sum / i64::from(QA) + i64::from(network.output_bias[bucket]);
         (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
+    }
+
+    /// The output of `bucket`'s stack (see [`Stacks`]), in centipawns, for
+    /// `side` to move.
+    fn evaluate_stacks(&self, stacks: &Stacks, side: Color, bucket: usize) -> Score {
+        let mut input = [0u8; HIDDEN];
+        let (ours, theirs) = input.split_at_mut(HIDDEN / 2);
+        simd::pairwise(&self.sides[side.index()], ours.try_into().expect("a half"));
+        simd::pairwise(
+            &self.sides[(!side).index()],
+            theirs.try_into().expect("a half"),
+        );
+        let dot = |weights: &[i8], inputs: &[u8]| -> i32 {
+            weights
+                .iter()
+                .zip(inputs)
+                .map(|(&weight, &input)| i32::from(weight) * i32::from(input))
+                .sum()
+        };
+        let mut second = [0u8; MAX_STACK_WIDTH];
+        let second = if let Some(grouped) = &stacks.grouped {
+            let bias = stacks.first_bias[16 * bucket..][..16].try_into();
+            let weights = grouped.first[16 * HIDDEN * bucket..][..16 * HIDDEN].try_into();
+            let first = simd::first_layer(&input, weights.expect("a bucket"), bias.expect("16"));
+            let bias = stacks.second_bias[32 * bucket..][..32].try_into();
+            let weights = grouped.second[32 * 16 * bucket..][..32 * 16].try_into();
+            let bytes = simd::second_layer(&first, weights.expect("a bucket"), bias.expect("32"));
+            second[..32].copy_from_slice(&bytes);
+            &second[..32]
+        } else {
+            let mut first = [0u8; MAX_STACK_WIDTH];
+            for (neuron, out) in first[..stacks.first].iter_mut().enumerate() {
+                let row = bucket * stacks.first + neuron;
+                let weights = &stacks.first_weights[row * HIDDEN..(row + 1) * HIDDEN];
+                *out = simd::activate(stacks.first_bias[row] + dot(weights, &input));
+            }
+            for (neuron, out) in second[..stacks.second].iter_mut().enumerate() {
+                let row = bucket * stacks.second + neuron;
+                let weights = &stacks.second_weights[row * stacks.first..(row + 1) * stacks.first];
+                *out =
+                    simd::activate(stacks.second_bias[row] + dot(weights, &first[..stacks.first]));
+            }
+            &second[..stacks.second]
+        };
+        let weights = &stacks.output_weights[bucket * stacks.second..(bucket + 1) * stacks.second];
+        let output = stacks.output_bias[bucket] + dot(weights, second);
+        (i64::from(output) * i64::from(SCALE) / i64::from(QS)) as Score
     }
 }
 
@@ -784,6 +976,142 @@ mod tests {
         Network::from_bytes(&bytes, "synthetic").unwrap()
     }
 
+    /// A format-2 network file (see [`Stacks`]): `synthetic_bytes`'s
+    /// accumulator weights, then for each of `outputs` stacks random int8
+    /// weights and int32 biases of `first` and `second` neurons and one
+    /// output.
+    fn synthetic_stack_bytes(
+        layout: &[u8; 32],
+        buckets: u16,
+        mirrored: bool,
+        outputs: u16,
+        (first, second): (usize, usize),
+        largest: i16,
+        seed: u64,
+    ) -> Vec<u8> {
+        let base = synthetic_bytes(layout, buckets, mirrored, outputs, seed);
+        with_stacks(&base, (first, second), largest, seed)
+    }
+
+    /// `base`, a network file of format 1, with random stacks (as
+    /// [`synthetic_stack_bytes`] makes them) in place of its output layers:
+    /// its accumulator, and so the sparsity of the stacks' inputs, stays.
+    fn with_stacks(
+        base: &[u8],
+        (first, second): (usize, usize),
+        largest: i16,
+        seed: u64,
+    ) -> Vec<u8> {
+        let word = |at: usize| usize::from(u16::from_le_bytes([base[at], base[at + 1]]));
+        let columns = 768 * word(6);
+        let outputs = word(44);
+        let mut bytes = base[..HEADER + 2 * (columns * HIDDEN + HIDDEN)].to_vec();
+        bytes[4..6].copy_from_slice(&FORMAT_STACKS.to_le_bytes());
+        bytes[52..54].copy_from_slice(&(first as u16).to_le_bytes());
+        bytes[54..56].copy_from_slice(&(second as u16).to_le_bytes());
+        let mut rng = SplitMix64::new(seed ^ 0xABCD);
+        let mut weights = |count: usize, bytes: &mut Vec<u8>| {
+            for _ in 0..count {
+                let weight = rng.below(2 * largest as u64 + 1) as i16 - largest;
+                bytes.push(weight as i8 as u8);
+            }
+        };
+        let mut biased = SplitMix64::new(seed ^ 0x1234);
+        let mut biases = |count: usize, bytes: &mut Vec<u8>| {
+            for _ in 0..count {
+                let bound = 300 * i32::from(largest);
+                let bias = biased.below(2 * bound as u64 + 1) as i32 - bound;
+                bytes.extend_from_slice(&bias.to_le_bytes());
+            }
+        };
+        weights(outputs * first * HIDDEN, &mut bytes);
+        biases(outputs * first, &mut bytes);
+        weights(outputs * second * first, &mut bytes);
+        biases(outputs * second, &mut bytes);
+        weights(outputs * second, &mut bytes);
+        biases(outputs, &mut bytes);
+        let length = bytes.len().next_multiple_of(64);
+        bytes.resize(length, 0);
+        bytes
+    }
+
+    /// The stacks' output written again from [`Stacks`]'s definition, apart
+    /// from the engine's code: as integers (exactly the engine's result)
+    /// and in floating point from the dequantised weights.
+    fn stack_reference(network: &Network, position: &Position) -> (Score, f64) {
+        let stacks = network.stacks.as_ref().unwrap();
+        let accumulator = Accumulator::new(network, position);
+        let side = position.side_to_move();
+        let pieces = position.occupied().count();
+        let bucket = (((pieces - 2) / 32u32.div_ceil(network.outputs as u32)) as usize)
+            .min(network.outputs - 1);
+        let half = HIDDEN / 2;
+        let mut bytes = Vec::new();
+        let mut floats = Vec::new();
+        for perspective in [side, !side] {
+            let values = &accumulator.sides[perspective.index()].0;
+            for i in 0..half {
+                let a = i64::from(values[i]).clamp(0, 255);
+                let b = i64::from(values[i + half]).clamp(0, 255);
+                bytes.push((a * b + 256) / 512);
+                floats.push((a as f64 / 255.0) * (b as f64 / 255.0));
+            }
+        }
+        let dense = |inputs: &[i64], weights: &[i8], bias: i32| -> i64 {
+            i64::from(bias)
+                + inputs
+                    .iter()
+                    .zip(weights)
+                    .map(|(&x, &w)| x * i64::from(w))
+                    .sum::<i64>()
+        };
+        let dense_float = |inputs: &[f64], weights: &[i8], bias: i32| -> f64 {
+            f64::from(bias) / 8128.0
+                + inputs
+                    .iter()
+                    .zip(weights)
+                    .map(|(&x, &w)| x * f64::from(w) / 64.0)
+                    .sum::<f64>()
+        };
+        let squared = |sum: i64| {
+            let x = sum.clamp(0, 8128);
+            (x * x + 8128 * 32) / (8128 * 64)
+        };
+        let squared_float = |x: f64| x.clamp(0.0, 1.0).powi(2);
+        let (f, g) = (stacks.first, stacks.second);
+        let row = |weights: &[i8], width: usize, row: usize| {
+            weights[row * width..(row + 1) * width].to_vec()
+        };
+        let mut first = Vec::new();
+        let mut first_float = Vec::new();
+        for neuron in 0..f {
+            let index = bucket * f + neuron;
+            let weights = row(&stacks.first_weights, HIDDEN, index);
+            first.push(squared(dense(&bytes, &weights, stacks.first_bias[index])));
+            first_float.push(squared_float(dense_float(
+                &floats,
+                &weights,
+                stacks.first_bias[index],
+            )));
+        }
+        let mut second = Vec::new();
+        let mut second_float = Vec::new();
+        for neuron in 0..g {
+            let index = bucket * g + neuron;
+            let weights = row(&stacks.second_weights, f, index);
+            second.push(squared(dense(&first, &weights, stacks.second_bias[index])));
+            second_float.push(squared_float(dense_float(
+                &first_float,
+                &weights,
+                stacks.second_bias[index],
+            )));
+        }
+        let weights = row(&stacks.output_weights, g, bucket);
+        let output = dense(&second, &weights, stacks.output_bias[bucket]);
+        let output_float = dense_float(&second_float, &weights, stacks.output_bias[bucket]);
+        ((output * 400 / 8128) as Score, output_float * 400.0)
+    }
+
     /// Random positions reached from `fens`, `plies` random moves deep.
     fn random_positions(fens: &[&str], seed: u64, games: usize, plies: usize) -> Vec<Position> {
         let mut rng = SplitMix64::new(seed);
@@ -1012,6 +1340,194 @@ mod tests {
     }
 
     #[test]
+    fn stacks_match_their_definition() {
+        // The engine's stacks against the reference written apart: exactly
+        // as integers, on random networks with weights of every size an
+        // int8 holds; and in floating point, on networks with weights of
+        // the size trained networks have (within 1/4), where rounding errors
+        // stay small and must be unbiased.
+        let positions = random_positions(&[FENS, KING_FENS].concat(), 13, 3, 60);
+        let (mut worst, mut total, mut count) = (0.0f64, 0.0f64, 0.0f64);
+        for (seed, widths, largest) in [
+            (21, (16, 32), 127),
+            (22, (8, 4), 127),
+            (23, (1, 1), 127),
+            (24, (16, 32), 16),
+            (25, (32, 16), 16),
+        ] {
+            let bytes = synthetic_stack_bytes(&KB4, 4, true, 8, widths, largest, seed);
+            let network = Network::from_bytes(&bytes, "stacks").unwrap();
+            for position in &positions {
+                let (exact, float) = stack_reference(&network, position);
+                let engine = Accumulator::new(&network, position).evaluate(
+                    &network,
+                    position.side_to_move(),
+                    position.occupied().count(),
+                );
+                assert_eq!(engine, exact, "{widths:?} {}", position.to_fen());
+                if largest == 16 {
+                    let difference = f64::from(engine) - float;
+                    worst = worst.max(difference.abs());
+                    total += difference;
+                    count += 1.0;
+                }
+            }
+        }
+        let mean = total / count;
+        eprintln!("stacks against floating point: worst {worst:.2} cp, mean {mean:.2} cp");
+        assert!(
+            worst < 10.0 && mean.abs() < 2.0,
+            "worst {worst}, mean {mean}"
+        );
+    }
+
+    #[test]
+    #[ignore = "a timing, run by hand: --release --ignored --nocapture"]
+    fn evaluation_speed() {
+        // The time of one evaluation from a ready accumulator, with output
+        // layers and with stacks: over a few thousand positions, whose
+        // accumulators (2 KiB each) outgrow a level-2 cache, and over 16,
+        // whose accumulators stay in the level-1 cache as the one just
+        // updated does in a search.
+        let positions = random_positions(&[FENS, KING_FENS].concat(), 15, 3, 200);
+        // The clean network as shipped, and with random stacks on its
+        // accumulator: real accumulators, so the stacks' inputs are as
+        // sparse as such an accumulator makes them.
+        let clean: &[u8] = include_bytes!("../networks/clean.bin");
+        let layers = Network::from_bytes(clean, "clean").unwrap();
+        let stacks = Network::from_bytes(&with_stacks(clean, (16, 32), 16, 51), "stacks").unwrap();
+        for (name, network) in [("output layers", &layers), ("stacks 16x32", &stacks)] {
+            for count in [positions.len(), 16] {
+                let ready: Vec<_> = positions[..count]
+                    .iter()
+                    .map(|p| {
+                        (
+                            Accumulator::new(network, p),
+                            p.side_to_move(),
+                            p.occupied().count(),
+                        )
+                    })
+                    .collect();
+                let rounds = 1_200_000 / count;
+                let start = std::time::Instant::now();
+                let mut total = 0i64;
+                for _ in 0..rounds {
+                    for (accumulator, side, pieces) in &ready {
+                        let score =
+                            std::hint::black_box(accumulator).evaluate(network, *side, *pieces);
+                        total += i64::from(score);
+                    }
+                }
+                let each = start.elapsed().as_nanos() as f64 / (rounds * count) as f64;
+                eprintln!("{name}, {count} positions: {each:.1} ns an evaluation ({total})");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "a measurement, run by hand: --release --ignored --nocapture"]
+    fn pairwise_sparsity_of_the_shipped_networks() {
+        // How many of the pairwise bytes, and of their groups of four,
+        // would be zero if a shipped network's accumulator fed stacks: a
+        // proxy for a stacks network's sparsity (its hidden layer is trained
+        // for another activation).
+        let positions = random_positions(&[FENS, KING_FENS].concat(), 16, 3, 200);
+        let clean: &[u8] = include_bytes!("../networks/clean.bin");
+        for (name, bytes) in [("built-in", BUILT_IN), ("clean", clean)] {
+            let network = Network::from_bytes(bytes, name).unwrap();
+            let (mut zero_bytes, mut zero_groups, mut total) = (0usize, 0usize, 0usize);
+            for position in &positions {
+                let accumulator = Accumulator::new(&network, position);
+                for side in [Color::White, Color::Black] {
+                    let mut out = [0u8; HIDDEN / 2];
+                    simd::pairwise(&accumulator.sides[side.index()], &mut out);
+                    zero_bytes += out.iter().filter(|&&b| b == 0).count();
+                    zero_groups += out
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|g| **g == [0; 4])
+                        .count();
+                    total += 1;
+                }
+            }
+            let bytes = zero_bytes as f64 / (total * HIDDEN / 2) as f64;
+            let groups = zero_groups as f64 / (total * HIDDEN / 8) as f64;
+            eprintln!(
+                "{name}: {:.1}% of bytes and {:.1}% of groups zero",
+                100.0 * bytes,
+                100.0 * groups
+            );
+        }
+    }
+
+    #[test]
+    fn each_stack_serves_its_material() {
+        // Stacks with no weights and an output bias of their own: each
+        // position scores its material bucket's bias.
+        let mut bytes = synthetic_stack_bytes(&KB4, 4, true, 8, (16, 32), 127, 31);
+        let outputs = 8;
+        let start = HEADER + 2 * (768 * 4 * HIDDEN + HIDDEN);
+        let first_bias = start + outputs * 16 * HIDDEN;
+        let second_weights = first_bias + 4 * outputs * 16;
+        let output_weights = second_weights + outputs * 32 * 16 + 4 * outputs * 32;
+        let output_bias = output_weights + outputs * 32;
+        assert!(output_bias + 4 * outputs <= bytes.len());
+        bytes[start..first_bias].fill(0);
+        bytes[second_weights..second_weights + outputs * 32 * 16].fill(0);
+        bytes[output_weights..output_bias].fill(0);
+        for bucket in 0..outputs {
+            let value = (813 * (bucket as i32 + 1)).to_le_bytes();
+            bytes[output_bias + 4 * bucket..output_bias + 4 * bucket + 4].copy_from_slice(&value);
+        }
+        let network = Network::from_bytes(&bytes, "stacks").unwrap();
+        let mut seen = [false; 8];
+        for position in random_positions(&[FENS, KING_FENS].concat(), 14, 3, 80) {
+            let pieces = position.occupied().count();
+            let bucket = (pieces as usize - 2) / 4;
+            seen[bucket] = true;
+            let score = Accumulator::new(&network, &position).evaluate(
+                &network,
+                position.side_to_move(),
+                pieces,
+            );
+            let expected = 813 * (bucket as Score + 1) * 400 / 8128;
+            assert_eq!(score, expected, "{}", position.to_fen());
+        }
+        assert!(seen.iter().filter(|&&seen| seen).count() >= 6, "{seen:?}");
+    }
+
+    #[test]
+    fn stack_headers_are_checked() {
+        let good = synthetic_stack_bytes(&KB4, 4, true, 8, (16, 32), 127, 41);
+        assert!(Network::from_bytes(&good, "good").is_ok());
+        let broken = |at: usize, bytes: &[u8]| {
+            let mut file = good.clone();
+            file[at..at + bytes.len()].copy_from_slice(bytes);
+            Network::from_bytes(&file, "broken")
+        };
+        assert!(broken(52, &0u16.to_le_bytes()).is_err(), "no first layer");
+        assert!(
+            broken(54, &65u16.to_le_bytes()).is_err(),
+            "65 in the second layer"
+        );
+        assert!(
+            broken(52, &8u16.to_le_bytes()).is_err(),
+            "8, where the file holds 16"
+        );
+        assert!(
+            broken(4, &1u16.to_le_bytes()).is_err(),
+            "format 1, stacks' length"
+        );
+        assert!(Network::from_bytes(&good[..good.len() - 64], "short").is_err());
+        // A bias beyond 2^24 could overflow a sum.
+        let mut huge = good.clone();
+        let first_bias = HEADER + 2 * (768 * 4 * HIDDEN + HIDDEN) + 8 * 16 * HIDDEN;
+        huge[first_bias..first_bias + 4].copy_from_slice(&(1i32 << 25).to_le_bytes());
+        assert!(Network::from_bytes(&huge, "huge").is_err());
+    }
+
+    #[test]
     fn mirrored_positions_evaluate_the_same() {
         for fen in FENS {
             let position = Position::from_fen(fen).unwrap();
@@ -1021,6 +1537,18 @@ mod tests {
         // weights, a position, its colour-swapped mirror image and its
         // left-right mirror image give the same inputs.
         let network = synthetic(&KB4, 4, true, 2);
+        let stacked = Network::from_bytes(
+            &synthetic_stack_bytes(&KB4, 4, true, 8, (16, 32), 127, 2),
+            "stacks",
+        )
+        .unwrap();
+        let stacked_eval = |position: &Position| {
+            Accumulator::new(&stacked, position).evaluate(
+                &stacked,
+                position.side_to_move(),
+                position.occupied().count(),
+            )
+        };
         let eval = |position: &Position| {
             Accumulator::new(&network, position).evaluate(
                 &network,
@@ -1034,6 +1562,16 @@ mod tests {
             assert_eq!(
                 eval(&position),
                 eval(&mirrored_left_right(&position)),
+                "{fen}"
+            );
+            assert_eq!(
+                stacked_eval(&position),
+                stacked_eval(&mirrored(&position)),
+                "{fen}"
+            );
+            assert_eq!(
+                stacked_eval(&position),
+                stacked_eval(&mirrored_left_right(&position)),
                 "{fen}"
             );
         }

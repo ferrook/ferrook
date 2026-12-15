@@ -7,7 +7,7 @@
 //! layout (see `netfile.rs`).
 //!
 //! ```text
-//! pack --buckets <none|kb4> [--outputs 1] [--hidden 512] <quantised.bin> <out>
+//! pack --buckets <none|kb4> [--outputs 1] [--stacks <a>x<b>] [--hidden 512] <quantised.bin> <out>
 //! ```
 //!
 //! `train` packs its final checkpoint itself; this is for other
@@ -20,13 +20,14 @@ use std::process::ExitCode;
 
 use netfile::Layout;
 
-const USAGE: &str =
-    "usage: pack --buckets <none|kb4> [--outputs <n>] [--hidden <n>] <quantised.bin> <out>";
+const USAGE: &str = "usage: pack --buckets <none|kb4> [--outputs <n>] [--stacks <a>x<b>] \
+                     [--hidden <n>] <quantised.bin> <out>";
 
 fn run(args: &[String]) -> Result<(), String> {
     let mut layout = None;
     let mut hidden = 512;
     let mut outputs = 1;
+    let mut stacks = None;
     let mut files = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -40,6 +41,10 @@ fn run(args: &[String]) -> Result<(), String> {
                 outputs = value
                     .parse()
                     .map_err(|_| format!("--outputs cannot be {value}"))?;
+            }
+            "--stacks" => {
+                let value = args.next().ok_or("--stacks needs a value")?;
+                stacks = Some(netfile::parse_stacks(value)?);
             }
             "--hidden" => {
                 let value = args.next().ok_or("--hidden needs a value")?;
@@ -56,10 +61,14 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("give the weights and the output file".into());
     };
     let bytes = std::fs::read(weights).map_err(|error| format!("{weights}: {error}"))?;
-    let file = netfile::pack(&layout, hidden, outputs, &bytes)?;
+    let file = netfile::pack(&layout, hidden, outputs, stacks, &bytes)?;
     std::fs::write(out, &file).map_err(|error| format!("{out}: {error}"))?;
+    let stacked = match stacks {
+        Some((first, second)) => format!(", stacks of {first} and {second}"),
+        None => String::new(),
+    };
     println!(
-        "{out}: {} layout, {hidden} hidden, {outputs} output buckets, {} bytes",
+        "{out}: {} layout, {hidden} hidden, {outputs} output buckets{stacked}, {} bytes",
         layout.name,
         file.len()
     );

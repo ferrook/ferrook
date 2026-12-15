@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Vector arithmetic for the evaluation network ([`crate::nnue`]): a hidden
-//! layer updated for a move, and the output's sum of activations times
-//! weights.
+//! layer updated for a move, the output's sum of activations times weights,
+//! and the stacks' pairwise products and dense layers.
 //!
 //! Each operation has a portable version and versions for AVX-512, AVX2 and
 //! NEON, one of which is chosen when the engine is built, from the target
@@ -27,7 +27,7 @@
 //! so that its inner loops have fixed lengths. The sums keep [`UNROLL`]
 //! accumulators, so that a multiply-add need not wait for the one before.
 
-use crate::nnue::{HIDDEN, Layer, MAX_OUTPUT_WEIGHT, QA};
+use crate::nnue::{HIDDEN, Layer, MAX_OUTPUT_WEIGHT, QA, QS};
 
 /// The largest output term in size: an activation (at most [`QA`]) times an
 /// output weight (at most [`MAX_OUTPUT_WEIGHT`] in size), times the
@@ -143,6 +143,108 @@ pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
     }
 }
 
+/// The bytes a perspective's accumulator gives the stacks: its two halves
+/// clamped to [0, QA] and multiplied pairwise, `(a·b + 256) >> 9`, which is
+/// the product at 127 per 1.0 rounded to the nearest, at most 127.
+#[inline]
+pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    {
+        avx512::pairwise(layer, out)
+    }
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
+    {
+        avx2::pairwise(layer, out)
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        neon::pairwise(layer, out)
+    }
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "neon")
+    )))]
+    {
+        portable::pairwise(layer, out)
+    }
+}
+
+/// The squared clipped ReLU of a stack layer's sum, at [`QS`] per 1.0, as
+/// a byte at 127 per 1.0, rounded to the nearest: `clamp(x, 0, QS)²` over
+/// [`UNIT`], at most 127. (No square of a clamped sum lies halfway: that
+/// would take a square with an odd power of two, 2^11, as a factor.)
+#[inline]
+pub fn activate(sum: i32) -> u8 {
+    let x = sum.clamp(0, QS);
+    ((x * x + UNIT / 2) / UNIT) as u8
+}
+
+/// What a squared sum is divided by to give a byte at 127 per 1.0:
+/// `QS² / 127`, which is `127 << 12`. The vector versions divide in steps
+/// of their own: a shift right by 12, then the division by 127 as a
+/// multiplication by 16,514 and a shift right by 21, exact for every square
+/// of a clamped sum plus `UNIT / 2` (at most 16,192 after the first shift,
+/// so the product stays within 31 bits; a test checks every sum).
+const UNIT: i32 = QS / 127 * QS;
+const _: () = assert!(UNIT == 127 << 12);
+const _: () = assert!(((QS * QS + UNIT / 2) >> 12) * 16_514 < i32::MAX);
+
+/// A stack's first layer, of 16 neurons: for each, its bias plus the
+/// products of `input`'s bytes with its weights, through [`activate`]. See
+/// [`portable::dense`] for the order of `weights`. The vector versions skip
+/// the groups of four inputs that are all zero.
+#[inline]
+pub fn first_layer(
+    input: &[u8; HIDDEN],
+    weights: &[i8; 16 * HIDDEN],
+    bias: &[i32; 16],
+) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    avx512::sparse(input, weights, bias, &mut out);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
+    avx2::sparse(input, weights, bias, &mut out);
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    neon::sparse(input, weights, bias, &mut out);
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "dotprod")
+    )))]
+    portable::dense(input, weights, bias, &mut out);
+    out
+}
+
+/// A stack's second layer, of 32 neurons on the first's 16 bytes: as
+/// [`first_layer`].
+#[inline]
+pub fn second_layer(input: &[u8; 16], weights: &[i8; 32 * 16], bias: &[i32; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    avx512::dense::<2, 1>(input, weights, bias, &mut out);
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_feature = "avx2",
+        not(target_feature = "avx512bw")
+    ))]
+    avx2::dense::<4, 1>(input, weights, bias, &mut out);
+    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
+    neon::dense::<8, 1>(input, weights, bias, &mut out);
+    #[cfg(not(any(
+        all(target_arch = "x86_64", target_feature = "avx2"),
+        all(target_arch = "aarch64", target_feature = "dotprod")
+    )))]
+    portable::dense(input, weights, bias, &mut out);
+    out
+}
+
 /// The versions for any CPU: the fallback, and the reference the tests hold
 /// the others to.
 #[cfg_attr(
@@ -175,6 +277,41 @@ pub mod portable {
         }
     }
 
+    /// See [`super::pairwise`].
+    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+        let (low, high) = layer.0.split_at(HIDDEN / 2);
+        for ((slot, &a), &b) in out.iter_mut().zip(low).zip(high) {
+            let a = i32::from(a.clamp(0, QA as i16));
+            let b = i32::from(b.clamp(0, QA as i16));
+            *slot = ((a * b + 256) >> 9) as u8;
+        }
+    }
+
+    /// See [`super::first_layer`]: for each neuron, its bias plus the
+    /// products of `input`'s bytes with its weights, through
+    /// [`super::activate`] into `out`. `weights` holds, for each group of
+    /// four inputs in turn, the four weights of each neuron in turn, the
+    /// order in which a vector takes one group for several neurons at once.
+    pub fn dense(input: &[u8], weights: &[i8], bias: &[i32], out: &mut [u8]) {
+        let outputs = out.len();
+        assert!(outputs <= 64 && bias.len() == outputs);
+        assert_eq!(weights.len(), input.len() * outputs);
+        let mut sums = [0i32; 64];
+        let sums = &mut sums[..outputs];
+        sums.copy_from_slice(bias);
+        let groups = input.as_chunks::<4>().0;
+        for (group, block) in groups.iter().zip(weights.chunks_exact(4 * outputs)) {
+            for (sum, neuron) in sums.iter_mut().zip(block.as_chunks::<4>().0) {
+                for (&input, &weight) in group.iter().zip(neuron) {
+                    *sum += i32::from(input) * i32::from(weight);
+                }
+            }
+        }
+        for (out, &sum) in out.iter_mut().zip(&*sums) {
+            *out = super::activate(sum);
+        }
+    }
+
     /// See [`super::dot`]. The terms are added in 32 bits [`CHUNK`] at a
     /// time, and the chunks' sums in 64.
     pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
@@ -201,7 +338,7 @@ pub mod portable {
 mod avx512 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, MAX_TERM, QA, UNROLL};
+    use super::{HIDDEN, Layer, MAX_TERM, QA, QS, UNROLL};
 
     const WIDTH: usize = 32;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -274,6 +411,171 @@ mod avx512 {
             .map(|&lane| i64::from(lane))
             .sum()
     }
+    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+        const HALF: usize = HIDDEN / 2;
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from an
+        // offset that leaves room for them in the layer's array, and each
+        // store 64 bytes from a multiple of 64 below HALF.
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let top = _mm512_set1_epi16(QA as i16);
+            // The pack takes 128-bit lanes from each source in turn: these
+            // put its 64-bit halves of lanes back in order.
+            let order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+            let clamped = |at: usize| {
+                let value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
+                _mm512_min_epi16(_mm512_max_epi16(value, zero), top)
+            };
+            for i in (0..HALF).step_by(2 * WIDTH) {
+                // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
+                // is (ab + 256) >> 9; 64a is at most 16,320.
+                let product = |at: usize| {
+                    _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(clamped(at)), clamped(HALF + at))
+                };
+                let bytes = _mm512_packus_epi16(product(i), product(i + WIDTH));
+                let bytes = _mm512_permutexvar_epi64(order, bytes);
+                _mm512_storeu_si512(out.as_mut_ptr().add(i).cast(), bytes);
+            }
+        }
+    }
+
+    /// See [`super::first_layer`], with `V` vectors of 16 neurons and `S`
+    /// sets of sums taking the groups of inputs in turn, so that a
+    /// multiply-add need not wait for the one before.
+    pub fn dense<const V: usize, const S: usize>(
+        input: &[u8],
+        weights: &[i8],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        assert!(weights.len() == input.len() * 16 * V && input.len().is_multiple_of(4 * S));
+        // SAFETY: as in `update`; VNNI's instruction is used only when the
+        // build enables AVX512VNNI too. By the assertion,
+        // group `g`'s vector `j` of 64 weights at 64·(V·g + j) lies inside
+        // `weights`.
+        unsafe {
+            #[cfg(not(target_feature = "avx512vnni"))]
+            let ones = _mm512_set1_epi16(1);
+            let mut sets = [[_mm512_setzero_si512(); V]; S];
+            let groups = input.as_chunks::<4>().0;
+            for (c, chunk) in groups.as_chunks::<S>().0.iter().enumerate() {
+                for (k, group) in chunk.iter().enumerate() {
+                    let g = c * S + k;
+                    let x = _mm512_set1_epi32(i32::from_le_bytes(*group));
+                    for (j, sum) in sets[k].iter_mut().enumerate() {
+                        let w = _mm512_loadu_si512(weights.as_ptr().add(64 * (V * g + j)).cast());
+                        #[cfg(target_feature = "avx512vnni")]
+                        {
+                            *sum = _mm512_dpbusd_epi32(*sum, x, w);
+                        }
+                        #[cfg(not(target_feature = "avx512vnni"))]
+                        {
+                            let pairs = _mm512_maddubs_epi16(x, w);
+                            *sum = _mm512_add_epi32(*sum, _mm512_madd_epi16(pairs, ones));
+                        }
+                    }
+                }
+            }
+            finish(&sets, bias, out);
+        }
+    }
+
+    /// [`super::first_layer`] skipping the groups of four inputs that are
+    /// all zero, as most are: the others are found as bits of a mask,
+    /// sixteen groups a vector, then taken in turn by two sets of sums.
+    pub fn sparse(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        out: &mut [u8; 16],
+    ) {
+        const _: () = assert!(HIDDEN.is_multiple_of(256));
+        let mut masks = [0u64; HIDDEN / 256];
+        let groups = input.as_chunks::<4>().0;
+        // SAFETY: as in `update`; VNNI's instruction is used only when the
+        // build enables AVX512VNNI too. In the mask,
+        // each load of 64 input bytes is one of `input`'s chunks. A group's bit is
+        // set only for one of the HIDDEN / 4 groups, whose 1 vectors of weights,
+        // at 64·g + 64·j, lie inside `weights`.
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            // Each word of the mask is built in a register.
+            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
+                for (i, chunk) in quarter.as_chunks::<64>().0.iter().enumerate() {
+                    let bits = _mm512_loadu_si512(chunk.as_ptr().cast());
+                    let nonzero = _mm512_test_epi32_mask(bits, bits);
+                    *mask |= u64::from(nonzero) << (16 * i);
+                }
+            }
+            #[cfg(not(target_feature = "avx512vnni"))]
+            let ones = _mm512_set1_epi16(1);
+            let mut sets = [[zero; 1]; 2];
+            for (word, &mask) in masks.iter().enumerate() {
+                let mut mask = mask;
+                'groups: loop {
+                    for set in &mut sets {
+                        if mask == 0 {
+                            break 'groups;
+                        }
+                        let g = 64 * word + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let x = _mm512_set1_epi32(i32::from_le_bytes(groups[g]));
+                        for (j, sum) in set.iter_mut().enumerate() {
+                            let w =
+                                _mm512_loadu_si512(weights.as_ptr().add(64 * g + 64 * j).cast());
+                            #[cfg(target_feature = "avx512vnni")]
+                            {
+                                *sum = _mm512_dpbusd_epi32(*sum, x, w);
+                            }
+                            #[cfg(not(target_feature = "avx512vnni"))]
+                            {
+                                let pairs = _mm512_maddubs_epi16(x, w);
+                                *sum = _mm512_add_epi32(*sum, _mm512_madd_epi16(pairs, ones));
+                            }
+                        }
+                    }
+                }
+            }
+            finish(&sets, bias, out);
+        }
+    }
+
+    /// The sums of every set plus `bias`, through the squared clipped ReLU
+    /// (divided as `super::UNIT` says), into `out`'s bytes.
+    #[inline(always)]
+    fn finish<const V: usize, const S: usize>(
+        sets: &[[__m512i; V]; S],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        assert!(V * 16 <= 64 && bias.len() == 16 * V && out.len() == 16 * V);
+        let mut activations = [0i32; 64];
+        // SAFETY: as in `update`. By the assertion, each 16 biases or
+        // activations at 16·j lie inside `bias` or `activations`.
+        unsafe {
+            let zero = _mm512_setzero_si512();
+            let top = _mm512_set1_epi32(QS);
+            let half = _mm512_set1_epi32(super::UNIT / 2);
+            let magic = _mm512_set1_epi32(16_514);
+            for j in 0..V {
+                let mut total = _mm512_loadu_si512(bias.as_ptr().add(16 * j).cast());
+                for set in sets {
+                    total = _mm512_add_epi32(total, set[j]);
+                }
+                let x = _mm512_min_epi32(_mm512_max_epi32(total, zero), top);
+                let square = _mm512_add_epi32(_mm512_mullo_epi32(x, x), half);
+                let byte = _mm512_srli_epi32::<21>(_mm512_mullo_epi32(
+                    _mm512_srli_epi32::<12>(square),
+                    magic,
+                ));
+                _mm512_storeu_si512(activations.as_mut_ptr().add(16 * j).cast(), byte);
+            }
+        }
+        for (out, &value) in out.iter_mut().zip(&activations) {
+            *out = value as u8;
+        }
+    }
 }
 
 /// AVX2: 16 values a vector, sums of 8 lanes.
@@ -286,7 +588,7 @@ mod avx512 {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, MAX_TERM, QA, UNROLL};
+    use super::{HIDDEN, Layer, MAX_TERM, QA, QS, UNROLL};
 
     const WIDTH: usize = 16;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -359,6 +661,173 @@ mod avx2 {
             .map(|&lane| i64::from(lane))
             .sum()
     }
+    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+        const HALF: usize = HIDDEN / 2;
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from an
+        // offset that leaves room for them in the layer's array, and each
+        // store 32 bytes from a multiple of 32 below HALF.
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let top = _mm256_set1_epi16(QA as i16);
+            let clamped = |at: usize| {
+                let value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
+                _mm256_min_epi16(_mm256_max_epi16(value, zero), top)
+            };
+            for i in (0..HALF).step_by(2 * WIDTH) {
+                // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
+                // is (ab + 256) >> 9; 64a is at most 16,320.
+                let product = |at: usize| {
+                    _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(clamped(at)), clamped(HALF + at))
+                };
+                // The pack takes 128-bit lanes from each source in turn: the
+                // permutation puts its 64-bit quarters back in order.
+                let bytes = _mm256_packus_epi16(product(i), product(i + WIDTH));
+                let bytes = _mm256_permute4x64_epi64::<0b11_01_10_00>(bytes);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i).cast(), bytes);
+            }
+        }
+    }
+
+    /// See [`super::first_layer`], with `V` vectors of 8 neurons and `S`
+    /// sets of sums taking the groups of inputs in turn, so that a
+    /// multiply-add need not wait for the one before. Without AVX-VNNI, the
+    /// byte multiply-add's 16-bit pair sums cannot saturate: the inputs are
+    /// at most 127, so a pair is at most 2·127·128 = 32,512 in size.
+    pub fn dense<const V: usize, const S: usize>(
+        input: &[u8],
+        weights: &[i8],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        assert!(weights.len() == input.len() * 8 * V && input.len().is_multiple_of(4 * S));
+        // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
+        // the build enables `avxvnni` too. By the assertion,
+        // group `g`'s vector `j` of 32 weights at 32·(V·g + j) lies inside
+        // `weights`.
+        unsafe {
+            #[cfg(not(target_feature = "avxvnni"))]
+            let ones = _mm256_set1_epi16(1);
+            let mut sets = [[_mm256_setzero_si256(); V]; S];
+            let groups = input.as_chunks::<4>().0;
+            for (c, chunk) in groups.as_chunks::<S>().0.iter().enumerate() {
+                for (k, group) in chunk.iter().enumerate() {
+                    let g = c * S + k;
+                    let x = _mm256_set1_epi32(i32::from_le_bytes(*group));
+                    for (j, sum) in sets[k].iter_mut().enumerate() {
+                        let w = _mm256_loadu_si256(weights.as_ptr().add(32 * (V * g + j)).cast());
+                        #[cfg(target_feature = "avxvnni")]
+                        {
+                            *sum = _mm256_dpbusd_avx_epi32(*sum, x, w);
+                        }
+                        #[cfg(not(target_feature = "avxvnni"))]
+                        {
+                            let pairs = _mm256_maddubs_epi16(x, w);
+                            *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
+                        }
+                    }
+                }
+            }
+            finish(&sets, bias, out);
+        }
+    }
+
+    /// [`super::first_layer`] skipping the groups of four inputs that are
+    /// all zero, as most are: the others are found as bits of a mask,
+    /// eight groups a vector, then taken in turn by two sets of sums.
+    pub fn sparse(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        out: &mut [u8; 16],
+    ) {
+        const _: () = assert!(HIDDEN.is_multiple_of(256));
+        let mut masks = [0u64; HIDDEN / 256];
+        let groups = input.as_chunks::<4>().0;
+        // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
+        // the build enables `avxvnni` too. In the mask,
+        // each load of 32 input bytes is one of `input`'s chunks. A group's bit is
+        // set only for one of the HIDDEN / 4 groups, whose 2 vectors of weights,
+        // at 64·g + 32·j, lie inside `weights`.
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            // Each word of the mask is built in a register.
+            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
+                for (i, chunk) in quarter.as_chunks::<32>().0.iter().enumerate() {
+                    let bits = _mm256_loadu_si256(chunk.as_ptr().cast());
+                    let empty = _mm256_castsi256_ps(_mm256_cmpeq_epi32(bits, zero));
+                    let nonzero = !(_mm256_movemask_ps(empty) as u32) & 0xFF;
+                    *mask |= u64::from(nonzero) << (8 * i);
+                }
+            }
+            #[cfg(not(target_feature = "avxvnni"))]
+            let ones = _mm256_set1_epi16(1);
+            let mut sets = [[zero; 2]; 2];
+            for (word, &mask) in masks.iter().enumerate() {
+                let mut mask = mask;
+                'groups: loop {
+                    for set in &mut sets {
+                        if mask == 0 {
+                            break 'groups;
+                        }
+                        let g = 64 * word + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let x = _mm256_set1_epi32(i32::from_le_bytes(groups[g]));
+                        for (j, sum) in set.iter_mut().enumerate() {
+                            let w =
+                                _mm256_loadu_si256(weights.as_ptr().add(64 * g + 32 * j).cast());
+                            #[cfg(target_feature = "avxvnni")]
+                            {
+                                *sum = _mm256_dpbusd_avx_epi32(*sum, x, w);
+                            }
+                            #[cfg(not(target_feature = "avxvnni"))]
+                            {
+                                let pairs = _mm256_maddubs_epi16(x, w);
+                                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
+                            }
+                        }
+                    }
+                }
+            }
+            finish(&sets, bias, out);
+        }
+    }
+
+    /// The sums of every set plus `bias`, through the squared clipped ReLU
+    /// (divided as `super::UNIT` says), into `out`'s bytes.
+    #[inline(always)]
+    fn finish<const V: usize, const S: usize>(
+        sets: &[[__m256i; V]; S],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        assert!(V * 8 <= 64 && bias.len() == 8 * V && out.len() == 8 * V);
+        let mut activations = [0i32; 64];
+        // SAFETY: as in `update`. By the assertion, each 8 biases or
+        // activations at 8·j lie inside `bias` or `activations`.
+        unsafe {
+            let zero = _mm256_setzero_si256();
+            let top = _mm256_set1_epi32(QS);
+            let half = _mm256_set1_epi32(super::UNIT / 2);
+            let magic = _mm256_set1_epi32(16_514);
+            for j in 0..V {
+                let mut total = _mm256_loadu_si256(bias.as_ptr().add(8 * j).cast());
+                for set in sets {
+                    total = _mm256_add_epi32(total, set[j]);
+                }
+                let x = _mm256_min_epi32(_mm256_max_epi32(total, zero), top);
+                let square = _mm256_add_epi32(_mm256_mullo_epi32(x, x), half);
+                let byte = _mm256_srli_epi32::<21>(_mm256_mullo_epi32(
+                    _mm256_srli_epi32::<12>(square),
+                    magic,
+                ));
+                _mm256_storeu_si256(activations.as_mut_ptr().add(8 * j).cast(), byte);
+            }
+        }
+        for (out, &value) in out.iter_mut().zip(&activations) {
+            *out = value as u8;
+        }
+    }
 }
 
 /// NEON: 8 values a vector, sums of two vectors of 4 lanes each.
@@ -419,6 +888,154 @@ mod neon {
                 }
             }
             low.iter().chain(&high).map(|&sum| vaddlvq_s32(sum)).sum()
+        }
+    }
+    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+        const HALF: usize = HIDDEN / 2;
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from an
+        // offset that leaves room for them in the layer's array, and each
+        // store 16 bytes from a multiple of 16 below HALF.
+        unsafe {
+            let zero = vdupq_n_s16(0);
+            let top = vdupq_n_s16(QA as i16);
+            let clamped = |at: usize| {
+                let value = vld1q_s16(layer.0.as_ptr().add(at));
+                vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(value, zero), top))
+            };
+            for i in (0..HALF).step_by(2 * WIDTH) {
+                // a·b is below 2^16; the rounding shift adds 256 before
+                // shifting by 9, and the result, at most 127, fits a byte.
+                let product = |at: usize| {
+                    vmovn_u16(vrshrq_n_u16::<9>(vmulq_u16(
+                        clamped(at),
+                        clamped(HALF + at),
+                    )))
+                };
+                vst1q_u8(
+                    out.as_mut_ptr().add(i),
+                    vcombine_u8(product(i), product(i + WIDTH)),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_feature = "dotprod")]
+    /// See [`super::first_layer`], with `V` vectors of 4 neurons and `S`
+    /// sets of sums taking the groups of inputs in turn, so that a
+    /// multiply-add need not wait for the one before. The inputs, at most
+    /// 127, read the same as signed bytes, for the signed dot product.
+    pub fn dense<const V: usize, const S: usize>(
+        input: &[u8],
+        weights: &[i8],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        assert!(weights.len() == input.len() * 4 * V && input.len().is_multiple_of(4 * S));
+        // SAFETY: as in `update`; the dot product needs `dotprod`, which this
+        // function is compiled only with. By the assertion,
+        // group `g`'s vector `j` of 16 weights at 16·(V·g + j) lies inside
+        // `weights`.
+        unsafe {
+            let mut sets = [[vdupq_n_s32(0); V]; S];
+            let groups = input.as_chunks::<4>().0;
+            for (c, chunk) in groups.as_chunks::<S>().0.iter().enumerate() {
+                for (k, group) in chunk.iter().enumerate() {
+                    let g = c * S + k;
+                    let x = vreinterpretq_s8_u32(vdupq_n_u32(u32::from_le_bytes(*group)));
+                    for (j, sum) in sets[k].iter_mut().enumerate() {
+                        let w = vld1q_s8(weights.as_ptr().add(16 * (V * g + j)));
+                        *sum = vdotq_s32(*sum, w, x);
+                    }
+                }
+            }
+            finish(&sets, bias, out);
+        }
+    }
+
+    #[cfg(target_feature = "dotprod")]
+    /// [`super::first_layer`] skipping the groups of four inputs that are
+    /// all zero, as most are: the others are found as bits of a mask,
+    /// four groups a vector, then taken in turn by two sets of sums.
+    pub fn sparse(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        out: &mut [u8; 16],
+    ) {
+        const _: () = assert!(HIDDEN.is_multiple_of(256));
+        let mut masks = [0u64; HIDDEN / 256];
+        let groups = input.as_chunks::<4>().0;
+        // SAFETY: as in `update`; the dot product needs `dotprod`, which this
+        // function is compiled only with. In the mask,
+        // each load of 16 input bytes is one of `input`'s chunks, and the
+        // bit weights an array of four. A group's bit is
+        // set only for one of the HIDDEN / 4 groups, whose 4 vectors of weights,
+        // at 64·g + 16·j, lie inside `weights`.
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let bit = vld1q_u32([1, 2, 4, 8].as_ptr());
+            // Each word of the mask is built in a register.
+            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
+                for (i, chunk) in quarter.as_chunks::<16>().0.iter().enumerate() {
+                    let bits = vreinterpretq_u32_u8(vld1q_u8(chunk.as_ptr()));
+                    let nonzero = vaddvq_u32(vandq_u32(vtstq_u32(bits, bits), bit));
+                    *mask |= u64::from(nonzero) << (4 * i);
+                }
+            }
+            let mut sets = [[zero; 4]; 2];
+            for (word, &mask) in masks.iter().enumerate() {
+                let mut mask = mask;
+                'groups: loop {
+                    for set in &mut sets {
+                        if mask == 0 {
+                            break 'groups;
+                        }
+                        let g = 64 * word + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let x = vreinterpretq_s8_u32(vdupq_n_u32(u32::from_le_bytes(groups[g])));
+                        for (j, sum) in set.iter_mut().enumerate() {
+                            let w = vld1q_s8(weights.as_ptr().add(64 * g + 16 * j));
+                            *sum = vdotq_s32(*sum, w, x);
+                        }
+                    }
+                }
+            }
+            finish(&sets, bias, out);
+        }
+    }
+
+    #[cfg(target_feature = "dotprod")]
+    /// The sums of every set plus `bias`, through the squared clipped ReLU
+    /// (divided as `super::UNIT` says), into `out`'s bytes.
+    #[inline(always)]
+    fn finish<const V: usize, const S: usize>(
+        sets: &[[int32x4_t; V]; S],
+        bias: &[i32],
+        out: &mut [u8],
+    ) {
+        assert!(V * 4 <= 64 && bias.len() == 4 * V && out.len() == 4 * V);
+        let mut activations = [0i32; 64];
+        // SAFETY: as in `update`. By the assertion, each 4 biases or
+        // activations at 4·j lie inside `bias` or `activations`.
+        unsafe {
+            let zero = vdupq_n_s32(0);
+            let top = vdupq_n_s32(super::QS);
+            let half = vdupq_n_s32(super::UNIT / 2);
+            let magic = vdupq_n_s32(16_514);
+            for j in 0..V {
+                let mut total = vld1q_s32(bias.as_ptr().add(4 * j));
+                for set in sets {
+                    total = vaddq_s32(total, set[j]);
+                }
+                let x = vminq_s32(vmaxq_s32(total, zero), top);
+                let square = vaddq_s32(vmulq_s32(x, x), half);
+                let byte = vshrq_n_s32::<21>(vmulq_s32(vshrq_n_s32::<12>(square), magic));
+                vst1q_s32(activations.as_mut_ptr().add(4 * j), byte);
+            }
+        }
+        for (out, &value) in out.iter_mut().zip(&activations) {
+            *out = value as u8;
         }
     }
 }
@@ -482,6 +1099,196 @@ mod tests {
             let weights = layer(&mut rng, output_weight);
             assert_eq!(dot(&layer_, &weights), portable::dot(&layer_, &weights));
         }
+    }
+
+    #[test]
+    fn pairwise_products_match_the_portable_version() {
+        let mut rng = SplitMix64::new(3);
+        for round in 0..2_000 {
+            let values = if round % 2 == 0 { any } else { near_activation };
+            let layer_ = layer(&mut rng, values);
+            let mut expected = [0u8; HIDDEN / 2];
+            portable::pairwise(&layer_, &mut expected);
+            let mut actual = [0u8; HIDDEN / 2];
+            pairwise(&layer_, &mut actual);
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn pairwise_products_round_to_the_nearest() {
+        // Every pair of activations: a in the first half, against each b
+        // in the second.
+        const _: () = assert!(HIDDEN / 2 > QA as usize);
+        for a in 0..=QA as i16 {
+            let mut layer_ = Layer([0; HIDDEN]);
+            for (i, slot) in layer_.0.iter_mut().enumerate() {
+                *slot = if i < HIDDEN / 2 {
+                    a
+                } else {
+                    (i - HIDDEN / 2) as i16
+                };
+            }
+            let mut out = [0u8; HIDDEN / 2];
+            pairwise(&layer_, &mut out);
+            for (b, &byte) in out.iter().enumerate().take(QA as usize + 1) {
+                let exact = f64::from(a) * b as f64 / 512.0;
+                assert_eq!(f64::from(byte), exact.round(), "{a} times {b}");
+            }
+        }
+    }
+
+    /// A byte the stacks take: at most 127, and often 0.
+    fn stack_input(rng: &mut SplitMix64) -> u8 {
+        if rng.below(3) == 0 {
+            0
+        } else {
+            rng.below(128) as u8
+        }
+    }
+
+    #[test]
+    fn dense_layers_match_the_portable_version() {
+        // Small weights put many sums inside the activation's range, where
+        // a wrong sum shows; full-size ones test the clamps.
+        let mut rng = SplitMix64::new(4);
+        for round in 0..600 {
+            let (first, second) = if round % 3 == 0 { (128, 128) } else { (4, 40) };
+            let weight =
+                |rng: &mut SplitMix64, size: u64| (rng.below(2 * size) as i64 - size as i64) as i8;
+            let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng));
+            let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| weight(&mut rng, first)).collect();
+            let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
+            let bias: [i32; 16] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
+            let mut expected = [0u8; 16];
+            portable::dense(&input, weights, &bias, &mut expected);
+            assert_eq!(
+                first_layer(&input, weights, &bias),
+                expected,
+                "first, round {round}"
+            );
+
+            let input: [u8; 16] = core::array::from_fn(|_| stack_input(&mut rng));
+            let weights: [i8; 32 * 16] = core::array::from_fn(|_| weight(&mut rng, second));
+            let bias: [i32; 32] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
+            let mut expected = [0u8; 32];
+            portable::dense(&input, &weights, &bias, &mut expected);
+            assert_eq!(
+                second_layer(&input, &weights, &bias),
+                expected,
+                "second, round {round}"
+            );
+        }
+        // The extremes: every input 127, every weight -128 or 127.
+        let input = [127u8; HIDDEN];
+        for (weight, byte) in [(i8::MIN, 0), (i8::MAX, 127)] {
+            let weights = vec![weight; 16 * HIDDEN];
+            let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
+            assert_eq!(first_layer(&input, weights, &[0; 16]), [byte; 16]);
+        }
+    }
+
+    #[test]
+    fn sparse_inputs_match_the_portable_version() {
+        // Inputs whose groups of four are zero with every probability from
+        // none to all, the skipped groups' weights large.
+        let mut rng = SplitMix64::new(6);
+        for round in 0..400 {
+            let zero_in_8 = round % 9;
+            let mut input = [0u8; HIDDEN];
+            for group in input.as_chunks_mut::<4>().0 {
+                if rng.below(8) >= zero_in_8 {
+                    *group = core::array::from_fn(|_| stack_input(&mut rng));
+                }
+            }
+            let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
+            let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
+            let bias: [i32; 16] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
+            let mut expected = [0u8; 16];
+            portable::dense(&input, weights, &bias, &mut expected);
+            assert_eq!(
+                first_layer(&input, weights, &bias),
+                expected,
+                "round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn activations_are_exact() {
+        // Against the definition in floating point, and every vector
+        // version against `activate` for every sum in range and beyond, as
+        // biases with no weights.
+        for sum in -100..=QS + 100 {
+            let x = f64::from(sum.clamp(0, QS)) / f64::from(QS);
+            assert_eq!(f64::from(activate(sum)), (x * x * 127.0).round(), "{sum}");
+        }
+        let input = [0u8; HIDDEN];
+        let weights = vec![0i8; 16 * HIDDEN];
+        let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
+        let sums: Vec<i32> = (-64..=QS + 64)
+            .chain([i32::MIN / 2, i32::MAX / 2])
+            .collect();
+        for chunk in sums.chunks(16) {
+            let bias: [i32; 16] = core::array::from_fn(|i| chunk[i % chunk.len()]);
+            let expected = bias.map(activate);
+            assert_eq!(first_layer(&input, weights, &bias), expected, "{bias:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "a timing, run by hand: --release --ignored --nocapture"]
+    fn stage_speed() {
+        // Each stage of a stack alone, on data that stays in the level-1
+        // cache.
+        let mut rng = SplitMix64::new(5);
+        let layer_ = layer(&mut rng, near_activation);
+        let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng));
+        let first: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
+        let first: &[i8; 16 * HIDDEN] = first.as_slice().try_into().unwrap();
+        let second: [i8; 32 * 16] = core::array::from_fn(|_| (rng.below(81) as i8) - 40);
+        let bias16 = [100i32; 16];
+        let bias32 = [100i32; 32];
+        let small: [u8; 16] = core::array::from_fn(|_| stack_input(&mut rng));
+        let rounds = 2_000_000u32;
+        let time = |name: &str, f: &mut dyn FnMut() -> u32| {
+            let start = std::time::Instant::now();
+            let mut total = 0u32;
+            for _ in 0..rounds {
+                total = total.wrapping_add(f());
+            }
+            let each = start.elapsed().as_nanos() as f64 / f64::from(rounds);
+            eprintln!("{name}: {each:.1} ns ({total})");
+        };
+        time("pairwise", &mut || {
+            let mut out = [0u8; HIDDEN / 2];
+            pairwise(std::hint::black_box(&layer_), &mut out);
+            std::hint::black_box(out);
+            0
+        });
+        // Groups zero as often as the shipped networks' accumulators would
+        // make them (82-86%).
+        let mut sparse = input;
+        for group in sparse.as_chunks_mut::<4>().0 {
+            if rng.below(100) < 85 {
+                *group = [0; 4];
+            }
+        }
+        time("first layer, 85% of groups zero", &mut || {
+            std::hint::black_box(first_layer(std::hint::black_box(&sparse), first, &bias16));
+            0
+        });
+        time("first layer", &mut || {
+            std::hint::black_box(first_layer(std::hint::black_box(&input), first, &bias16));
+            0
+        });
+        time("second layer", &mut || {
+            std::hint::black_box(second_layer(std::hint::black_box(&small), &second, &bias32));
+            0
+        });
+        time("output dot (1,024)", &mut || {
+            dot(std::hint::black_box(&layer_), &layer_) as u32
+        });
     }
 
     #[test]

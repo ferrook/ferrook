@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--buckets none] [--outputs 1] [--hidden 512] [--superbatches 40] [--wdl 0.4] [--wdl-end <x>]
+//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--hidden 512] [--superbatches 40]
+//!       [--wdl 0.4] [--wdl-end <x>]
 //!       [--lr 0.001] [--lr-step 18] [--threads 4]
 //! ```
 //!
@@ -31,7 +32,21 @@
 //! pieces, kings included, use the first, and so on by fours), as in
 //! bullet's `examples/progression/2_output_buckets.rs`: positions with few
 //! pieces get output weights of their own. `--outputs 2` and `4` split the
-//! pieces the same way into fewer, wider ranges (by 16 and by 8). It is trained on
+//! pieces the same way into fewer, wider ranges (by 16 and by 8).
+//!
+//! `--stacks 16x32` (with `--outputs 8`) puts a stack of small dense layers
+//! in each output bucket's place, as in bullet's
+//! `examples/progression/4_multi_layer.rs`: each side's hidden layer is
+//! activated by the clipped ReLU, its two halves are multiplied pairwise,
+//! and the two sides' products (side to move first) feed a layer of 16
+//! neurons, then one of 32, both activated by the squared clipped ReLU, then
+//! the output, each layer's weights picked by the output bucket. The engine
+//! computes those layers in integers (`Stacks` in `nnue.rs`), so they are
+//! saved as it reads them: weights as rounded `i8` times 64, one row per
+//! neuron, and biases as `i32` times 64 × 127, after the hidden layer's
+//! `i16`s, in format 2 of the network file.
+//!
+//! The network is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
 //! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
 //! SPRT on the same data); `--wdl-end` moves it linearly to another value
@@ -88,9 +103,15 @@ use netfile::{Layout, QA, QB, SCALE};
 /// The clipping of the hidden weights and the factoriser in a bucketed
 /// network, as in bullet's input-bucket example.
 const FACTORISED_CLIP: f32 = 0.99;
+/// The scale of the stack layers' weights (int8): 64 per 1.0, as in
+/// bullet's multi-layer example.
+const QW: i16 = 64;
+/// The scale of the stack layers' sums and biases (int32): QW times the
+/// byte inputs' 127 per 1.0, as the engine computes them.
+const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -100,6 +121,9 @@ struct Options {
     binpacks: Vec<String>,
     layout: Layout,
     outputs: usize,
+    /// The widths of the two dense layers of each output bucket's stack, if
+    /// the network has stacks (`--stacks 16x32`).
+    stacks: Option<(usize, usize)>,
     hidden: usize,
     superbatches: usize,
     wdl: f32,
@@ -121,6 +145,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         binpacks: Vec::new(),
         layout: Layout::NONE,
         outputs: 1,
+        stacks: None,
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
@@ -142,6 +167,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--binpack" => options.binpacks.push(value.clone()),
             "--buckets" => options.layout = Layout::by_name(value).ok_or_else(bad)?,
             "--outputs" => options.outputs = value.parse().map_err(|_| bad())?,
+            "--stacks" => options.stacks = Some(netfile::parse_stacks(value)?),
             "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
             "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
@@ -221,12 +247,30 @@ where
     } else {
         output_weights
     };
-    let save = [
-        hidden_weights.round().quantise::<i16>(QA),
-        SavedFormat::id("l0b").round().quantise::<i16>(QA),
-        output_weights,
-        SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
-    ];
+    let save: Vec<SavedFormat> = if options.stacks.is_some() {
+        // bullet's multi-layer example, with every later layer quantised as
+        // the engine computes it: int8 weights at QW, transposed to one row
+        // per neuron, and int32 biases at QS.
+        let dense = |id: &str| SavedFormat::id(id).transpose().round().quantise::<i8>(QW);
+        let bias = |id: &str| SavedFormat::id(id).round().quantise::<i32>(QS);
+        vec![
+            hidden_weights.round().quantise::<i16>(QA),
+            SavedFormat::id("l0b").round().quantise::<i16>(QA),
+            dense("l1w"),
+            bias("l1b"),
+            dense("l2w"),
+            bias("l2b"),
+            dense("l3w"),
+            bias("l3b"),
+        ]
+    } else {
+        vec![
+            hidden_weights.round().quantise::<i16>(QA),
+            SavedFormat::id("l0b").round().quantise::<i16>(QA),
+            output_weights,
+            SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
+        ]
+    };
 
     // The hidden layer, with the factoriser when there are buckets.
     macro_rules! hidden_layer {
@@ -331,6 +375,55 @@ where
         }};
     }
 
+    // A trainer whose output buckets each hold a stack, as in bullet's
+    // multi-layer example: the accumulator's halves clipped and multiplied
+    // pairwise, then `first` and `second` neurons with the squared clipped
+    // ReLU, then the output.
+    macro_rules! stacked_output {
+        ($n:literal, $first:expr, $second:expr) => {{
+            let (first, second) = ($first, $second);
+            let mut trainer = ValueTrainerBuilder::default()
+                .dual_perspective()
+                .optimiser(AdamW)
+                .inputs(inputs)
+                .output_buckets(MaterialCount::<$n>)
+                .save_format(&save)
+                .loss_fn(|output, target| output.sigmoid().squared_error(target))
+                .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
+                    let mut l0 = builder.new_affine("l0", 768 * buckets, hidden);
+                    l0.init_with_effective_input_size(32);
+                    if factorised {
+                        let shared = builder.new_weights(
+                            "l0f",
+                            Shape::new(hidden, 768),
+                            InitSettings::Zeroed,
+                        );
+                        l0.weights = l0.weights + shared.repeat(buckets);
+                    }
+                    let l1 = builder.new_affine("l1", hidden, $n * first);
+                    let l2 = builder.new_affine("l2", first, $n * second);
+                    let l3 = builder.new_affine("l3", second, $n);
+                    let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
+                    let stm_hidden =
+                        half(stm_inputs, 0, hidden / 2) * half(stm_inputs, hidden / 2, hidden);
+                    let ntm_hidden =
+                        half(ntm_inputs, 0, hidden / 2) * half(ntm_inputs, hidden / 2, hidden);
+                    let layer1 = stm_hidden.concat(ntm_hidden);
+                    let layer2 = l1.forward(layer1).select(output_buckets).screlu();
+                    let layer3 = l2.forward(layer2).select(output_buckets).screlu();
+                    l3.forward(layer3).select(output_buckets)
+                });
+            train_with!(trainer)
+        }};
+    }
+
+    if let Some((first, second)) = options.stacks {
+        return match outputs {
+            8 => stacked_output!(8, first, second),
+            other => Err(format!("--stacks needs --outputs 8, not {other}")),
+        };
+    }
+
     match outputs {
         1 => {
             let mut trainer = ValueTrainerBuilder::default()
@@ -360,7 +453,13 @@ fn pack_final(options: &Options) -> Result<(), String> {
     let last = format!("{}/{}-{}", options.out, options.id, options.superbatches);
     let weights = format!("{last}/quantised.bin");
     let bytes = std::fs::read(&weights).map_err(|error| format!("{weights}: {error}"))?;
-    let file = netfile::pack(&options.layout, options.hidden, options.outputs, &bytes)?;
+    let file = netfile::pack(
+        &options.layout,
+        options.hidden,
+        options.outputs,
+        options.stacks,
+        &bytes,
+    )?;
     let packed = format!("{last}/{}.nnue", options.id);
     std::fs::write(&packed, &file).map_err(|error| format!("{packed}: {error}"))?;
     println!(

@@ -23,8 +23,12 @@
 //! | 50–51 | SCALE |
 //! | 52–63 | reserved, 0 |
 
-/// The format version this trainer writes.
+/// The format version this trainer writes for networks with one output
+/// layer per output bucket.
 pub const VERSION: u16 = 1;
+/// The format version for networks with a stack of dense layers per output
+/// bucket (`--stacks`), whose widths the header holds at bytes 52–55.
+pub const VERSION_STACKS: u16 = 2;
 /// The quantisation of the hidden layer.
 pub const QA: i16 = 255;
 /// The quantisation of the output weights.
@@ -82,19 +86,47 @@ impl Layout {
     }
 
     /// The length of bullet's `quantised.bin` for this layout, a hidden
-    /// layer of `hidden` and `outputs` output buckets: every `i16`, padded
-    /// to a multiple of 64 bytes.
-    pub fn weights_length(&self, hidden: usize, outputs: usize) -> usize {
-        let values = 768 * self.buckets * hidden + hidden + outputs * (2 * hidden + 1);
-        (2 * values).next_multiple_of(64)
+    /// layer of `hidden`, `outputs` output buckets and, if given, stacks of
+    /// two dense layers of those widths: the accumulator's `i16`s, then
+    /// either the output layers' `i16`s or the stacks' int8 weights and
+    /// int32 biases, padded to a multiple of 64 bytes.
+    pub fn weights_length(
+        &self,
+        hidden: usize,
+        outputs: usize,
+        stacks: Option<(usize, usize)>,
+    ) -> usize {
+        let accumulator = 2 * (768 * self.buckets * hidden + hidden);
+        let rest = match stacks {
+            None => 2 * outputs * (2 * hidden + 1),
+            Some((first, second)) => {
+                outputs * (first * hidden + 4 * first + second * first + 4 * second + second + 4)
+            }
+        };
+        (accumulator + rest).next_multiple_of(64)
     }
 
-    /// The header for this layout, a hidden layer of `hidden` and `outputs`
-    /// output buckets.
-    pub fn header(&self, hidden: usize, outputs: usize) -> [u8; HEADER] {
+    /// The header for this layout, a hidden layer of `hidden`, `outputs`
+    /// output buckets and, if given, stacks of two dense layers of those
+    /// widths.
+    pub fn header(
+        &self,
+        hidden: usize,
+        outputs: usize,
+        stacks: Option<(usize, usize)>,
+    ) -> [u8; HEADER] {
         let mut header = [0u8; HEADER];
         header[0..4].copy_from_slice(b"FRKN");
-        header[4..6].copy_from_slice(&VERSION.to_le_bytes());
+        let version = if stacks.is_some() {
+            VERSION_STACKS
+        } else {
+            VERSION
+        };
+        header[4..6].copy_from_slice(&version.to_le_bytes());
+        if let Some((first, second)) = stacks {
+            header[52..54].copy_from_slice(&(first as u16).to_le_bytes());
+            header[54..56].copy_from_slice(&(second as u16).to_le_bytes());
+        }
         header[6..8].copy_from_slice(&(self.buckets as u16).to_le_bytes());
         for (slot, &bucket) in header[8..40].iter_mut().zip(&self.squares) {
             *slot = bucket as u8;
@@ -109,15 +141,28 @@ impl Layout {
     }
 }
 
+/// The widths of a network's stacks, written `<first>x<second>` as in
+/// `--stacks 16x32`: each from 1 to 64, the engine's limits.
+pub fn parse_stacks(value: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("--stacks cannot be {value}: give two widths from 1 to 64, as 16x32");
+    let (first, second) = value.split_once('x').ok_or_else(bad)?;
+    let width = |text: &str| text.parse::<usize>().ok().filter(|w| (1..=64).contains(w));
+    Ok((
+        width(first).ok_or_else(bad)?,
+        width(second).ok_or_else(bad)?,
+    ))
+}
+
 /// The engine's network: `weights`, bullet's `quantised.bin`, after the
 /// header. Refuses weights of the wrong length for the layout and width.
 pub fn pack(
     layout: &Layout,
     hidden: usize,
     outputs: usize,
+    stacks: Option<(usize, usize)>,
     weights: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let length = layout.weights_length(hidden, outputs);
+    let length = layout.weights_length(hidden, outputs, stacks);
     if weights.len() != length {
         return Err(format!(
             "weights of {} bytes, but the {} layout with {hidden} hidden and {outputs} outputs needs {length}",
@@ -125,7 +170,7 @@ pub fn pack(
             layout.name
         ));
     }
-    let mut file = layout.header(hidden, outputs).to_vec();
+    let mut file = layout.header(hidden, outputs, stacks).to_vec();
     file.extend_from_slice(weights);
     Ok(file)
 }
@@ -147,7 +192,7 @@ mod tests {
 
     #[test]
     fn the_header_holds_every_field() {
-        let header = Layout::KB4.header(512, 8);
+        let header = Layout::KB4.header(512, 8, None);
         assert_eq!(&header[0..4], b"FRKN");
         assert_eq!(u16::from_le_bytes([header[4], header[5]]), VERSION);
         assert_eq!(u16::from_le_bytes([header[6], header[7]]), 4);
@@ -166,13 +211,20 @@ mod tests {
     #[test]
     fn packing_checks_the_length() {
         // The 0.1 networks: 768 x 512, 789,568 bytes with bullet's padding.
-        assert_eq!(Layout::NONE.weights_length(512, 1), 789_568);
-        let weights = vec![0u8; Layout::NONE.weights_length(512, 1)];
-        let file = pack(&Layout::NONE, 512, 1, &weights).unwrap();
+        assert_eq!(Layout::NONE.weights_length(512, 1, None), 789_568);
+        let weights = vec![0u8; Layout::NONE.weights_length(512, 1, None)];
+        let file = pack(&Layout::NONE, 512, 1, None, &weights).unwrap();
         assert_eq!(file.len(), HEADER + weights.len());
-        assert!(pack(&Layout::KB4, 512, 1, &weights).is_err());
-        assert!(pack(&Layout::NONE, 512, 8, &weights).is_err());
+        assert!(pack(&Layout::KB4, 512, 1, None, &weights).is_err());
+        assert!(pack(&Layout::NONE, 512, 8, None, &weights).is_err());
         // fast-kb4-001: four buckets, one output, 3,148,928 bytes packed.
-        assert_eq!(HEADER + Layout::KB4.weights_length(512, 1), 3_148_928);
+        assert_eq!(HEADER + Layout::KB4.weights_length(512, 1, None), 3_148_928);
+        // A stacks header: format 2 and the two widths.
+        let stacked = Layout::KB4.header(512, 8, Some((16, 32)));
+        assert_eq!(u16::from_le_bytes([stacked[4], stacked[5]]), VERSION_STACKS);
+        assert_eq!(&stacked[52..56], &[16, 0, 32, 0]);
+        assert_eq!(parse_stacks("16x32"), Ok((16, 32)));
+        assert!(parse_stacks("16").is_err() && parse_stacks("0x32").is_err());
+        assert!(parse_stacks("16x65").is_err() && parse_stacks("ax32").is_err());
     }
 }
