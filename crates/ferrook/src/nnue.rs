@@ -976,30 +976,38 @@ mod tests {
 
     #[test]
     fn output_buckets_follow_the_material() {
-        // Eight output buckets with no output weights and a bias of their
-        // own: each position scores its bucket's bias, and its bucket is
-        // bullet's MaterialCount, (pieces - 2) / ceil(32 / 8), kings
+        // 2, 4 and 8 output buckets with no output weights and a bias of
+        // their own: each position scores its bucket's bias, and its bucket
+        // is bullet's MaterialCount, (pieces - 2) / ceil(32 / n), kings
         // included in the pieces.
-        let mut bytes = synthetic_bytes(&KB4, 4, true, 8, 11);
-        let weights = HEADER + 2 * (768 * 4 * HIDDEN + HIDDEN);
-        let biases = weights + 2 * 8 * 2 * HIDDEN;
-        bytes[weights..biases].fill(0);
-        for bucket in 0..8 {
-            let bias = (1_000 * (bucket as i16 + 1)).to_le_bytes();
-            bytes[biases + 2 * bucket..biases + 2 * bucket + 2].copy_from_slice(&bias);
+        let positions = random_positions(&[FENS, KING_FENS].concat(), 12, 3, 80);
+        for outputs in [2usize, 4, 8] {
+            let mut bytes = synthetic_bytes(&KB4, 4, true, outputs as u16, 11);
+            let weights = HEADER + 2 * (768 * 4 * HIDDEN + HIDDEN);
+            let biases = weights + 2 * outputs * 2 * HIDDEN;
+            bytes[weights..biases].fill(0);
+            for bucket in 0..outputs {
+                let bias = (1_000 * (bucket as i16 + 1)).to_le_bytes();
+                bytes[biases + 2 * bucket..biases + 2 * bucket + 2].copy_from_slice(&bias);
+            }
+            let network = Network::from_bytes(&bytes, "outputs").unwrap();
+            let mut seen = vec![false; outputs];
+            for position in &positions {
+                let pieces = position.occupied().count();
+                let bucket = (pieces as usize - 2) / 32usize.div_ceil(outputs);
+                seen[bucket] = true;
+                let expected = 1_000 * (bucket as i64 + 1) * i64::from(SCALE) / i64::from(QA * QB);
+                let accumulator = Accumulator::new(&network, position);
+                let score = accumulator.evaluate(&network, position.side_to_move(), pieces);
+                assert_eq!(
+                    i64::from(score),
+                    expected,
+                    "{outputs}: {}",
+                    position.to_fen()
+                );
+            }
+            assert!(seen.iter().all(|&seen| seen), "{outputs}: {seen:?}");
         }
-        let network = Network::from_bytes(&bytes, "outputs").unwrap();
-        let mut seen = [false; 8];
-        for position in random_positions(&[FENS, KING_FENS].concat(), 12, 3, 80) {
-            let pieces = position.occupied().count();
-            let bucket = (pieces as usize - 2) / 32usize.div_ceil(8);
-            seen[bucket] = true;
-            let expected = 1_000 * (bucket as i64 + 1) * i64::from(SCALE) / i64::from(QA * QB);
-            let accumulator = Accumulator::new(&network, &position);
-            let score = accumulator.evaluate(&network, position.side_to_move(), pieces);
-            assert_eq!(i64::from(score), expected, "{}", position.to_fen());
-        }
-        assert!(seen.iter().filter(|&&seen| seen).count() >= 6, "{seen:?}");
     }
 
     #[test]

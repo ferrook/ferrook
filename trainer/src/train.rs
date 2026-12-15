@@ -30,7 +30,8 @@
 //! of pieces on the board as bullet's `MaterialCount` does (two to five
 //! pieces, kings included, use the first, and so on by fours), as in
 //! bullet's `examples/progression/2_output_buckets.rs`: positions with few
-//! pieces get output weights of their own. It is trained on
+//! pieces get output weights of their own. `--outputs 2` and `4` split the
+//! pieces the same way into fewer, wider ranges (by 16 and by 8). It is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
 //! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
 //! SPRT on the same data), and saved quantised: the hidden layer's
@@ -86,7 +87,7 @@ use netfile::{Layout, QA, QB, SCALE};
 const FACTORISED_CLIP: f32 = 0.99;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|8>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -295,6 +296,28 @@ where
         }};
     }
 
+    // A trainer whose output layer has `$n` buckets, chosen by material.
+    macro_rules! bucketed_output {
+        ($n:literal) => {{
+            let mut trainer = ValueTrainerBuilder::default()
+                .dual_perspective()
+                .optimiser(AdamW)
+                .inputs(inputs)
+                .output_buckets(MaterialCount::<$n>)
+                .save_format(&save)
+                .loss_fn(|output, target| output.sigmoid().squared_error(target))
+                .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
+                    let l0 = hidden_layer!(builder);
+                    let l1 = builder.new_affine("l1", 2 * hidden, $n);
+                    let stm_hidden = l0.forward(stm_inputs).screlu();
+                    let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                    l1.forward(stm_hidden.concat(ntm_hidden))
+                        .select(output_buckets)
+                });
+            train_with!(trainer)
+        }};
+    }
+
     match outputs {
         1 => {
             let mut trainer = ValueTrainerBuilder::default()
@@ -312,25 +335,10 @@ where
                 });
             train_with!(trainer)
         }
-        8 => {
-            let mut trainer = ValueTrainerBuilder::default()
-                .dual_perspective()
-                .optimiser(AdamW)
-                .inputs(inputs)
-                .output_buckets(MaterialCount::<8>)
-                .save_format(&save)
-                .loss_fn(|output, target| output.sigmoid().squared_error(target))
-                .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
-                    let l0 = hidden_layer!(builder);
-                    let l1 = builder.new_affine("l1", 2 * hidden, 8);
-                    let stm_hidden = l0.forward(stm_inputs).screlu();
-                    let ntm_hidden = l0.forward(ntm_inputs).screlu();
-                    l1.forward(stm_hidden.concat(ntm_hidden))
-                        .select(output_buckets)
-                });
-            train_with!(trainer)
-        }
-        other => Err(format!("{other} output buckets: train knows 1 and 8")),
+        2 => bucketed_output!(2),
+        4 => bucketed_output!(4),
+        8 => bucketed_output!(8),
+        other => Err(format!("{other} output buckets: train knows 1, 2, 4 and 8")),
     }
 }
 
