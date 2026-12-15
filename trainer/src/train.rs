@@ -6,7 +6,7 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--buckets none] [--outputs 1] [--hidden 512] [--superbatches 40] [--wdl 0.4]
+//!       [--buckets none] [--outputs 1] [--hidden 512] [--superbatches 40] [--wdl 0.4] [--wdl-end <x>]
 //!       [--lr 0.001] [--lr-step 18] [--threads 4]
 //! ```
 //!
@@ -34,7 +34,10 @@
 //! pieces the same way into fewer, wider ranges (by 16 and by 8). It is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
 //! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
-//! SPRT on the same data), and saved quantised: the hidden layer's
+//! SPRT on the same data); `--wdl-end` moves it linearly to another value
+//! by the last superbatch (for example to 1.0, the game result alone, as
+//! engines whose labels come from shallow searches do at the end of
+//! training, by the M7 clean-room report), and saved quantised: the hidden layer's
 //! weights and biases times [`QA`], the output weights times [`QB`], the
 //! output bias times `QA * QB`, all as rounded `i16`. The engine reads
 //! that layout in `crates/ferrook/src/nnue.rs`.
@@ -87,7 +90,7 @@ use netfile::{Layout, QA, QB, SCALE};
 const FACTORISED_CLIP: f32 = 0.99;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -100,6 +103,9 @@ struct Options {
     hidden: usize,
     superbatches: usize,
     wdl: f32,
+    /// The result weight at the last superbatch, if it should move
+    /// linearly from `wdl` to it over the run.
+    wdl_end: Option<f32>,
     lr: f32,
     lr_step: usize,
     threads: usize,
@@ -118,6 +124,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
+        wdl_end: None,
         lr: 0.001,
         lr_step: 18,
         threads: 4,
@@ -138,6 +145,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
             "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
+            "--wdl-end" => options.wdl_end = Some(value.parse().map_err(|_| bad())?),
             "--lr" => options.lr = value.parse().map_err(|_| bad())?,
             "--lr-step" => options.lr_step = value.parse().map_err(|_| bad())?,
             "--threads" => options.threads = value.parse().map_err(|_| bad())?,
@@ -264,7 +272,12 @@ where
                     start_superbatch: 1,
                     end_superbatch: options.superbatches,
                 },
-                wdl_scheduler: wdl::ConstantWDL { value: options.wdl },
+                // Constant unless --wdl-end is given: from start to end, the
+                // same value when they are equal.
+                wdl_scheduler: wdl::LinearWDL {
+                    start: options.wdl,
+                    end: options.wdl_end.unwrap_or(options.wdl),
+                },
                 lr_scheduler: lr::StepLR {
                     start: options.lr,
                     gamma: 0.1,
