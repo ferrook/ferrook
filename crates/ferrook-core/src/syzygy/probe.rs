@@ -54,7 +54,7 @@ const WDL_TO_DTZ: [i32; 5] = [-1, -101, 0, 101, 1];
 
 /// The root score of a tablebase win (Fathom's `TB_VALUE_MATE −
 /// TB_MAX_MATE_PLY − 1`, with `tbconfig.h`'s values).
-const WIN_SCORE: i32 = 32_000 - 255 - 1;
+pub(crate) const WIN_SCORE: i32 = 32_000 - 255 - 1;
 
 /// The value of a pawn in root scores (`TB_VALUE_PAWN`).
 const PAWN_SCORE: i32 = 100;

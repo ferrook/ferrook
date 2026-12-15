@@ -145,6 +145,12 @@ pub struct RootMove {
     pub score: i32,
 }
 
+/// The score [`Tablebases::root_probe_dtz`] and
+/// [`Tablebases::root_probe_wdl`] give a won move, and its negation a lost
+/// one; cursed wins, blessed losses and draws score a few centipawns
+/// around zero (Fathom's `TB_VALUE_MATE - TB_MAX_MATE_PLY - 1`).
+pub const ROOT_WIN: i32 = probe::WIN_SCORE;
+
 /// The Syzygy tables found in a list of directories.
 ///
 /// Opening only lists the files; each is read when a probe first needs it.

@@ -165,6 +165,9 @@ pub struct Search<'a> {
     root_in_tablebases: bool,
     /// Tablebase probes that found a result, for the info lines' `tbhits`.
     tb_hits: u64,
+    /// The tables' score for the root, when they ranked its moves: the info
+    /// lines report it instead of the search's own, unless that is a mate.
+    root_tb_score: Option<Score>,
     /// A helper thread of a main search (see [`Search::helper`]).
     helper: bool,
     /// The nodes the helper threads have searched: a helper adds to it,
@@ -256,7 +259,7 @@ impl<'a> Search<'a> {
             chosen
         };
         let tablebases = tablebase::current();
-        let root_probes = tablebases.as_deref().and_then(|tablebases| {
+        let root_ranking = tablebases.as_deref().and_then(|tablebases| {
             rank_root_moves(tablebases, root, history, limits, &mut root_moves)
         });
         let mut keys = history.to_vec();
@@ -290,8 +293,9 @@ impl<'a> Search<'a> {
             computed: std::array::from_fn(|ply| ply == 0),
             network,
             tablebases,
-            root_in_tablebases: root_probes.is_some(),
-            tb_hits: root_probes.unwrap_or(0),
+            root_in_tablebases: root_ranking.is_some(),
+            tb_hits: root_ranking.map_or(0, |(probes, _)| probes),
+            root_tb_score: root_ranking.map(|(_, score)| score),
             helper: false,
             shared_nodes: None,
             published_nodes: 0,
@@ -1190,10 +1194,16 @@ impl<'a> Search<'a> {
             Some(_) => format!(" tbhits {}", self.tb_hits),
             None => String::new(),
         };
+        // With the root in the tables, their verdict, unless the search has
+        // found a mate, which says more.
+        let shown = match self.root_tb_score {
+            Some(tables) if score.abs() < MATE_BOUND => tables,
+            _ => score,
+        };
         println!(
             "info depth {depth} seldepth {} score {} nodes {} nps {nps} hashfull {}{tb_hits} time {millis} pv {}",
             self.seldepth.max(depth as usize),
-            uci_score(score),
+            uci_score(shown),
             nodes,
             self.table.hashfull(),
             pv.join(" ")
@@ -1208,14 +1218,15 @@ const TABLEBASE_DEPTH: i32 = 6;
 /// Keeps, of `root_moves`, those the tablebases rank best for `root`, if
 /// they cover it and the probe limit allows: by DTZ where the DTZ tables are
 /// there, which also makes progress towards a win, else by WDL. Returns how
-/// many moves they ranked, or `None` if they did not.
+/// many moves they ranked and their score for the best (see
+/// [`tablebase::root_score`]), or `None` if they did not rank them.
 fn rank_root_moves(
     tablebases: &Tablebases,
     root: &Position,
     history: &[u64],
     limits: &Limits,
     root_moves: &mut Vec<Move>,
-) -> Option<u64> {
+) -> Option<(u64, Score)> {
     let limit = tablebases
         .max_pieces()
         .min(limits.syzygy_probe_limit as usize);
@@ -1239,17 +1250,17 @@ fn rank_root_moves(
     let ranked = tablebases
         .root_probe_dtz(root, has_repeated, limits.syzygy_rule50)
         .or_else(|| tablebases.root_probe_wdl(root, limits.syzygy_rule50))?;
-    let best = ranked
+    let best_move = ranked
         .iter()
         .filter(|ranked| root_moves.contains(&ranked.mv))
-        .map(|ranked| ranked.rank)
-        .max()?;
+        .max_by_key(|ranked| ranked.rank)?;
+    let (best, score) = (best_move.rank, tablebase::root_score(best_move.score));
     root_moves.retain(|mv| {
         ranked
             .iter()
             .any(|ranked| ranked.mv == *mv && ranked.rank == best)
     });
-    Some(ranked.len() as u64)
+    Some((ranked.len() as u64, score))
 }
 
 /// Whether the last of `keys` draws by repetition. It does if it repeats a

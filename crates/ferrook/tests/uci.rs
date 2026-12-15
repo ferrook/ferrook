@@ -425,6 +425,18 @@ fn the_tablebases_rank_the_root_and_cut_the_search() {
         "{lines:?}"
     );
     assert_legal("8/8/8/4k3/8/8/8/3QK3 w - - 0 1", best_move(&lines));
+    // The info lines report the tables' verdict, a win, rather than the
+    // evaluation, unless the search has found a mate for White.
+    let last = lines
+        .iter()
+        .rev()
+        .find(|line| line.contains(" score "))
+        .unwrap();
+    assert!(
+        last.contains(" score cp 30000 ") || last.contains(" score mate "),
+        "{last}"
+    );
+    assert!(!last.contains(" score mate -"), "{last}");
     // Six pieces: taking the rook leads into a won five-piece ending, which
     // the search finds in the tables.
     engine.send("position fen 8/5p2/3k4/8/2r2R2/8/3K1P2/8 w - - 0 1");

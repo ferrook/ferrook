@@ -56,6 +56,20 @@ pub fn choose(paths: &str) -> String {
     message
 }
 
+/// A root move's score from the tables' ranking (see
+/// [`ferrook_core::syzygy::RootMove`]) as Ferrook reports it: a win or a
+/// loss as [`WIN`] or its negation, a cursed win, a blessed loss or a draw
+/// as the few centipawns the ranking gives it.
+pub fn root_score(tables: i32) -> Score {
+    if tables >= ferrook_core::syzygy::ROOT_WIN {
+        WIN
+    } else if tables <= -ferrook_core::syzygy::ROOT_WIN {
+        -WIN
+    } else {
+        tables as Score
+    }
+}
+
 /// The score of `wdl`, for the side to move, with or without the fifty-move
 /// rule.
 pub fn score(wdl: Wdl, rule50: bool) -> Score {
