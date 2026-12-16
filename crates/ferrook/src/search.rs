@@ -1509,12 +1509,16 @@ fn order(
 
 /// Moves the best-scored of the moves from `i` on to place `i` and returns
 /// it: a selection sort that stops as soon as a cutoff makes the rest
-/// unnecessary.
+/// unnecessary. Of equal scores the first wins. The best score so far is
+/// kept in a register, so that each comparison need not wait for the load
+/// of the last one's winner.
 fn pick(moves: &mut MoveList, scores: &mut [Score; 256], i: usize) -> Move {
     let mut best = i;
-    for j in i + 1..moves.len() {
-        if scores[j] > scores[best] {
+    let mut best_score = scores[i];
+    for (j, &score) in scores[..moves.len()].iter().enumerate().skip(i + 1) {
+        if score > best_score {
             best = j;
+            best_score = score;
         }
     }
     moves.swap(i, best);
