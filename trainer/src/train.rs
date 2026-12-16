@@ -6,8 +6,8 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--hidden 512] [--superbatches 40]
-//!       [--wdl 0.4] [--wdl-end <x>]
+//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--shared-stacks] [--hidden 512]
+//!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>]
 //!       [--lr 0.001] [--lr-step 18] [--threads 4]
 //! ```
 //!
@@ -45,6 +45,16 @@
 //! saved as it reads them: weights as rounded `i8` times 64, one row per
 //! neuron, and biases as `i32` times 64 × 127, after the hidden layer's
 //! `i16`s, in format 2 of the network file.
+//!
+//! `--shared-stacks` trains each stack's layers as a part shared by every
+//! stack plus the stack's own, as the M7 clean-room report describes
+//! nnue-pytorch (a zero-initialised factor shared by all stacks, on the
+//! first layer) and Viridithas (a per-bucket part plus a part shared by all
+//! buckets on its later layers, merged at export): the shared parts start
+//! at zero, each part is clipped to ±0.99, and the shared parts are added
+//! into every stack when the network is saved, which gives the same network
+//! (each layer is linear before its activation). The stacks of few pieces,
+//! whose positions are rare, then start from what the others learn.
 //!
 //! The network is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
@@ -111,7 +121,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -124,6 +134,9 @@ struct Options {
     /// The widths of the two dense layers of each output bucket's stack, if
     /// the network has stacks (`--stacks 16x32`).
     stacks: Option<(usize, usize)>,
+    /// Whether each stack's layers train as a part shared by every stack
+    /// plus the stack's own (`--shared-stacks`), merged when saved.
+    shared_stacks: bool,
     hidden: usize,
     superbatches: usize,
     wdl: f32,
@@ -146,6 +159,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         layout: Layout::NONE,
         outputs: 1,
         stacks: None,
+        shared_stacks: false,
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
@@ -158,6 +172,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if arg == "--shared-stacks" {
+            options.shared_stacks = true;
+            continue;
+        }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
         let bad = || format!("{arg} cannot be {value}");
         match arg.as_str() {
@@ -209,6 +227,20 @@ fn binpack_filter(entry: &loader::sfbinpack::TrainingDataEntry) -> bool {
         && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
 }
 
+/// `values` (bullet's weights or biases of every stack, column by column,
+/// `rows` neurons a stack) with `shared` (one stack's worth, also column by
+/// column) added to every stack's rows of each column.
+fn merge_shared(shared: &[f32], rows: usize, mut values: Vec<f32>) -> Vec<f32> {
+    let columns = shared.len() / rows;
+    let stacked = values.len() / columns;
+    for (column, values) in values.chunks_mut(stacked).enumerate() {
+        for (row, value) in values.iter_mut().enumerate() {
+            *value += shared[column * rows + row % rows];
+        }
+    }
+    values
+}
+
 fn train(options: &Options) -> Result<(), String> {
     if options.layout == Layout::NONE {
         run(options, Chess768)
@@ -251,17 +283,32 @@ where
         // bullet's multi-layer example, with every later layer quantised as
         // the engine computes it: int8 weights at QW, transposed to one row
         // per neuron, and int32 biases at QS.
-        let dense = |id: &str| SavedFormat::id(id).transpose().round().quantise::<i8>(QW);
-        let bias = |id: &str| SavedFormat::id(id).round().quantise::<i32>(QS);
+        // With --shared-stacks, each layer's shared part is added into every
+        // stack's first.
+        let (first, second) = options.stacks.unwrap_or_default();
+        let shared = options.shared_stacks;
+        let merged = move |id: &'static str, rows: usize| {
+            let format = SavedFormat::id(id);
+            if shared {
+                let part = format!("{}f{}", &id[..2], &id[2..]);
+                format.transform(move |store, values| {
+                    merge_shared(store.get(&part).values.f32(), rows, values)
+                })
+            } else {
+                format
+            }
+        };
+        let dense = |id, rows| merged(id, rows).transpose().round().quantise::<i8>(QW);
+        let bias = |id, rows| merged(id, rows).round().quantise::<i32>(QS);
         vec![
             hidden_weights.round().quantise::<i16>(QA),
             SavedFormat::id("l0b").round().quantise::<i16>(QA),
-            dense("l1w"),
-            bias("l1b"),
-            dense("l2w"),
-            bias("l2b"),
-            dense("l3w"),
-            bias("l3b"),
+            dense("l1w", first),
+            bias("l1b", first),
+            dense("l2w", second),
+            bias("l2b", second),
+            dense("l3w", 1),
+            bias("l3b", 1),
         ]
     } else {
         vec![
@@ -297,6 +344,18 @@ where
                 };
                 $trainer.optimiser.set_params_for_weight("l0w", clipped);
                 $trainer.optimiser.set_params_for_weight("l0f", clipped);
+            }
+            if options.shared_stacks {
+                // Each part within ±0.99, so that their sum, saved as int8
+                // times 64, stays within ±127.
+                let clipped = AdamWParams {
+                    max_weight: FACTORISED_CLIP,
+                    min_weight: -FACTORISED_CLIP,
+                    ..Default::default()
+                };
+                for id in ["l1w", "l1fw", "l2w", "l2fw", "l3w", "l3fw"] {
+                    $trainer.optimiser.set_params_for_weight(id, clipped);
+                }
             }
             if let (Some(checkpoint), Some(fens)) = (&options.check, &options.fens) {
                 $trainer.load_from_checkpoint(checkpoint);
@@ -382,6 +441,7 @@ where
     macro_rules! stacked_output {
         ($n:literal, $first:expr, $second:expr) => {{
             let (first, second) = ($first, $second);
+            let shared = options.shared_stacks;
             let mut trainer = ValueTrainerBuilder::default()
                 .dual_perspective()
                 .optimiser(AdamW)
@@ -409,9 +469,38 @@ where
                     let ntm_hidden =
                         half(ntm_inputs, 0, hidden / 2) * half(ntm_inputs, hidden / 2, hidden);
                     let layer1 = stm_hidden.concat(ntm_hidden);
-                    let layer2 = l1.forward(layer1).select(output_buckets).screlu();
-                    let layer3 = l2.forward(layer2).select(output_buckets).screlu();
-                    l3.forward(layer3).select(output_buckets)
+                    // Each layer: the stack's own neurons, plus, with
+                    // --shared-stacks, a part every stack shares, which starts
+                    // at zero (a linear sum, so merged into every stack when
+                    // saved, it gives the same network).
+                    let shared_part = |id: &str, inputs: usize, rows: usize, input| {
+                        let weights = builder.new_weights(
+                            format!("{id}fw"),
+                            Shape::new(rows, inputs),
+                            InitSettings::Zeroed,
+                        );
+                        let bias = builder.new_weights(
+                            format!("{id}fb"),
+                            Shape::new(rows, 1),
+                            InitSettings::Zeroed,
+                        );
+                        weights.matmul(input) + bias
+                    };
+                    let mut out = l1.forward(layer1).select(output_buckets);
+                    if shared {
+                        out = out + shared_part("l1", hidden, first, layer1);
+                    }
+                    let layer2 = out.screlu();
+                    let mut out = l2.forward(layer2).select(output_buckets);
+                    if shared {
+                        out = out + shared_part("l2", first, second, layer2);
+                    }
+                    let layer3 = out.screlu();
+                    let mut out = l3.forward(layer3).select(output_buckets);
+                    if shared {
+                        out = out + shared_part("l3", second, 1, layer3);
+                    }
+                    out
                 });
             train_with!(trainer)
         }};
@@ -485,5 +574,34 @@ fn main() -> ExitCode {
             eprintln!("{why}\n{USAGE}");
             ExitCode::from(2)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_shared;
+
+    #[test]
+    fn shared_parts_reach_every_stack() {
+        // Two stacks of two neurons on three inputs, column by column as
+        // bullet keeps them: neuron r of stack b on input c at 2b + r + 4c.
+        let values: Vec<f32> = (0..12).map(|i| 100.0 * i as f32).collect();
+        // One stack's worth: neuron r on input c at r + 2c.
+        let shared: Vec<f32> = (0..6).map(|i| i as f32).collect();
+        let merged = merge_shared(&shared, 2, values.clone());
+        for c in 0..3 {
+            for b in 0..2 {
+                for r in 0..2 {
+                    let at = 2 * b + r + 4 * c;
+                    assert_eq!(merged[at], values[at] + shared[r + 2 * c], "{b} {r} {c}");
+                }
+            }
+        }
+        // Biases are one column.
+        let merged = merge_shared(&[1.0, 2.0], 2, vec![10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(merged, [11.0, 22.0, 31.0, 42.0]);
+        // The output layer's single neuron per stack.
+        let merged = merge_shared(&[0.5], 1, vec![1.0, 2.0, 3.0]);
+        assert_eq!(merged, [1.5, 2.5, 3.5]);
     }
 }
