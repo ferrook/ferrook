@@ -61,7 +61,7 @@ fn run(args: &[String]) -> Result<(), String> {
         return Err("give the weights and the output file".into());
     };
     let bytes = std::fs::read(weights).map_err(|error| format!("{weights}: {error}"))?;
-    let file = netfile::pack(&layout, hidden, outputs, stacks, &bytes)?;
+    let file = netfile::pack(&layout, hidden, outputs, stacks, false, &bytes)?;
     std::fs::write(out, &file).map_err(|error| format!("{out}: {error}"))?;
     let stacked = match stacks {
         Some((first, second)) => format!(", stacks of {first} and {second}"),

@@ -39,6 +39,7 @@
 
 use std::sync::{Arc, LazyLock, RwLock};
 
+use ferrook_core::threats;
 use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
@@ -153,6 +154,13 @@ pub struct Network {
     /// In a network of format 2, the dense layers after the accumulator,
     /// which then take the place of the output layers.
     stacks: Option<Stacks>,
+    /// In a network with threat inputs, the first of their columns, after
+    /// the bucketed piece-square ones: the threats, then the pawn pairs
+    /// (`ferrook_core::threats`).
+    first_threat: Option<usize>,
+    /// How many threat columns' sum always fits in 16 bits: 32,767 over
+    /// their largest weight (see [`ThreatSums::apply_from`]).
+    threat_columns: usize,
 }
 
 /// The dense layers of a network of format 2, one stack per output bucket,
@@ -264,6 +272,13 @@ impl Network {
             1 => true,
             other => return Err(format!("a mirroring flag of {other}")),
         };
+        // Byte 41: 1 when the threat and pawn-pair inputs follow the
+        // bucketed piece-square ones.
+        let threat_inputs = match bytes[41] {
+            0 => false,
+            1 => true,
+            other => return Err(format!("an inputs flag of {other}")),
+        };
         let hidden = usize::from(word(42));
         if hidden != HIDDEN {
             return Err(format!(
@@ -280,7 +295,12 @@ impl Network {
                 "quantisation {quantisation:?}, where this engine has ({QA}, {QB}, {SCALE})"
             ));
         }
-        let columns = 768 * bucket_count;
+        let bucketed = 768 * bucket_count;
+        let columns = if threat_inputs {
+            bucketed + threats::THREATS + threats::PAIRS
+        } else {
+            bucketed
+        };
         let output_bytes = if format == FORMAT_STACKS {
             outputs * (first * HIDDEN + 4 * first + second * first + 4 * second + second + 4)
         } else {
@@ -350,7 +370,7 @@ impl Network {
                 .collect();
             (output_weights, output_bias, None)
         };
-        let network = Network {
+        let mut network = Network {
             name: name.to_string(),
             hash: fnv1a(weights),
             buckets,
@@ -364,7 +384,16 @@ impl Network {
             material_divisor: 32u32.div_ceil(outputs as u32),
             outputs,
             stacks,
+            first_threat: threat_inputs.then_some(bucketed),
+            threat_columns: 0,
         };
+        let largest = network.hidden_weights[bucketed..]
+            .iter()
+            .flat_map(|column| column.0)
+            .map(|weight| i32::from(weight).abs())
+            .max()
+            .unwrap_or(0);
+        network.threat_columns = (i32::from(i16::MAX) / largest.max(1)) as usize;
         network.check_bounds()?;
         Ok(network)
     }
@@ -389,7 +418,10 @@ impl Network {
                 .max()
                 .unwrap_or(0)
         };
-        let weight = self.hidden_weights.iter().map(largest).max().unwrap_or(0);
+        // Only the bucketed columns are summed in 16 bits; threat inputs are
+        // summed in 32 (see `Accumulator::evaluate_position`).
+        let bucketed = &self.hidden_weights[..768 * self.bucket_count];
+        let weight = bucketed.iter().map(largest).max().unwrap_or(0);
         let bias = largest(&self.hidden_bias);
         if bias + MAX_PIECES * weight > i32::from(i16::MAX) {
             return Err("the hidden layer could overflow 16 bits".into());
@@ -419,6 +451,12 @@ impl Network {
             }
         }
         Ok(())
+    }
+
+    /// Whether the network has the threat and pawn-pair inputs (see
+    /// [`ThreatSums`]).
+    pub fn has_threats(&self) -> bool {
+        self.first_threat.is_some()
     }
 
     /// What `perspective`'s king on `king` makes of that side's inputs.
@@ -622,6 +660,42 @@ impl Accumulator {
         );
     }
 
+    /// The evaluation for the side to move in `position`, which this
+    /// accumulator belongs to: [`Accumulator::evaluate`], or in a network
+    /// with threat inputs [`Accumulator::evaluate_with`] their sums for
+    /// `position` taken afresh.
+    pub fn evaluate_position(&self, network: &Network, position: &Position) -> Score {
+        let (side, pieces) = (position.side_to_move(), position.occupied().count());
+        if network.has_threats() {
+            let sums = ThreatSums::new(network, &threats::Board::from_position(position));
+            self.evaluate_with(network, &sums, side, pieces)
+        } else {
+            self.evaluate(network, side, pieces)
+        }
+    }
+
+    /// [`Accumulator::evaluate`] with the threat and pawn-pair sums `sums`
+    /// added to each side's layer: in 32 bits, then clamped to [0, QA], as
+    /// both activations clamp there, so the clamp loses nothing.
+    pub fn evaluate_with(
+        &self,
+        network: &Network,
+        sums: &ThreatSums,
+        side: Color,
+        pieces: u32,
+    ) -> Score {
+        let mut combined = Accumulator {
+            sides: [Layer([0; HIDDEN]); 2],
+            keys: self.keys,
+        };
+        for ((out, own), threat) in combined.sides.iter_mut().zip(&self.sides).zip(&sums.sides) {
+            for ((out, &own), &threat) in out.0.iter_mut().zip(&own.0).zip(threat) {
+                *out = (i32::from(own) + threat).clamp(0, QA) as i16;
+            }
+        }
+        combined.evaluate(network, side, pieces)
+    }
+
     /// The network's output in centipawns, for `side` to move in a position
     /// of `pieces` pieces, kings included, which pick the output bucket.
     ///
@@ -686,6 +760,155 @@ impl Accumulator {
         let weights = &stacks.output_weights[bucket * stacks.second..(bucket + 1) * stacks.second];
         let output = stacks.output_bias[bucket] + dot(weights, second);
         (i64::from(output) * i64::from(SCALE) / i64::from(QS)) as Score
+    }
+}
+
+/// The threat and pawn-pair part of both sides' hidden layers, in a network
+/// with those inputs (see [`ferrook_core::threats`]): the sums of their
+/// columns in 32 bits, which no count of inputs overflows, added to the
+/// piece-square layers at evaluation ([`Accumulator::evaluate_with`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThreatSums {
+    /// White's, then Black's.
+    sides: [[i32; HIDDEN]; 2],
+    /// Which way each side saw the board (see [`threats::mirror_of`]).
+    mirrors: [usize; 2],
+}
+
+/// Adds `column` to `sums`, or subtracts it for a negative `sign`.
+fn add_column(sums: &mut [i32; HIDDEN], column: &Layer, sign: i32) {
+    if sign > 0 {
+        for (sum, &weight) in sums.iter_mut().zip(&column.0) {
+            *sum += i32::from(weight);
+        }
+    } else {
+        for (sum, &weight) in sums.iter_mut().zip(&column.0) {
+            *sum -= i32::from(weight);
+        }
+    }
+}
+
+impl ThreatSums {
+    /// The sums for `board`, afresh.
+    pub fn new(network: &Network, board: &threats::Board) -> ThreatSums {
+        let mut sums = ThreatSums {
+            sides: [[0; HIDDEN]; 2],
+            mirrors: Color::ALL.map(|side| board.mirror(side)),
+        };
+        for side in Color::ALL {
+            sums.sum(network, board, side);
+        }
+        sums
+    }
+
+    /// `side`'s sums for `board`, afresh.
+    fn sum(&mut self, network: &Network, board: &threats::Board, side: Color) {
+        let first = network.first_threat.expect("a network with threat inputs");
+        let sums = &mut self.sides[side.index()];
+        *sums = [0; HIDDEN];
+        board.threats(side, |input| {
+            add_column(sums, &network.hidden_weights[first + input], 1);
+        });
+        board.pairs(side, |input| {
+            add_column(
+                sums,
+                &network.hidden_weights[first + threats::THREATS + input],
+                1,
+            );
+        });
+    }
+
+    /// The sums after a move, from `parent`, those before it. `board`, the
+    /// board before the move, is played forward by `change`: each piece the
+    /// move removes taken off, then each it adds put on, every step giving
+    /// the inputs it makes and breaks (see
+    /// [`threats::Board::threat_changes`]). Their columns are summed into a
+    /// 16-bit change a side, then added to the parent's sums: the change
+    /// wraps exactly as long as its true value fits in 16 bits, which holds
+    /// for at most [`Network::threat_columns`] columns (more are summed
+    /// afresh). A side whose king crosses the middle sees the board the
+    /// other way round, every input changed: its sums too are taken afresh
+    /// from the board after the move.
+    pub fn apply_from(
+        &mut self,
+        parent: &ThreatSums,
+        network: &Network,
+        board: &mut threats::Board,
+        change: &Change,
+    ) {
+        let first = network.first_threat.expect("a network with threat inputs");
+        let mut mirrors = parent.mirrors;
+        for &(piece, square) in change.added() {
+            if piece.kind() == PieceKind::King {
+                mirrors[piece.color().index()] = threats::mirror_of(square);
+            }
+        }
+        let fresh = [0, 1].map(|side| mirrors[side] != parent.mirrors[side]);
+        self.mirrors = mirrors;
+        let mut deltas = [[0i16; HIDDEN]; 2];
+        let mut counts = [0usize; 2];
+        let mut step = |board: &threats::Board, square: Square, sign: i32| {
+            board.threat_changes(square, sign, |attacker, from, victim, to, sign| {
+                for side in Color::ALL {
+                    let s = side.index();
+                    if fresh[s] {
+                        continue;
+                    }
+                    if let Some(input) =
+                        threats::threat_input(side, mirrors[s], attacker, from, victim, to)
+                    {
+                        add_to_change(&mut deltas[s], &network.hidden_weights[first + input], sign);
+                        counts[s] += 1;
+                    }
+                }
+            });
+            board.pair_changes(square, sign, |a, b, sign| {
+                for side in Color::ALL {
+                    let s = side.index();
+                    if !fresh[s] {
+                        let input = threats::THREATS + threats::pair_input(side, mirrors[s], a, b);
+                        add_to_change(&mut deltas[s], &network.hidden_weights[first + input], sign);
+                        counts[s] += 1;
+                    }
+                }
+            });
+        };
+        for &(_, square) in change.removed() {
+            step(board, square, -1);
+            board.take(square);
+        }
+        for &(piece, square) in change.added() {
+            board.put(square, piece);
+            step(board, square, 1);
+        }
+        for side in Color::ALL {
+            let s = side.index();
+            if fresh[s] || counts[s] > network.threat_columns {
+                self.sum(network, board, side);
+            } else {
+                for ((sum, &from), &delta) in self.sides[s]
+                    .iter_mut()
+                    .zip(&parent.sides[s])
+                    .zip(&deltas[s])
+                {
+                    *sum = from + i32::from(delta);
+                }
+            }
+        }
+    }
+}
+
+/// Adds `column` to `change`, or subtracts it for a negative `sign`,
+/// wrapping (see [`ThreatSums::apply_from`]).
+fn add_to_change(change: &mut [i16; HIDDEN], column: &Layer, sign: i32) {
+    if sign > 0 {
+        for (sum, &weight) in change.iter_mut().zip(&column.0) {
+            *sum = sum.wrapping_add(weight);
+        }
+    } else {
+        for (sum, &weight) in change.iter_mut().zip(&column.0) {
+            *sum = sum.wrapping_sub(weight);
+        }
     }
 }
 
@@ -817,6 +1040,17 @@ impl Change {
         self.added.iter().flatten()
     }
 
+    /// Takes the change back on `board`: the board before the move, from
+    /// the board after it.
+    pub fn undo_board(&self, board: &mut threats::Board) {
+        for &(_, square) in self.added() {
+            board.take(square);
+        }
+        for &(piece, square) in self.removed() {
+            board.put(square, piece);
+        }
+    }
+
     /// Takes the change back on the board of `pieces` (see [`pieces`]):
     /// the board before the move, from the board after it.
     pub fn undo(&self, pieces: &mut [u64; 12]) {
@@ -829,15 +1063,17 @@ impl Change {
     }
 }
 
+/// A random network with king buckets and threat inputs, for tests.
+#[cfg(test)]
+pub(crate) fn test_network_with_threats(seed: u64) -> Network {
+    tests::threats_network(seed)
+}
+
 /// The evaluation of `position` from scratch, for the side to move: for
 /// tests and for callers outside the search.
 pub fn evaluate(position: &Position) -> Score {
     let network = current();
-    Accumulator::new(&network, position).evaluate(
-        &network,
-        position.side_to_move(),
-        position.occupied().count(),
-    )
+    Accumulator::new(&network, position).evaluate_position(&network, position)
 }
 
 #[cfg(test)]
@@ -1110,6 +1346,32 @@ mod tests {
         let output = dense(&second, &weights, stacks.output_bias[bucket]);
         let output_float = dense_float(&second_float, &weights, stacks.output_bias[bucket]);
         ((output * 400 / 8128) as Score, output_float * 400.0)
+    }
+
+    /// `base` (a network without threat inputs) with the threat and
+    /// pawn-pair columns inserted after its bucketed ones, each weight
+    /// `weight(column, row)`, and the header's inputs flag set.
+    fn with_threat_columns(base: &[u8], weight: impl Fn(usize, usize) -> i16) -> Vec<u8> {
+        let buckets = usize::from(u16::from_le_bytes([base[6], base[7]]));
+        let split = HEADER + 2 * 768 * buckets * HIDDEN;
+        let extra = threats::THREATS + threats::PAIRS;
+        let mut bytes = base[..split].to_vec();
+        bytes[41] = 1;
+        bytes.reserve(2 * extra * HIDDEN + base.len() - split);
+        for column in 0..extra {
+            for row in 0..HIDDEN {
+                bytes.extend_from_slice(&weight(column, row).to_le_bytes());
+            }
+        }
+        // The rest (format 1: the hidden bias and the output layers), then
+        // padding to a multiple of 64 bytes again.
+        assert_eq!(u16::from_le_bytes([base[4], base[5]]), FORMAT);
+        let outputs = usize::from(u16::from_le_bytes([base[44], base[45]]));
+        let rest = 2 * HIDDEN + 2 * outputs * (2 * HIDDEN + 1);
+        bytes.extend_from_slice(&base[split..split + rest]);
+        let length = HEADER + (bytes.len() - HEADER).next_multiple_of(64);
+        bytes.resize(length, 0);
+        bytes
     }
 
     /// Random positions reached from `fens`, `plies` random moves deep.
@@ -1457,6 +1719,251 @@ mod tests {
                 "{name}: {:.1}% of bytes and {:.1}% of groups zero",
                 100.0 * bytes,
                 100.0 * groups
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "a diagnosis, run by hand with FERROOK_NET and FERROOK_FENS set"]
+    fn stack_precision_of_a_network() {
+        // For each position: the engine's evaluation, the same network in
+        // floating point from its quantised weights (activations unrounded),
+        // and the bucket: how much of a difference from bullet comes from
+        // rounding the activations to bytes.
+        let bytes = std::fs::read(std::env::var("FERROOK_NET").unwrap()).unwrap();
+        let network = Network::from_bytes(&bytes, "probe").unwrap();
+        let fens = std::fs::read_to_string(std::env::var("FERROOK_FENS").unwrap()).unwrap();
+        for fen in fens.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let position = Position::from_fen(fen).unwrap();
+            let pieces = position.occupied().count();
+            let engine = Accumulator::new(&network, &position).evaluate(
+                &network,
+                position.side_to_move(),
+                pieces,
+            );
+            let (exact, float) = stack_reference(&network, &position);
+            eprintln!(
+                "{fen} | bucket {} | engine {engine} | reference {exact} | float {float:.2}",
+                (pieces - 2) / 4
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "a diagnosis, run by hand with FERROOK_NET_A and FERROOK_NET_B set"]
+    fn compare_two_networks() {
+        // Over random positions: each network's mean absolute evaluation, the
+        // least-squares slope of B on A and their correlation, by bucket of
+        // material too; and for a stacks network, how many groups of four of
+        // the first layer's inputs are zero.
+        let load = |var: &str| {
+            let path = std::env::var(var).unwrap();
+            Network::from_bytes(&std::fs::read(&path).unwrap(), &path).unwrap()
+        };
+        let (a, b) = (load("FERROOK_NET_A"), load("FERROOK_NET_B"));
+        let positions = random_positions(&[FENS, KING_FENS].concat(), 18, 6, 160);
+        let mut by_bucket: Vec<Vec<(f64, f64)>> = vec![Vec::new(); 9];
+        let (mut zero_groups, mut groups) = (0usize, 0usize);
+        for position in &positions {
+            let side = position.side_to_move();
+            let pieces = position.occupied().count();
+            let ea = f64::from(Accumulator::new(&a, position).evaluate(&a, side, pieces));
+            let accumulator = Accumulator::new(&b, position);
+            let eb = f64::from(accumulator.evaluate(&b, side, pieces));
+            let bucket = ((pieces as usize).saturating_sub(2) / 4).min(7);
+            by_bucket[bucket].push((ea, eb));
+            by_bucket[8].push((ea, eb));
+            if b.stacks.is_some() {
+                for layer in &accumulator.sides {
+                    let mut out = [0u8; HIDDEN / 2];
+                    simd::pairwise(layer, &mut out);
+                    zero_groups += out
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|g| **g == [0; 4])
+                        .count();
+                    groups += HIDDEN / 8;
+                }
+            }
+        }
+        for (bucket, pairs) in by_bucket.iter().enumerate() {
+            if pairs.len() < 20 {
+                continue;
+            }
+            let n = pairs.len() as f64;
+            let (ma, mb) = (
+                pairs.iter().map(|p| p.0).sum::<f64>() / n,
+                pairs.iter().map(|p| p.1).sum::<f64>() / n,
+            );
+            let cov = pairs.iter().map(|p| (p.0 - ma) * (p.1 - mb)).sum::<f64>() / n;
+            let (va, vb) = (
+                pairs.iter().map(|p| (p.0 - ma).powi(2)).sum::<f64>() / n,
+                pairs.iter().map(|p| (p.1 - mb).powi(2)).sum::<f64>() / n,
+            );
+            let (abs_a, abs_b) = (
+                pairs.iter().map(|p| p.0.abs()).sum::<f64>() / n,
+                pairs.iter().map(|p| p.1.abs()).sum::<f64>() / n,
+            );
+            let name = if bucket == 8 {
+                "all".to_string()
+            } else {
+                format!("bucket {bucket}")
+            };
+            eprintln!(
+                "{name:>9}: {n:>5} positions, mean |A| {abs_a:7.1}, mean |B| {abs_b:7.1}, slope B on A {:.3}, correlation {:.3}",
+                cov / va,
+                cov / (va * vb).sqrt()
+            );
+        }
+        if groups > 0 {
+            eprintln!(
+                "B's zero groups of four: {:.1}%",
+                100.0 * zero_groups as f64 / groups as f64
+            );
+        }
+    }
+
+    /// A random network with king buckets and threat columns of small
+    /// weights, as a trained one has.
+    pub(super) fn threats_network(seed: u64) -> Network {
+        threats_network_of(seed, 30)
+    }
+
+    /// A random network with king buckets and threat weights from
+    /// `-largest` to `largest`.
+    fn threats_network_of(seed: u64, largest: i16) -> Network {
+        let base = synthetic_bytes(&KB4, 4, true, 8, seed);
+        let bytes = with_threat_columns(&base, |column, row| {
+            let mut rng = SplitMix64::new(seed ^ (column * HIDDEN + row) as u64);
+            rng.below(2 * largest as u64 + 1) as i16 - largest
+        });
+        Network::from_bytes(&bytes, "threats").unwrap()
+    }
+
+    #[test]
+    fn threat_sums_follow_the_moves() {
+        // Random games in which kings cross the middle: the threat sums
+        // updated along each game, the board played forward by each move,
+        // equal sums taken afresh at every ply. Small weights, as trained,
+        // keep every move's change within 16 bits; large ones send most
+        // moves (32,767 / 16,000: more than 2 columns) or some (more than 10)
+        // to be summed afresh instead.
+        let mut rng = SplitMix64::new(74);
+        let games = if cfg!(debug_assertions) { 1 } else { 6 };
+        for (largest, columns) in [(30, 1_092), (3_000, 10), (16_000, 2)] {
+            let network = threats_network_of(73, largest);
+            assert_eq!(network.threat_columns, columns);
+            let (mut moves, mut fresh) = (0, 0);
+            for fen in FENS.iter().chain(KING_FENS) {
+                for _ in 0..games {
+                    let mut position = Position::from_fen(fen).unwrap();
+                    let mut board = threats::Board::from_position(&position);
+                    let mut sums = ThreatSums::new(&network, &board);
+                    for _ in 0..120 {
+                        let legal = position.legal_moves();
+                        if legal.is_empty() {
+                            break;
+                        }
+                        let mv = legal[rng.below(legal.len() as u64) as usize];
+                        let mut next = sums.clone();
+                        next.apply_from(&sums, &network, &mut board, &Change::of(&position, mv));
+                        position.play(mv);
+                        let expected =
+                            ThreatSums::new(&network, &threats::Board::from_position(&position));
+                        fresh += usize::from(next.mirrors != sums.mirrors);
+                        assert_eq!(next, expected, "{fen}: {mv}, now {}", position.to_fen());
+                        sums = next;
+                        moves += 1;
+                    }
+                }
+            }
+            assert!(
+                moves > 500 && fresh > 5,
+                "{moves} moves, {fresh} views changed"
+            );
+        }
+    }
+
+    #[test]
+    fn threat_inputs_add_their_columns() {
+        let base = synthetic_bytes(&KB4, 4, true, 8, 71);
+        let plain = Network::from_bytes(&base, "plain").unwrap();
+        // Zero threat weights: the evaluation of the network without them.
+        let zero = Network::from_bytes(&with_threat_columns(&base, |_, _| 0), "zero").unwrap();
+        // Small random ones, as a trained network has.
+        let random = Network::from_bytes(
+            &with_threat_columns(&base, |column, row| {
+                let mut rng = SplitMix64::new((column * HIDDEN + row) as u64);
+                rng.below(61) as i16 - 30
+            }),
+            "random",
+        )
+        .unwrap();
+        let mut changed = 0;
+        for position in random_positions(&[FENS, KING_FENS].concat(), 19, 2, 50) {
+            let (side, pieces) = (position.side_to_move(), position.occupied().count());
+            let expected = Accumulator::new(&plain, &position).evaluate(&plain, side, pieces);
+            let fen = position.to_fen();
+            assert_eq!(
+                Accumulator::new(&zero, &position).evaluate_position(&zero, &position),
+                expected,
+                "{fen}"
+            );
+            // Against the inputs summed afresh from the definition: every
+            // bucketed input and every threat and pair, in 32 bits, clamped.
+            let engine = Accumulator::new(&random, &position).evaluate_position(&random, &position);
+            let board = threats::Board::from_position(&position);
+            let mut reference = Accumulator::new(&random, &position);
+            for perspective in Color::ALL {
+                let mut sums = [0i32; HIDDEN];
+                for (sum, &bias) in sums.iter_mut().zip(&random.hidden_bias.0) {
+                    *sum = i32::from(bias);
+                }
+                let key = random.key(perspective, position.king(perspective));
+                let mut columns = Vec::new();
+                for square in position.occupied() {
+                    let piece = position.piece_at(square).unwrap();
+                    columns.push(input(perspective, piece, square, key));
+                }
+                let first = random.first_threat.unwrap();
+                board.threats(perspective, |i| columns.push(first + i));
+                board.pairs(perspective, |i| columns.push(first + threats::THREATS + i));
+                for column in columns {
+                    for (sum, &w) in sums.iter_mut().zip(&random.hidden_weights[column].0) {
+                        *sum += i32::from(w);
+                    }
+                }
+                reference.sides[perspective.index()] = Layer(sums.map(|s| s.clamp(0, QA) as i16));
+            }
+            assert_eq!(engine, reference.evaluate(&random, side, pieces), "{fen}");
+            changed += usize::from(engine != expected);
+        }
+        assert!(
+            changed > 50,
+            "the threat columns changed only {changed} evaluations"
+        );
+    }
+
+    #[test]
+    fn threat_inputs_see_each_side_alike() {
+        // A position and its colour-flipped twin, evaluated by a network with
+        // random threat weights: the same score for the side to move.
+        let base = synthetic_bytes(&KB4, 4, true, 8, 72);
+        let network = Network::from_bytes(
+            &with_threat_columns(&base, |column, row| {
+                ((column * 7 + row * 13) % 61) as i16 - 30
+            }),
+            "threats",
+        )
+        .unwrap();
+        for position in random_positions(&[FENS, KING_FENS].concat(), 20, 2, 40) {
+            let flipped = mirrored(&position);
+            assert_eq!(
+                Accumulator::new(&network, &position).evaluate_position(&network, &position),
+                Accumulator::new(&network, &flipped).evaluate_position(&network, &flipped),
+                "{}",
+                position.to_fen()
             );
         }
     }

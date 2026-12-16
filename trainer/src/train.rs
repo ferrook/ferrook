@@ -87,6 +87,7 @@
 //! checkpoint).
 
 mod netfile;
+mod threat_inputs;
 
 use std::process::ExitCode;
 
@@ -121,7 +122,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--threats] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -137,6 +138,9 @@ struct Options {
     /// Whether each stack's layers train as a part shared by every stack
     /// plus the stack's own (`--shared-stacks`), merged when saved.
     shared_stacks: bool,
+    /// Whether the network has the threat and pawn-pair inputs
+    /// (`--threats`; needs king buckets).
+    threats: bool,
     hidden: usize,
     superbatches: usize,
     wdl: f32,
@@ -160,6 +164,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         outputs: 1,
         stacks: None,
         shared_stacks: false,
+        threats: false,
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
@@ -174,6 +179,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     while let Some(arg) = args.next() {
         if arg == "--shared-stacks" {
             options.shared_stacks = true;
+            continue;
+        }
+        if arg == "--threats" {
+            options.threats = true;
             continue;
         }
         let value = args.next().ok_or(format!("{arg} needs a value"))?;
@@ -241,8 +250,31 @@ fn merge_shared(shared: &[f32], rows: usize, mut values: Vec<f32>) -> Vec<f32> {
     values
 }
 
+/// The hidden weights of a network with threat inputs, as the engine reads
+/// them: `weights` holds, column by column (`hidden` values an input), the
+/// bucketed columns, the factoriser's 768, then the threat and pair columns;
+/// each bucketed column gets its factoriser column added, and the
+/// factoriser's columns are dropped.
+pub(crate) fn merge_factoriser_columns(weights: &[f32], buckets: usize, hidden: usize) -> Vec<f32> {
+    let bucketed = 768 * buckets;
+    let column = |c: usize| &weights[c * hidden..(c + 1) * hidden];
+    let mut out = Vec::with_capacity(weights.len() - 768 * hidden);
+    for c in 0..bucketed {
+        let shared = column(bucketed + c % 768);
+        out.extend(column(c).iter().zip(shared).map(|(w, f)| w + f));
+    }
+    out.extend_from_slice(&weights[(bucketed + 768) * hidden..]);
+    out
+}
+
 fn train(options: &Options) -> Result<(), String> {
-    if options.layout == Layout::NONE {
+    if options.threats {
+        if options.layout == Layout::NONE {
+            return Err("--threats needs king buckets (--buckets kb4)".into());
+        }
+        let buckets = ChessBucketsMirrored::new(options.layout.squares);
+        run(options, threat_inputs::Threats::new(buckets))
+    } else if options.layout == Layout::NONE {
         run(options, Chess768)
     } else {
         run(options, ChessBucketsMirrored::new(options.layout.squares))
@@ -257,7 +289,19 @@ where
     let buckets = options.layout.buckets;
     let outputs = options.outputs;
     let factorised = buckets > 1;
-    let hidden_weights = if factorised {
+    // With threats the factoriser is an input set (see threat_inputs.rs),
+    // not a weight added in the graph.
+    let threats = options.threats;
+    let graph_factoriser = factorised && !threats;
+    let input_count = inputs.num_inputs();
+    let hidden_weights = if options.threats {
+        // The factoriser's 768 columns, after the bucketed ones, are added
+        // into each bucket's and dropped; the threat and pair columns stay.
+        // bullet keeps the weights column by column (one input's `hidden`
+        // values together).
+        SavedFormat::id("l0w")
+            .transform(move |_, weights| merge_factoriser_columns(&weights, buckets, hidden))
+    } else if graph_factoriser {
         // The engine sees plain bucketed weights: the factoriser is added
         // into every bucket's columns.
         SavedFormat::id("l0w").transform(move |store, weights| {
@@ -322,8 +366,14 @@ where
     // The hidden layer, with the factoriser when there are buckets.
     macro_rules! hidden_layer {
         ($builder:ident) => {{
-            let mut l0 = $builder.new_affine("l0", 768 * buckets, hidden);
-            if factorised {
+            let mut l0 = $builder.new_affine("l0", input_count, hidden);
+            if threats {
+                // bullet scales the first weights by the inputs' number:
+                // keep the scale of a network without threat inputs, so the
+                // bucketed columns start as there.
+                l0.init_with_effective_input_size(768 * buckets);
+            }
+            if graph_factoriser {
                 let shared =
                     $builder.new_weights("l0f", Shape::new(hidden, 768), InitSettings::Zeroed);
                 l0.weights = l0.weights + shared.repeat(buckets);
@@ -343,7 +393,9 @@ where
                     ..Default::default()
                 };
                 $trainer.optimiser.set_params_for_weight("l0w", clipped);
-                $trainer.optimiser.set_params_for_weight("l0f", clipped);
+                if graph_factoriser {
+                    $trainer.optimiser.set_params_for_weight("l0f", clipped);
+                }
             }
             if options.shared_stacks {
                 // Each part within ±0.99, so that their sum, saved as int8
@@ -450,9 +502,9 @@ where
                 .save_format(&save)
                 .loss_fn(|output, target| output.sigmoid().squared_error(target))
                 .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
-                    let mut l0 = builder.new_affine("l0", 768 * buckets, hidden);
+                    let mut l0 = builder.new_affine("l0", input_count, hidden);
                     l0.init_with_effective_input_size(32);
-                    if factorised {
+                    if graph_factoriser {
                         let shared = builder.new_weights(
                             "l0f",
                             Shape::new(hidden, 768),
@@ -547,6 +599,7 @@ fn pack_final(options: &Options) -> Result<(), String> {
         options.hidden,
         options.outputs,
         options.stacks,
+        options.threats,
         &bytes,
     )?;
     let packed = format!("{last}/{}.nnue", options.id);
@@ -579,7 +632,34 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_shared;
+    use super::{merge_factoriser_columns, merge_shared};
+
+    #[test]
+    fn factoriser_columns_reach_every_bucket() {
+        // Two buckets, two hidden values an input: column c holds 1000c and
+        // 1000c + 1; then the factoriser's 768 columns, then three threat
+        // columns.
+        let (buckets, hidden) = (2, 2);
+        let columns = 768 * buckets + 768 + 3;
+        let weights: Vec<f32> = (0..columns)
+            .flat_map(|c| [1000.0 * c as f32, 1000.0 * c as f32 + 1.0])
+            .collect();
+        let merged = merge_factoriser_columns(&weights, buckets, hidden);
+        assert_eq!(merged.len(), (768 * buckets + 3) * hidden);
+        for c in 0..768 * buckets {
+            let factoriser = 768 * buckets + c % 768;
+            let want = 1000.0 * (c + factoriser) as f32;
+            assert_eq!(merged[c * hidden], want, "column {c}");
+            assert_eq!(merged[c * hidden + 1], want + 2.0, "column {c}");
+        }
+        // The threat columns, unchanged, after the bucketed ones.
+        let first = 768 * buckets + 768;
+        assert_eq!(merged[768 * buckets * hidden], 1000.0 * first as f32);
+        assert_eq!(
+            merged[merged.len() - 1],
+            1000.0 * (columns - 1) as f32 + 1.0
+        );
+    }
 
     #[test]
     fn shared_parts_reach_every_stack() {

@@ -23,6 +23,10 @@
 //! | 50–51 | SCALE |
 //! | 52–63 | reserved, 0 |
 
+/// The threat and pawn-pair inputs' columns, after the bucketed ones, in a
+/// network that has them (`train --threats`; header byte 41 set).
+pub const THREAT_COLUMNS: usize = ferrook_core::threats::THREATS + ferrook_core::threats::PAIRS;
+
 /// The format version this trainer writes for networks with one output
 /// layer per output bucket.
 pub const VERSION: u16 = 1;
@@ -95,8 +99,10 @@ impl Layout {
         hidden: usize,
         outputs: usize,
         stacks: Option<(usize, usize)>,
+        threats: bool,
     ) -> usize {
-        let accumulator = 2 * (768 * self.buckets * hidden + hidden);
+        let columns = 768 * self.buckets + if threats { THREAT_COLUMNS } else { 0 };
+        let accumulator = 2 * (columns * hidden + hidden);
         let rest = match stacks {
             None => 2 * outputs * (2 * hidden + 1),
             Some((first, second)) => {
@@ -114,6 +120,7 @@ impl Layout {
         hidden: usize,
         outputs: usize,
         stacks: Option<(usize, usize)>,
+        threats: bool,
     ) -> [u8; HEADER] {
         let mut header = [0u8; HEADER];
         header[0..4].copy_from_slice(b"FRKN");
@@ -132,6 +139,7 @@ impl Layout {
             *slot = bucket as u8;
         }
         header[40] = u8::from(self.mirrored);
+        header[41] = u8::from(threats);
         header[42..44].copy_from_slice(&(hidden as u16).to_le_bytes());
         header[44..46].copy_from_slice(&(outputs as u16).to_le_bytes());
         header[46..48].copy_from_slice(&(QA as u16).to_le_bytes());
@@ -160,9 +168,10 @@ pub fn pack(
     hidden: usize,
     outputs: usize,
     stacks: Option<(usize, usize)>,
+    threats: bool,
     weights: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let length = layout.weights_length(hidden, outputs, stacks);
+    let length = layout.weights_length(hidden, outputs, stacks, threats);
     if weights.len() != length {
         return Err(format!(
             "weights of {} bytes, but the {} layout with {hidden} hidden and {outputs} outputs needs {length}",
@@ -170,7 +179,7 @@ pub fn pack(
             layout.name
         ));
     }
-    let mut file = layout.header(hidden, outputs, stacks).to_vec();
+    let mut file = layout.header(hidden, outputs, stacks, threats).to_vec();
     file.extend_from_slice(weights);
     Ok(file)
 }
@@ -192,7 +201,7 @@ mod tests {
 
     #[test]
     fn the_header_holds_every_field() {
-        let header = Layout::KB4.header(512, 8, None);
+        let header = Layout::KB4.header(512, 8, None, false);
         assert_eq!(&header[0..4], b"FRKN");
         assert_eq!(u16::from_le_bytes([header[4], header[5]]), VERSION);
         assert_eq!(u16::from_le_bytes([header[6], header[7]]), 4);
@@ -211,16 +220,19 @@ mod tests {
     #[test]
     fn packing_checks_the_length() {
         // The 0.1 networks: 768 x 512, 789,568 bytes with bullet's padding.
-        assert_eq!(Layout::NONE.weights_length(512, 1, None), 789_568);
-        let weights = vec![0u8; Layout::NONE.weights_length(512, 1, None)];
-        let file = pack(&Layout::NONE, 512, 1, None, &weights).unwrap();
+        assert_eq!(Layout::NONE.weights_length(512, 1, None, false), 789_568);
+        let weights = vec![0u8; Layout::NONE.weights_length(512, 1, None, false)];
+        let file = pack(&Layout::NONE, 512, 1, None, false, &weights).unwrap();
         assert_eq!(file.len(), HEADER + weights.len());
-        assert!(pack(&Layout::KB4, 512, 1, None, &weights).is_err());
-        assert!(pack(&Layout::NONE, 512, 8, None, &weights).is_err());
+        assert!(pack(&Layout::KB4, 512, 1, None, false, &weights).is_err());
+        assert!(pack(&Layout::NONE, 512, 8, None, false, &weights).is_err());
         // fast-kb4-001: four buckets, one output, 3,148,928 bytes packed.
-        assert_eq!(HEADER + Layout::KB4.weights_length(512, 1, None), 3_148_928);
+        assert_eq!(
+            HEADER + Layout::KB4.weights_length(512, 1, None, false),
+            3_148_928
+        );
         // A stacks header: format 2 and the two widths.
-        let stacked = Layout::KB4.header(512, 8, Some((16, 32)));
+        let stacked = Layout::KB4.header(512, 8, Some((16, 32)), false);
         assert_eq!(u16::from_le_bytes([stacked[4], stacked[5]]), VERSION_STACKS);
         assert_eq!(&stacked[52..56], &[16, 0, 32, 0]);
         assert_eq!(parse_stacks("16x32"), Ok((16, 32)));

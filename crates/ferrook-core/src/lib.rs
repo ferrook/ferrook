@@ -43,6 +43,7 @@ pub mod rng;
 mod sliders;
 mod square;
 pub mod syzygy;
+pub mod threats;
 mod unmake;
 mod zobrist;
 

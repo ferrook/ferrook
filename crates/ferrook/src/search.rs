@@ -78,10 +78,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
+use ferrook_core::threats;
 use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, is_insufficient_material};
-use crate::nnue::{self, Accumulator, Cache, Change, Network};
+use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
 use crate::see::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits};
@@ -154,6 +155,9 @@ pub struct Search<'a> {
     /// evaluation brings the accumulators up to date from the last valid
     /// one (see [`Search::evaluate`]).
     accumulators: Box<[Accumulator]>,
+    /// Per ply likewise, in a network with threat inputs, their sums (see
+    /// [`ThreatSums`]); empty for any other network.
+    threat_sums: Box<[ThreatSums]>,
     changes: Box<[Change; MAX_PLY + 1]>,
     computed: [bool; MAX_PLY + 1],
     /// The sums kept for each king bucket, for this thread's refreshes.
@@ -228,6 +232,30 @@ impl Histories {
     }
 }
 
+#[cfg(test)]
+impl Search<'_> {
+    /// This search with `network` in place of the current one: for tests,
+    /// which must not change the network other tests' searches take.
+    fn with_network(mut self, network: Arc<Network>, root: &Position) -> Self {
+        self.accumulators = vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice();
+        self.threat_sums = threat_sums(&network, root);
+        self.cache = Cache::new(&network);
+        self.network = network;
+        self
+    }
+}
+
+/// The search's per-ply threat sums, all the root's to begin with, in a
+/// network with threat inputs; none for any other.
+fn threat_sums(network: &Network, root: &Position) -> Box<[ThreatSums]> {
+    if network.has_threats() {
+        let root = ThreatSums::new(network, &threats::Board::from_position(root));
+        vec![root; MAX_PLY + 1].into_boxed_slice()
+    } else {
+        Box::new([])
+    }
+}
+
 impl<'a> Search<'a> {
     /// A search of `root` within `limits`, whose clock started at `start`,
     /// that learns into `table` and `histories`. `history` holds the keys of
@@ -291,6 +319,7 @@ impl<'a> Search<'a> {
             excluded: [None; MAX_PLY],
             played: [None; MAX_PLY],
             accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
+            threat_sums: threat_sums(&network, root),
             changes: Box::new([Change::NONE; MAX_PLY + 1]),
             computed: std::array::from_fn(|ply| ply == 0),
             cache: Cache::new(&network),
@@ -1061,6 +1090,23 @@ impl<'a> Search<'a> {
         while !self.computed[valid] {
             valid -= 1;
         }
+        if valid < ply && !self.threat_sums.is_empty() {
+            // The board at `valid`, the one at `ply` with the later moves
+            // taken back, played forward again ply by ply.
+            let mut board = threats::Board::from_position(position);
+            for change in self.changes[valid + 1..=ply].iter().rev() {
+                change.undo_board(&mut board);
+            }
+            for next in valid + 1..=ply {
+                let (before, after) = self.threat_sums.split_at_mut(next);
+                after[0].apply_from(
+                    &before[next - 1],
+                    &self.network,
+                    &mut board,
+                    &self.changes[next],
+                );
+            }
+        }
         for next in valid + 1..=ply {
             let (before, after) = self.accumulators.split_at_mut(next);
             let refresh =
@@ -1081,13 +1127,22 @@ impl<'a> Search<'a> {
             }
             self.computed[next] = true;
         }
-        self.accumulators[ply]
-            .evaluate(
-                &self.network,
-                position.side_to_move(),
-                position.occupied().count(),
-            )
-            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+        let (side, pieces) = (position.side_to_move(), position.occupied().count());
+        let accumulator = &self.accumulators[ply];
+        let score = match self.threat_sums.get(ply) {
+            Some(sums) => {
+                #[cfg(test)]
+                assert_eq!(
+                    *sums,
+                    ThreatSums::new(&self.network, &threats::Board::from_position(position)),
+                    "threat sums at ply {ply}: {}",
+                    position.to_fen()
+                );
+                accumulator.evaluate_with(&self.network, sums, side, pieces)
+            }
+            None => accumulator.evaluate(&self.network, side, pieces),
+        };
+        score.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
     /// Notes that the position at `ply` arises from the one before it by
@@ -1576,6 +1631,45 @@ mod tests {
             false,
         )
         .run(&position)
+    }
+
+    #[test]
+    fn threat_sums_stay_right_through_a_search() {
+        // Searches with a network that has threat inputs: in tests, every
+        // evaluation checks its threat sums, brought up to date from the
+        // last valid ply, against sums taken afresh (see
+        // `Search::evaluate`). Castling, captures, en passant, promotions,
+        // null moves and kings crossing the middle all occur.
+        let network = Arc::new(nnue::test_network_with_threats(81));
+        let depth = if cfg!(debug_assertions) { 4 } else { 7 };
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "4k3/1P6/8/2pP4/8/8/6p1/4K3 w - c6 0 1",
+        ] {
+            let position = Position::from_fen(fen).unwrap();
+            let table = TranspositionTable::new(4);
+            let stop = AtomicBool::new(false);
+            let limits = Limits {
+                depth: Some(depth),
+                ..Limits::default()
+            };
+            let outcome = Search::new(
+                &table,
+                &mut Histories::new(),
+                &stop,
+                &limits,
+                &position,
+                &[],
+                Instant::now(),
+                false,
+            )
+            .with_network(Arc::clone(&network), &position)
+            .run(&position);
+            assert!(outcome.best_move.is_some(), "{fen}");
+        }
     }
 
     #[test]
