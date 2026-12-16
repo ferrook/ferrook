@@ -984,19 +984,20 @@ impl<'a> Search<'a> {
             alpha = alpha.max(stand_pat);
             best_score = stand_pat;
         }
-        let all = position.legal_moves();
-        if all.is_empty() {
+        // In check every evasion; otherwise only the captures and the pushes
+        // to a queen, generated alone, and whether there is any other move
+        // only when there are none of those (a stalemate).
+        let mut moves = if in_check {
+            position.legal_moves()
+        } else {
+            position.legal_captures()
+        };
+        if moves.is_empty() && (in_check || !position.has_legal_move()) {
             return if in_check { -MATE + ply as Score } else { DRAW };
         }
         if fifty_moves {
             // In check, and not mated.
             return DRAW;
-        }
-        let mut moves = MoveList::new();
-        for &mv in &all {
-            if in_check || mv.is_capture() || mv.promotion() == Some(PieceKind::Queen) {
-                moves.push(mv);
-            }
         }
         let mut scores = order(position, &moves, None, [None; 2], |_| 0);
         for i in 0..moves.len() {

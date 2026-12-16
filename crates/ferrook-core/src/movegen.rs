@@ -29,6 +29,102 @@ use crate::square::Square;
 impl Position {
     /// All legal moves, in no particular order.
     pub fn legal_moves(&self) -> MoveList {
+        self.generate::<false>()
+    }
+
+    /// The legal moves that capture (en passant included) and the pushes
+    /// that promote to a queen: the moves of [`Position::legal_moves`] for
+    /// which `is_capture()` holds or `promotion()` is a queen, in the same
+    /// order, generated without the others.
+    pub fn legal_captures(&self) -> MoveList {
+        self.generate::<true>()
+    }
+
+    /// Whether the side to move has a legal move, as `!legal_moves().is_empty()`
+    /// says, found without generating them all: it stops at the first.
+    pub fn has_legal_move(&self) -> bool {
+        let us = self.side_to_move();
+        let them = !us;
+        let own = self.by_color(us);
+        let enemy = self.by_color(them);
+        let occupied = own | enemy;
+        let king = self.king(us);
+        let king_lifted = occupied.without(king);
+        if (attacks::king_attacks(king) & !own)
+            .into_iter()
+            .any(|to| !self.is_attacked(to, them, king_lifted))
+        {
+            return true;
+        }
+        let checkers = self.checkers();
+        if checkers.more_than_one() {
+            return false;
+        }
+        let targets = !own
+            & match checkers.first() {
+                Some(checker) => attacks::between(king, checker).with(checker),
+                None => Bitboard::FULL,
+            };
+        let pinned = self.pinned(us, king, occupied);
+        let pin_line = |from: Square| {
+            if pinned.contains(from) {
+                attacks::line(king, from)
+            } else {
+                Bitboard::FULL
+            }
+        };
+        let queens = self.pieces(us, PieceKind::Queen);
+        let moves = |pieces: Bitboard, reach: &dyn Fn(Square) -> Bitboard| {
+            pieces
+                .into_iter()
+                .any(|from| (reach(from) & targets & pin_line(from)).any())
+        };
+        if moves(
+            self.pieces(us, PieceKind::Knight) & !pinned,
+            &attacks::knight_attacks,
+        ) || moves(self.pieces(us, PieceKind::Bishop) | queens, &|from| {
+            attacks::bishop_attacks(from, occupied)
+        }) || moves(self.pieces(us, PieceKind::Rook) | queens, &|from| {
+            attacks::rook_attacks(from, occupied)
+        }) {
+            return true;
+        }
+        for from in self.pieces(us, PieceKind::Pawn) {
+            let allowed = targets & pin_line(from);
+            let one = step_forward(from, us);
+            if !occupied.contains(one) {
+                if allowed.contains(one) {
+                    return true;
+                }
+                if from.relative_to(us).rank() == 1 {
+                    let two = step_forward(one, us);
+                    if !occupied.contains(two) && allowed.contains(two) {
+                        return true;
+                    }
+                }
+            }
+            if (attacks::pawn_attacks(us, from) & enemy & allowed).any() {
+                return true;
+            }
+        }
+        if self
+            .en_passant()
+            .is_some_and(|target| self.en_passant_capturers(target).any())
+        {
+            return true;
+        }
+        let mut castling = MoveList::new();
+        if checkers.is_empty() {
+            self.castling_moves(&mut castling, occupied);
+        }
+        !castling.is_empty()
+    }
+
+    /// The legal moves, or with `CAPTURES` only those of
+    /// [`Position::legal_captures`], in one order: the king's, then the
+    /// knights', bishops' and queens' diagonal, rooks' and queens' straight,
+    /// the pawns', en passant, castling.
+    fn generate<const CAPTURES: bool>(&self) -> MoveList {
         let mut moves = MoveList::new();
         let us = self.side_to_move();
         let them = !us;
@@ -36,9 +132,12 @@ impl Position {
         let enemy = self.by_color(them);
         let occupied = own | enemy;
         let king = self.king(us);
+        // Where captures may land: only on enemy pieces when they alone
+        // are wanted.
+        let landing = if CAPTURES { enemy } else { !own };
 
         let king_lifted = occupied.without(king);
-        for to in attacks::king_attacks(king) & !own {
+        for to in attacks::king_attacks(king) & landing {
             if !self.is_attacked(to, them, king_lifted) {
                 moves.push(Move::new(king, to, capture_flag(enemy, to)));
             }
@@ -68,24 +167,27 @@ impl Position {
             push_moves(
                 &mut moves,
                 from,
-                attacks::knight_attacks(from) & targets,
+                attacks::knight_attacks(from) & targets & landing,
                 enemy,
             );
         }
         let queens = self.pieces(us, PieceKind::Queen);
         for from in self.pieces(us, PieceKind::Bishop) | queens {
-            let reach = attacks::bishop_attacks(from, occupied) & targets & pin_line(from);
+            let reach =
+                attacks::bishop_attacks(from, occupied) & targets & landing & pin_line(from);
             push_moves(&mut moves, from, reach, enemy);
         }
         for from in self.pieces(us, PieceKind::Rook) | queens {
-            let reach = attacks::rook_attacks(from, occupied) & targets & pin_line(from);
+            let reach = attacks::rook_attacks(from, occupied) & targets & landing & pin_line(from);
             push_moves(&mut moves, from, reach, enemy);
         }
+        // A pawn's push lands on an empty square, so pawns take the targets
+        // without `landing`; with CAPTURES only a push to a queen stays.
         for from in self.pieces(us, PieceKind::Pawn) {
-            self.pawn_moves(&mut moves, from, targets & pin_line(from), occupied);
+            self.pawn_moves::<CAPTURES>(&mut moves, from, targets & pin_line(from), occupied);
         }
         self.en_passant_moves(&mut moves);
-        if checkers.is_empty() {
+        if !CAPTURES && checkers.is_empty() {
             self.castling_moves(&mut moves, occupied);
         }
         moves
@@ -124,8 +226,8 @@ impl Position {
     }
 
     /// The pushes and captures of the pawn on `from`, which may only land in
-    /// `allowed`.
-    fn pawn_moves(
+    /// `allowed`; with `CAPTURES`, its captures and a push to a queen only.
+    fn pawn_moves<const CAPTURES: bool>(
         &self,
         moves: &mut MoveList,
         from: Square,
@@ -136,9 +238,14 @@ impl Position {
         let one = step_forward(from, us);
         if !occupied.contains(one) {
             if allowed.contains(one) {
-                push_pawn_move(moves, from, one, false);
+                if !CAPTURES {
+                    push_pawn_move(moves, from, one, false);
+                } else if one.rank() == 0 || one.rank() == 7 {
+                    let flag = Move::promotion_flag(PieceKind::Queen, false);
+                    moves.push(Move::new(from, one, flag));
+                }
             }
-            if from.relative_to(us).rank() == 1 {
+            if !CAPTURES && from.relative_to(us).rank() == 1 {
                 let two = step_forward(one, us);
                 if !occupied.contains(two) && allowed.contains(two) {
                     moves.push(Move::new(from, two, Move::DOUBLE_PUSH));
@@ -258,6 +365,79 @@ mod tests {
         let mut moves: Vec<String> = position.legal_moves().iter().map(Move::to_string).collect();
         moves.sort();
         moves
+    }
+
+    /// Positions with every kind of move: the CPW perft positions (castling,
+    /// en passant, promotions, pins, checks), stalemates and mates, and
+    /// random games from them.
+    fn rich_positions() -> Vec<Position> {
+        let fens = [
+            crate::STARTPOS_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+            "r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10",
+            "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+            "k7/1R6/1K6/8/8/8/8/8 b - - 0 1",
+            "6rk/6pp/8/8/8/8/8/R5K1 b - - 0 1",
+            "8/8/8/8/8/5k2/4p3/4K3 w - - 0 1",
+            "8/P7/8/8/8/2k5/7p/K7 w - - 0 1",
+            "4k3/8/8/2pP4/8/8/8/4K3 w - c6 0 2",
+        ];
+        let mut rng = crate::rng::SplitMix64::new(11);
+        let mut positions = Vec::new();
+        for fen in fens {
+            let start = Position::from_fen(fen).unwrap();
+            for _ in 0..if cfg!(miri) { 2 } else { 60 } {
+                let mut position = start.clone();
+                for _ in 0..if cfg!(miri) { 6 } else { 80 } {
+                    positions.push(position.clone());
+                    let moves = position.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    position.play(moves[rng.below(moves.len() as u64) as usize]);
+                }
+            }
+        }
+        positions
+    }
+
+    #[test]
+    fn captures_are_the_legal_moves_that_capture_in_their_order() {
+        let mut queen_pushes = 0;
+        for position in rich_positions() {
+            let all = position.legal_moves();
+            let expected: Vec<Move> = all
+                .iter()
+                .copied()
+                .filter(|mv| mv.is_capture() || mv.promotion() == Some(PieceKind::Queen))
+                .collect();
+            let captures = position.legal_captures();
+            assert_eq!(
+                captures.iter().copied().collect::<Vec<_>>(),
+                expected,
+                "{}",
+                position.to_fen()
+            );
+            queen_pushes += expected.iter().filter(|mv| !mv.is_capture()).count();
+        }
+        assert!(queen_pushes > 0, "no push to a queen was seen");
+    }
+
+    #[test]
+    fn a_legal_move_is_found_where_there_is_one() {
+        let (mut none, mut some) = (0, 0);
+        for position in rich_positions() {
+            let expected = !position.legal_moves().is_empty();
+            assert_eq!(position.has_legal_move(), expected, "{}", position.to_fen());
+            if expected { some += 1 } else { none += 1 }
+        }
+        assert!(
+            none >= 4 && some > 100,
+            "{none} without a move, {some} with"
+        );
     }
 
     #[test]
