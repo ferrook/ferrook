@@ -24,8 +24,12 @@
 //! | 52–63 | reserved, 0 |
 
 /// The threat and pawn-pair inputs' columns, after the bucketed ones, in a
-/// network that has them (`train --threats`; header byte 41 set).
+/// network that has them (`train --threats`; header byte 41 is
+/// [`THREATS_INT8`]): int8, one byte a weight.
 pub const THREAT_COLUMNS: usize = ferrook_core::threats::THREATS + ferrook_core::threats::PAIRS;
+
+/// Header byte 41 of a network with threat inputs whose columns are int8.
+pub const THREATS_INT8: u8 = 2;
 
 /// The format version this trainer writes for networks with one output
 /// layer per output bucket.
@@ -101,8 +105,8 @@ impl Layout {
         stacks: Option<(usize, usize)>,
         threats: bool,
     ) -> usize {
-        let columns = 768 * self.buckets + if threats { THREAT_COLUMNS } else { 0 };
-        let accumulator = 2 * (columns * hidden + hidden);
+        let threat_bytes = if threats { THREAT_COLUMNS * hidden } else { 0 };
+        let accumulator = 2 * (768 * self.buckets * hidden + hidden) + threat_bytes;
         let rest = match stacks {
             None => 2 * outputs * (2 * hidden + 1),
             Some((first, second)) => {
@@ -139,7 +143,7 @@ impl Layout {
             *slot = bucket as u8;
         }
         header[40] = u8::from(self.mirrored);
-        header[41] = u8::from(threats);
+        header[41] = if threats { THREATS_INT8 } else { 0 };
         header[42..44].copy_from_slice(&(hidden as u16).to_le_bytes());
         header[44..46].copy_from_slice(&(outputs as u16).to_le_bytes());
         header[46..48].copy_from_slice(&(QA as u16).to_le_bytes());
@@ -187,6 +191,18 @@ pub fn pack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn threat_weights_take_one_byte_each() {
+        // 4 buckets, 512 wide, 8 output buckets: two bytes for each bucketed
+        // weight and bias and each output value, one for each threat weight;
+        // the header marks the int8 threat columns.
+        let length = Layout::KB4.weights_length(512, 8, None, true);
+        let bytes = 2 * (3072 * 512 + 512) + THREAT_COLUMNS * 512 + 2 * 8 * (2 * 512 + 1);
+        assert_eq!(length, bytes.next_multiple_of(64));
+        assert_eq!(Layout::KB4.header(512, 8, None, true)[41], THREATS_INT8);
+        assert_eq!(Layout::KB4.header(512, 8, None, false)[41], 0);
+    }
 
     #[test]
     fn the_layouts_are_consistent() {
