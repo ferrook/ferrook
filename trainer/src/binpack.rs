@@ -54,10 +54,14 @@ use std::time::Instant;
 
 use bulletformat::{BulletFormat, ChessBoard};
 use ferrook_core::rng::SplitMix64;
-use sfbinpack::chess::{color::Color, r#move::MoveType, piecetype::PieceType};
+use sfbinpack::chess::{color::Color, piecetype::PieceType};
 use sfbinpack::{ChunkReader, TrainingDataEntry};
 
+mod board;
+mod filter;
 mod symmetry;
+
+use filter::{DECISIVE, Verdict, verdict};
 
 const USAGE: &str = "usage: binpack (--out <file> | --stats) [--sample <fraction>] [--max <n>] [--threads <n>] [--seed <n>] [--clamp] [--augment] <binpack>...";
 
@@ -124,42 +128,6 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("--sample must lie in (0, 1]".into());
     }
     Ok(options)
-}
-
-/// The score beyond which the filter drops a position, and to which
-/// `--clamp` clamps it instead.
-const DECISIVE: i16 = 3_000;
-
-/// The filter's verdict on a position, as `train --binpack` chooses: one
-/// reason for each dropped position, the score's last, so that `Decisive`
-/// counts only positions dropped for their score alone.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    Kept,
-    /// Before ply 16.
-    Early,
-    /// The side to move is in check.
-    Check,
-    /// Played on with a capture, a promotion, castling or en passant.
-    Noisy,
-    /// Scored beyond 3,000 centipawns.
-    Decisive,
-}
-
-fn verdict(entry: &TrainingDataEntry) -> Verdict {
-    if entry.ply < 16 {
-        Verdict::Early
-    } else if entry.pos.is_checked(entry.pos.side_to_move()) {
-        Verdict::Check
-    } else if entry.mv.mtype() != MoveType::Normal
-        || entry.pos.piece_at(entry.mv.to()).piece_type() != PieceType::None
-    {
-        Verdict::Noisy
-    } else if entry.score.unsigned_abs() > DECISIVE.unsigned_abs() {
-        Verdict::Decisive
-    } else {
-        Verdict::Kept
-    }
 }
 
 /// Counts for `--stats`.
@@ -241,38 +209,37 @@ impl Stats {
     }
 }
 
-/// The entry as bullet's record, its score clamped to ±3,000 (which changes
-/// only the positions `--clamp` keeps). The binpack's score and result are
-/// from the side to move's point of view; `ChessBoard::from_raw` takes them
-/// from White's. Converted as bullet_lib's binpack loader converts entries
-/// (bullet, MIT licence, by Jamie Whiting), with the clamp and the board's
-/// symmetry added.
+/// The entry as bullet's record, made as `convert` makes its records
+/// (`board::record`), its score clamped to ±3,000 (which changes only the
+/// positions `--clamp` keeps). A binpack gives the score and the result (1,
+/// 0 or -1) for the side to move, the record takes them for White.
 fn to_chess_board(entry: &TrainingDataEntry, transform: u8) -> ChessBoard {
-    let pos = &entry.pos;
-    let kind = |pt| {
-        pos.pieces_bb_color(Color::White, pt).bits() | pos.pieces_bb_color(Color::Black, pt).bits()
+    let position = &entry.pos;
+    let colours = [Color::White, Color::Black].map(|colour| position.pieces_bb(colour).bits());
+    let kinds = [
+        PieceType::Pawn,
+        PieceType::Knight,
+        PieceType::Bishop,
+        PieceType::Rook,
+        PieceType::Queen,
+        PieceType::King,
+    ]
+    .map(|kind| position.pieces_bb_type(kind).bits());
+    let side = usize::from(position.side_to_move().ordinal());
+    let score = entry.score.clamp(-DECISIVE, DECISIVE);
+    let (white_score, white_points) = if side == 0 {
+        (score, entry.result)
+    } else {
+        (-score, -entry.result)
     };
-    let mut bitboards = [
-        pos.pieces_bb(Color::White).bits(),
-        pos.pieces_bb(Color::Black).bits(),
-        kind(PieceType::Pawn),
-        kind(PieceType::Knight),
-        kind(PieceType::Bishop),
-        kind(PieceType::Rook),
-        kind(PieceType::Queen),
-        kind(PieceType::King),
-    ];
-    for bits in &mut bitboards {
-        *bits = symmetry::bitboard(*bits, transform);
-    }
-    let side = usize::from(pos.side_to_move().ordinal());
-    let mut score = entry.score.clamp(-DECISIVE, DECISIVE);
-    let mut result = f32::from(1 + entry.result) / 2.0;
-    if side == 1 {
-        score = -score;
-        result = 1.0 - result;
-    }
-    ChessBoard::from_raw(bitboards, side, score, result).expect("a binpack position converts")
+    board::record(
+        colours,
+        kinds,
+        side,
+        white_score,
+        f32::from(white_points + 1) / 2.0,
+        transform,
+    )
 }
 
 /// What one decoding thread produced: kept positions by chunk index, the
@@ -460,5 +427,75 @@ fn main() -> ExitCode {
             eprintln!("binpack failed: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrook_core::{Color as Side, PieceKind, Position};
+
+    /// The record `convert` makes of `position`, with White's score and result.
+    fn as_game_record(position: &Position, score: i16, result: f32, transform: u8) -> ChessBoard {
+        let mut kinds = [0u64; 6];
+        for kind in PieceKind::ALL {
+            kinds[kind.index()] = position.by_kind(kind).0;
+        }
+        let colours = [
+            position.by_color(Side::White).0,
+            position.by_color(Side::Black).0,
+        ];
+        board::record(
+            colours,
+            kinds,
+            position.side_to_move().index(),
+            score,
+            result,
+            transform,
+        )
+    }
+
+    #[test]
+    fn binpack_entries_convert_as_game_records_do() {
+        // Positions of random games, given as binpack entries scored and
+        // decided for the side to move, become the records `convert` makes
+        // of them scored and decided for White, under every symmetry.
+        let mut rng = SplitMix64::new(7);
+        let mut checked = 0;
+        for _ in 0..40 {
+            let mut position = Position::startpos();
+            for _ in 0..80 {
+                let moves = position.legal_moves();
+                if moves.is_empty() {
+                    break;
+                }
+                position.play(moves[rng.below(moves.len() as u64) as usize]);
+                let score = rng.below(8_001) as i16 - 4_000;
+                let result = rng.below(3) as i16 - 1;
+                let pos =
+                    sfbinpack::chess::position::Position::from_fen(&position.to_fen()).unwrap();
+                let entry = TrainingDataEntry {
+                    pos,
+                    mv: Default::default(),
+                    score,
+                    ply: 20,
+                    result,
+                };
+                let clamped = score.clamp(-DECISIVE, DECISIVE);
+                let (white_score, white_result) = match position.side_to_move() {
+                    Side::White => (clamped, f32::from(1 + result) / 2.0),
+                    Side::Black => (-clamped, f32::from(1 - result) / 2.0),
+                };
+                for transform in 0..8 {
+                    let record = to_chess_board(&entry, transform);
+                    assert_eq!(
+                        record,
+                        as_game_record(&position, white_score, white_result, transform)
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked > 20_000, "{checked} records");
     }
 }

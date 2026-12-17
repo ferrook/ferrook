@@ -37,6 +37,7 @@ use ferrook_core::record::{GameRecord, GameResult};
 use ferrook_core::rng::SplitMix64;
 use ferrook_core::{Color, PieceKind, Position};
 
+mod board;
 mod symmetry;
 
 const USAGE: &str =
@@ -102,18 +103,16 @@ fn to_chess_board(
     white_result: f32,
     transform: u8,
 ) -> ChessBoard {
-    let mut bitboards = [0u64; 8];
-    bitboards[0] = position.by_color(Color::White).0;
-    bitboards[1] = position.by_color(Color::Black).0;
+    let mut kinds = [0u64; 6];
     for kind in PieceKind::ALL {
-        bitboards[2 + kind.index()] = position.by_kind(kind).0;
+        kinds[kind.index()] = position.by_kind(kind).0;
     }
-    for bits in &mut bitboards {
-        *bits = symmetry::bitboard(*bits, transform);
-    }
+    let colours = [
+        position.by_color(Color::White).0,
+        position.by_color(Color::Black).0,
+    ];
     let side = position.side_to_move().index();
-    ChessBoard::from_raw(bitboards, side, white_score, white_result)
-        .expect("a legal position converts")
+    board::record(colours, kinds, side, white_score, white_result, transform)
 }
 
 fn convert(options: &Options) -> std::io::Result<()> {

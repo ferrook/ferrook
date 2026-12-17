@@ -86,6 +86,7 @@
 //! that names the layout (`netfile.rs`; `pack` does it for any other
 //! checkpoint).
 
+mod filter;
 mod netfile;
 mod threat_inputs;
 
@@ -229,20 +230,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-/// Which binpack positions to train on: from ply 16 on, not in check, with
-/// a score within 3,000 centipawns, and played on with a quiet move that is
-/// neither a capture, a promotion nor castling: the conditions of the filter
-/// in bullet's `examples/simple.rs` (MIT licence, by Jamie Whiting), with a
-/// bound of 3,000 centipawns. Ferrook's own data passes through the same
-/// rules in `convert`, apart from the first plies, which its random openings
-/// already skip.
+/// Which binpack positions to train on: those `binpack` keeps (see
+/// `filter.rs`).
 fn binpack_filter(entry: &loader::sfbinpack::TrainingDataEntry) -> bool {
-    use loader::sfbinpack::{MoveType, PieceType};
-    entry.ply >= 16
-        && !entry.pos.is_checked(entry.pos.side_to_move())
-        && entry.score.unsigned_abs() <= 3_000
-        && entry.mv.mtype() == MoveType::Normal
-        && entry.pos.piece_at(entry.mv.to()).piece_type() == PieceType::None
+    filter::verdict(entry) == filter::Verdict::Kept
 }
 
 /// `values` (bullet's weights or biases of every stack, column by column,
@@ -287,15 +278,16 @@ where
     let bucketed = 768 * buckets;
     let threat_columns = inputs.num_inputs() - bucketed;
     let hidden_weights = if factorised {
-        // The engine sees plain bucketed weights: the factoriser is added
-        // into every bucket's columns.
-        SavedFormat::id("l0w").transform(move |store, weights| {
-            let factoriser = store.get("l0f").values.f32().repeat(buckets);
+        // The engine sees plain bucketed weights: they are `buckets` blocks
+        // the size of the factoriser, each of which gets the factoriser added.
+        SavedFormat::id("l0w").transform(move |store, mut weights| {
+            let shared = store.get("l0f").values.f32();
+            for block in weights.chunks_mut(shared.len()) {
+                for (weight, add) in block.iter_mut().zip(shared.iter()) {
+                    *weight += add;
+                }
+            }
             weights
-                .into_iter()
-                .zip(factoriser)
-                .map(|(weight, shared)| weight + shared)
-                .collect()
         })
     } else {
         SavedFormat::id("l0w")
