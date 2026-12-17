@@ -47,6 +47,13 @@ use crate::simd;
 
 /// The width of each side's hidden layer.
 pub const HIDDEN: usize = 512;
+
+/// The hidden units of each side's layer that the threat and pawn-pair
+/// inputs feed, the first ones: all of them, or, in a network whose threats
+/// feed only part of the layer (`train --threat-width`, header bytes 56-57),
+/// that part. A network's threat block must have this engine's width.
+pub const THREAT_WIDTH: usize = HIDDEN;
+const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(64));
 /// The scale of the hidden layer's weights and biases.
 pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
@@ -123,7 +130,7 @@ pub struct Layer(pub [i16; HIDDEN]);
 /// A column of int8 hidden weights: a threat or pawn-pair input's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(align(64))]
-pub struct Layer8(pub [i8; HIDDEN]);
+pub struct Layer8(pub [i8; THREAT_WIDTH]);
 
 /// The weights of the network.
 pub struct Network {
@@ -293,6 +300,24 @@ impl Network {
                 "a hidden layer of {hidden}, where this engine has {HIDDEN}"
             ));
         }
+        // Bytes 56-57: the hidden units the threat inputs feed when they feed
+        // only the first ones (0 when they feed all, or there are none).
+        // Bytes 58-63 are unused.
+        let threat_width = usize::from(word(56));
+        let narrow = threat_inputs && THREAT_WIDTH < HIDDEN;
+        if threat_width != if narrow { THREAT_WIDTH } else { 0 } {
+            return Err(format!(
+                "threat inputs feeding {} units, where this engine's feed {THREAT_WIDTH}",
+                if threat_width == 0 {
+                    HIDDEN
+                } else {
+                    threat_width
+                }
+            ));
+        }
+        if bytes[58..HEADER].iter().any(|&byte| byte != 0) {
+            return Err("header bytes 58 to 63, which are unused, are not all zero".into());
+        }
         let outputs = usize::from(word(44));
         if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
             return Err(format!("{outputs} output buckets"));
@@ -305,7 +330,7 @@ impl Network {
         }
         let bucketed = 768 * bucket_count;
         let threat_bytes = if threat_inputs {
-            (threats::THREATS + threats::PAIRS) * HIDDEN
+            (threats::THREATS + threats::PAIRS) * THREAT_WIDTH
         } else {
             0
         };
@@ -348,7 +373,7 @@ impl Network {
         let hidden_weights: Box<[Layer]> = (0..bucketed).map(|_| layer()).collect();
         let hidden_bias = layer();
         let threat_weights: Box<[Layer8]> = threat_block
-            .as_chunks::<HIDDEN>()
+            .as_chunks::<THREAT_WIDTH>()
             .0
             .iter()
             .map(|column| Layer8(column.map(|byte| byte as i8)))
@@ -686,8 +711,9 @@ impl Accumulator {
     }
 
     /// [`Accumulator::evaluate`] with the threat and pawn-pair sums `sums`
-    /// added to each side's layer: in 32 bits, then clamped to [0, QA], as
-    /// both activations clamp there, so the clamp loses nothing.
+    /// added to the first [`THREAT_WIDTH`] units of each side's layer: in 32
+    /// bits, then clamped to [0, QA], as both activations clamp there, so
+    /// the clamp loses nothing.
     pub fn evaluate_with(
         &self,
         network: &Network,
@@ -696,12 +722,12 @@ impl Accumulator {
         pieces: u32,
     ) -> Score {
         let mut combined = Accumulator {
-            sides: [Layer([0; HIDDEN]); 2],
+            sides: self.sides,
             keys: self.keys,
         };
-        for ((out, own), threat) in combined.sides.iter_mut().zip(&self.sides).zip(&sums.sides) {
-            for ((out, &own), &threat) in out.0.iter_mut().zip(&own.0).zip(threat) {
-                *out = (i32::from(own) + threat).clamp(0, QA) as i16;
+        for (out, threat) in combined.sides.iter_mut().zip(&sums.sides) {
+            for (out, &threat) in out.0.iter_mut().zip(threat) {
+                *out = (i32::from(*out) + threat).clamp(0, QA) as i16;
             }
         }
         combined.evaluate(network, side, pieces)
@@ -781,12 +807,12 @@ impl Accumulator {
 #[derive(Clone, Debug)]
 pub struct ThreatSums {
     /// White's, then Black's.
-    sides: [[i32; HIDDEN]; 2],
+    sides: [[i32; THREAT_WIDTH]; 2],
     /// Which way each side saw the board (see [`threats::mirror_of`]).
     mirrors: [usize; 2],
     /// Room for each side's change over the move that led here, in 16 bits
     /// (see [`ThreatSums::apply_from`]); no part of the sums.
-    scratch: [[i16; HIDDEN]; 2],
+    scratch: [[i16; THREAT_WIDTH]; 2],
 }
 
 /// Sums are equal when they hold the same values for the same views; the
@@ -800,7 +826,7 @@ impl PartialEq for ThreatSums {
 impl Eq for ThreatSums {}
 
 /// Adds an int8 `column` to `sums`.
-fn add_column(sums: &mut [i32; HIDDEN], column: &Layer8) {
+fn add_column(sums: &mut [i32; THREAT_WIDTH], column: &Layer8) {
     for (sum, &weight) in sums.iter_mut().zip(&column.0) {
         *sum += i32::from(weight);
     }
@@ -810,9 +836,9 @@ impl ThreatSums {
     /// The sums for `board`, afresh.
     pub fn new(network: &Network, board: &threats::Board) -> ThreatSums {
         let mut sums = ThreatSums {
-            sides: [[0; HIDDEN]; 2],
+            sides: [[0; THREAT_WIDTH]; 2],
             mirrors: Color::ALL.map(|side| board.mirror(side)),
-            scratch: [[0; HIDDEN]; 2],
+            scratch: [[0; THREAT_WIDTH]; 2],
         };
         for side in Color::ALL {
             sums.sum(network, board, side);
@@ -824,7 +850,7 @@ impl ThreatSums {
     fn sum(&mut self, network: &Network, board: &threats::Board, side: Color) {
         let columns = &network.threat_weights;
         let sums = &mut self.sides[side.index()];
-        *sums = [0; HIDDEN];
+        *sums = [0; THREAT_WIDTH];
         board.threats(side, |input| add_column(sums, &columns[input]));
         board.pairs(side, |input| {
             add_column(sums, &columns[threats::THREATS + input])
@@ -932,7 +958,7 @@ const MOVE_COLUMNS: usize = 153;
 const _: () = assert!(MOVE_COLUMNS as i32 * 128 <= i16::MAX as i32);
 
 /// A column of zeros, which fills a partial batch of [`Change16`].
-static ZERO_COLUMN: Layer8 = Layer8([0; HIDDEN]);
+static ZERO_COLUMN: Layer8 = Layer8([0; THREAT_WIDTH]);
 
 /// One side's change of threat sums over a move, in 16 bits, wrapping (see
 /// [`ThreatSums::apply_from`]), summed into a borrowed array: its columns are
@@ -940,7 +966,7 @@ static ZERO_COLUMN: Layer8 = Layer8([0; HIDDEN]);
 /// each four summed in one pass, the first four written rather than added,
 /// so the array needs no clearing.
 struct Change16<'a, 'b> {
-    sums: &'b mut [i16; HIDDEN],
+    sums: &'b mut [i16; THREAT_WIDTH],
     /// Whether `sums` holds a change yet.
     started: bool,
     added: [&'a Layer8; 4],
@@ -952,7 +978,7 @@ struct Change16<'a, 'b> {
 }
 
 impl<'a, 'b> Change16<'a, 'b> {
-    fn new(sums: &'b mut [i16; HIDDEN]) -> Change16<'a, 'b> {
+    fn new(sums: &'b mut [i16; THREAT_WIDTH]) -> Change16<'a, 'b> {
         Change16 {
             sums,
             started: false,
@@ -1015,11 +1041,11 @@ impl<'a, 'b> Change16<'a, 'b> {
 /// wrapping; with `SET`, `sums` is overwritten instead.
 #[inline(always)]
 fn add_four<const SUBTRACT: bool, const SET: bool>(
-    sums: &mut [i16; HIDDEN],
+    sums: &mut [i16; THREAT_WIDTH],
     columns: &[&Layer8; 4],
 ) {
     let [a, b, c, d] = columns.map(|column| &column.0);
-    for k in 0..HIDDEN {
+    for k in 0..THREAT_WIDTH {
         let four = i16::from(a[k]) + i16::from(b[k]) + i16::from(c[k]) + i16::from(d[k]);
         let four = if SUBTRACT { four.wrapping_neg() } else { four };
         sums[k] = if SET {
@@ -1475,9 +1501,12 @@ mod tests {
         let extra = threats::THREATS + threats::PAIRS;
         let mut bytes = base[..split].to_vec();
         bytes[41] = THREATS_INT8;
-        bytes.reserve(extra * HIDDEN + base.len() - split);
+        if THREAT_WIDTH < HIDDEN {
+            bytes[56..58].copy_from_slice(&(THREAT_WIDTH as u16).to_le_bytes());
+        }
+        bytes.reserve(extra * THREAT_WIDTH + base.len() - split);
         for column in 0..extra {
-            for row in 0..HIDDEN {
+            for row in 0..THREAT_WIDTH {
                 bytes.push(weight(column, row) as u8);
             }
         }
