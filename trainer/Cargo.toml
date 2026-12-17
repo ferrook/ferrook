@@ -42,6 +42,10 @@ name = "pack"
 path = "src/pack.rs"
 
 [[bin]]
+name = "interleave"
+path = "src/interleave.rs"
+
+[[bin]]
 name = "train"
 path = "src/train.rs"
 required-features = ["train"]
