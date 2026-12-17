@@ -455,8 +455,28 @@ impl Network {
                 .max()
                 .unwrap_or(0)
         };
-        // The bucketed columns are summed in 16 bits; threat inputs in 32
-        // (see `ThreatSums`).
+        // The bucketed columns are summed in 16 bits, and so are the threat
+        // and pair inputs (see `ThreatSums`): at most MAX_THREATS threats and
+        // MAX_PAIRS pairs are present for a side, so a unit's sum stays
+        // within MAX_THREATS times the largest threat weight plus MAX_PAIRS
+        // times the largest pair weight.
+        if self.has_threats() {
+            let largest8 = |columns: &[Layer8]| {
+                columns
+                    .iter()
+                    .flat_map(|column| column.0)
+                    .map(|w| i32::from(w).abs())
+                    .max()
+                    .unwrap_or(0)
+            };
+            let (threat_columns, pair_columns) = self.threat_weights.split_at(threats::THREATS);
+            let bound = MAX_THREATS * largest8(threat_columns) + MAX_PAIRS * largest8(pair_columns);
+            if bound > i32::from(i16::MAX) {
+                return Err(format!(
+                    "threat sums could reach {bound}, beyond 16 bits (train with --threat-clip 64)"
+                ));
+            }
+        }
         let weight = self.hidden_weights.iter().map(largest).max().unwrap_or(0);
         let bias = largest(&self.hidden_bias);
         if bias + MAX_PIECES * weight > i32::from(i16::MAX) {
@@ -727,7 +747,7 @@ impl Accumulator {
         };
         for (out, threat) in combined.sides.iter_mut().zip(&sums.sides) {
             for (out, &threat) in out.0.iter_mut().zip(threat) {
-                *out = (i32::from(*out) + threat).clamp(0, QA) as i16;
+                *out = (i32::from(*out) + i32::from(threat)).clamp(0, QA) as i16;
             }
         }
         combined.evaluate(network, side, pieces)
@@ -800,14 +820,22 @@ impl Accumulator {
     }
 }
 
+/// The most threat inputs present for a side: 30 pieces, kings excluded,
+/// each attacking at most 8 others (a queen or a knight 8, a rook or a bishop
+/// 4, a pawn 2; a slider only the first piece in each direction).
+const MAX_THREATS: i32 = 240;
+/// The most pawn-pair inputs present for a side: the pairs of 16 pawns.
+const MAX_PAIRS: i32 = 16 * 15 / 2;
+
 /// The threat and pawn-pair part of both sides' hidden layers, in a network
 /// with those inputs (see [`ferrook_core::threats`]): the sums of their
-/// columns in 32 bits, which no count of inputs overflows, added to the
-/// piece-square layers at evaluation ([`Accumulator::evaluate_with`]).
+/// columns in 16 bits, exact under the loader's bound (see
+/// [`MAX_THREATS`]), added to the piece-square layers at evaluation
+/// ([`Accumulator::evaluate_with`]).
 #[derive(Clone, Debug)]
 pub struct ThreatSums {
     /// White's, then Black's.
-    sides: [[i32; THREAT_WIDTH]; 2],
+    sides: [[i16; THREAT_WIDTH]; 2],
     /// Which way each side saw the board (see [`threats::mirror_of`]).
     mirrors: [usize; 2],
     /// Room for each side's change over the move that led here, in 16 bits
@@ -825,10 +853,11 @@ impl PartialEq for ThreatSums {
 
 impl Eq for ThreatSums {}
 
-/// Adds an int8 `column` to `sums`.
-fn add_column(sums: &mut [i32; THREAT_WIDTH], column: &Layer8) {
+/// Adds an int8 `column` to `sums`, wrapping, which the loader's bound
+/// keeps exact.
+fn add_column(sums: &mut [i16; THREAT_WIDTH], column: &Layer8) {
     for (sum, &weight) in sums.iter_mut().zip(&column.0) {
-        *sum += i32::from(weight);
+        *sum = sum.wrapping_add(i16::from(weight));
     }
 }
 
@@ -851,10 +880,16 @@ impl ThreatSums {
         let columns = &network.threat_weights;
         let sums = &mut self.sides[side.index()];
         *sums = [0; THREAT_WIDTH];
-        board.threats(side, |input| add_column(sums, &columns[input]));
-        board.pairs(side, |input| {
-            add_column(sums, &columns[threats::THREATS + input])
+        let (mut threats_seen, mut pairs_seen) = (0, 0);
+        board.threats(side, |input| {
+            threats_seen += 1;
+            add_column(sums, &columns[input]);
         });
+        board.pairs(side, |input| {
+            pairs_seen += 1;
+            add_column(sums, &columns[threats::THREATS + input]);
+        });
+        debug_assert!(threats_seen <= MAX_THREATS && pairs_seen <= MAX_PAIRS);
     }
 
     /// The sums after a move, from `parent`, those before it. `board`, the
@@ -935,7 +970,7 @@ impl ThreatSums {
                     .zip(&parent.sides[s])
                     .zip(&self.scratch[s])
                 {
-                    *sum = from + i32::from(delta);
+                    *sum = from.wrapping_add(delta);
                 }
             } else {
                 self.sides[s] = parent.sides[s];
@@ -1812,6 +1847,7 @@ mod tests {
             let sums = ThreatSums::new(&network, &threats::Board::from_position(position));
             for side in 0..2 {
                 for (&a, &t) in accumulator.sides[side].0.iter().zip(&sums.sides[side]) {
+                    let t = i32::from(t);
                     let total = i32::from(a) + t;
                     low = low.min(total);
                     high = high.max(total);
@@ -2123,14 +2159,25 @@ mod tests {
     }
 
     #[test]
+    fn threat_weights_that_could_pass_16_bits_are_refused() {
+        // 360 present inputs times 92 is 33,120: refused; 91 loads.
+        let base = synthetic_bytes(&KB4, 4, true, 8, 75);
+        let uniform = |weight: i8| with_threat_columns(&base, move |_, _| weight);
+        assert!(Network::from_bytes(&uniform(91), "91").is_ok());
+        assert!(Network::from_bytes(&uniform(92), "92").is_err());
+        assert!(Network::from_bytes(&uniform(-127), "-127").is_err());
+    }
+
+    #[test]
     fn threat_sums_follow_the_moves() {
         // Random games in which kings cross the middle: the threat sums
         // updated along each game, the board played forward by each move,
         // equal sums taken afresh at every ply; with small weights, as
-        // trained, and with weights across the whole int8 range.
+        // trained, and with the largest the 16-bit bound allows (91: 360 * 91
+        // is 32,760).
         let mut rng = SplitMix64::new(74);
         let games = if cfg!(debug_assertions) { 1 } else { 6 };
-        for largest in [30, 127] {
+        for largest in [30, 91] {
             let network = threats_network_of(73, largest);
             let (mut moves, mut fresh) = (0, 0);
             for fen in FENS.iter().chain(KING_FENS) {
@@ -2169,11 +2216,11 @@ mod tests {
         let plain = Network::from_bytes(&base, "plain").unwrap();
         // Zero threat weights: the evaluation of the network without them.
         let zero = Network::from_bytes(&with_threat_columns(&base, |_, _| 0), "zero").unwrap();
-        // Random ones across the int8 range.
+        // Random ones up to the 16-bit bound's largest, 91.
         let random = Network::from_bytes(
             &with_threat_columns(&base, |column, row| {
                 let mut rng = SplitMix64::new((column * HIDDEN + row) as u64);
-                (rng.below(255) as i64 - 127) as i8
+                (rng.below(183) as i64 - 91) as i8
             }),
             "random",
         )
