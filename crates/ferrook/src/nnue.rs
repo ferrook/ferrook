@@ -2443,10 +2443,10 @@ mod tests {
     fn network_hashes_cover_the_weights() {
         // A network's hash is that of its weights alone, so it is the same
         // with or without a header: the built-in one's, and the hash that
-        // the clean data's logs record for clean-kb4-ob8-001.
+        // crates/ferrook/networks/README.md records for clean-kb4-ob8-sb160.
         assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
         let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        assert_eq!(clean.hash, 0x41b5_dc8b_709f_a569);
+        assert_eq!(clean.hash, 0xf0fa_1b1c_e658_a94b);
     }
 
     #[test]
@@ -2454,13 +2454,18 @@ mod tests {
         // Every output weight at the largest the loader allows, every
         // activation at its ceiling: 2 * HIDDEN terms of QA² * 128, more
         // than 32 bits hold once HIDDEN reaches 256.
+        // In every output bucket, so whichever the pieces choose.
         let mut bytes = BUILT_IN.to_vec();
         let buckets = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let outputs = usize::from(u16::from_le_bytes([bytes[44], bytes[45]]));
         let start = HEADER + 2 * (768 * buckets * HIDDEN + HIDDEN);
-        for pair in bytes[start..start + 4 * HIDDEN].as_chunks_mut::<2>().0 {
+        let biases = start + outputs * 4 * HIDDEN;
+        for pair in bytes[start..biases].as_chunks_mut::<2>().0 {
             *pair = (MAX_OUTPUT_WEIGHT as i16).to_le_bytes();
         }
-        bytes[start + 4 * HIDDEN..start + 4 * HIDDEN + 2].copy_from_slice(&0i16.to_le_bytes());
+        for pair in bytes[biases..biases + 2 * outputs].as_chunks_mut::<2>().0 {
+            *pair = 0i16.to_le_bytes();
+        }
         let network = Network::from_bytes(&bytes, "largest").unwrap();
         let accumulator = Accumulator {
             sides: [Layer([QA as i16; HIDDEN]); 2],
