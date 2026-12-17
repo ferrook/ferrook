@@ -115,10 +115,10 @@ use netfile::{Layout, QA, QB, SCALE};
 /// The clipping of the hidden weights and the factoriser in a bucketed
 /// network, as in bullet's input-bucket example.
 const FACTORISED_CLIP: f32 = 0.99;
-/// The clip of the threat weights: the int8 range at the accumulator's
-/// scale (QA), so that they are saved as int8 (header byte 41 is
-/// `netfile::THREATS_INT8`).
-const THREAT_CLIP: f32 = 127.0 / QA as f32;
+/// The default bound of the threat weights, in int8 at the accumulator's
+/// scale (QA): the whole int8 range, so that they are saved as int8 (header
+/// byte 41 is `netfile::THREATS_INT8`). `--threat-clip` lowers it.
+const THREAT_CLIP: usize = 127;
 /// The scale of the stack layers' weights (int8): 64 per 1.0, as in
 /// bullet's multi-layer example.
 const QW: i16 = 64;
@@ -127,7 +127,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--threats] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
+                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
                      [--lr-step <n>] [--threads <n>]";
 
 struct Options {
@@ -146,6 +146,12 @@ struct Options {
     /// Whether the network has the threat and pawn-pair inputs
     /// (`--threats`; needs king buckets).
     threats: bool,
+    /// The hidden units the threat inputs feed, the first of each side's
+    /// layer (`--threat-width`; all of them if not given).
+    threat_width: Option<usize>,
+    /// The threat weights' bound in int8 at the accumulator's scale
+    /// (`--threat-clip`, from 1 to 127).
+    threat_clip: usize,
     hidden: usize,
     superbatches: usize,
     wdl: f32,
@@ -170,6 +176,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
         stacks: None,
         shared_stacks: false,
         threats: false,
+        threat_width: None,
+        threat_clip: THREAT_CLIP,
         hidden: 512,
         superbatches: 40,
         wdl: 0.4,
@@ -201,6 +209,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--outputs" => options.outputs = value.parse().map_err(|_| bad())?,
             "--stacks" => options.stacks = Some(netfile::parse_stacks(value)?),
             "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
+            "--threat-width" => options.threat_width = Some(value.parse().map_err(|_| bad())?),
+            "--threat-clip" => options.threat_clip = value.parse().map_err(|_| bad())?,
             "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
             "--wdl-end" => options.wdl_end = Some(value.parse().map_err(|_| bad())?),
@@ -214,6 +224,23 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if options.threats && options.stacks.is_some() {
         return Err("--threats does not go with --stacks yet".into());
+    }
+    if !options.threats && (options.threat_width.is_some() || options.threat_clip != THREAT_CLIP) {
+        return Err("--threat-width and --threat-clip need --threats".into());
+    }
+    if let Some(width) = options.threat_width
+        && (width == 0 || width > options.hidden || !width.is_multiple_of(64))
+    {
+        return Err(format!(
+            "--threat-width must be a multiple of 64 up to the hidden width ({}), not {width}",
+            options.hidden
+        ));
+    }
+    if !(1..=127).contains(&options.threat_clip) {
+        return Err(format!(
+            "--threat-clip must be from 1 to 127, not {}",
+            options.threat_clip
+        ));
     }
     if options.check.is_some() != options.fens.is_some() {
         return Err("--check and --fens go together".into());
@@ -277,21 +304,54 @@ where
     // with weights of their own (`l0t`).
     let bucketed = 768 * buckets;
     let threat_columns = inputs.num_inputs() - bucketed;
-    let hidden_weights = if factorised {
-        // The engine sees plain bucketed weights: they are `buckets` blocks
-        // the size of the factoriser, each of which gets the factoriser added.
-        SavedFormat::id("l0w").transform(move |store, mut weights| {
-            let shared = store.get("l0f").values.f32();
-            for block in weights.chunks_mut(shared.len()) {
-                for (weight, add) in block.iter_mut().zip(shared.iter()) {
-                    *weight += add;
+    // The hidden units the threat inputs feed: the first `low` of each
+    // side's layer. When that is not all of them, the layer is two affine
+    // layers on the same inputs, `l0` (the first `low` units, with the
+    // threat columns) and `l0h` (the others, whose threat columns `l0hz`
+    // are held at zero), their outputs one after the other: bullet joins
+    // vectors, not matrices row by row.
+    let low = if threats {
+        options.threat_width.unwrap_or(hidden)
+    } else {
+        hidden
+    };
+    let narrow = low < hidden;
+    // The engine sees plain bucketed weights, `hidden` values an input: the
+    // factoriser is added into every bucket's columns, and the two parts of
+    // a narrow layer are joined input by input.
+    let hidden_weights = SavedFormat::id("l0w").transform(move |store, weights| {
+        // The bucketed weights are `buckets` blocks the size of the
+        // factoriser, each of which gets the factoriser added.
+        let with_factoriser = |mut weights: Vec<f32>, id: &str| -> Vec<f32> {
+            if factorised {
+                let shared = store.get(id).values.f32();
+                for block in weights.chunks_mut(shared.len()) {
+                    for (weight, add) in block.iter_mut().zip(shared.iter()) {
+                        *weight += add;
+                    }
                 }
             }
             weights
-        })
-    } else {
-        SavedFormat::id("l0w")
-    };
+        };
+        let first = with_factoriser(weights, "l0f");
+        if !narrow {
+            return first;
+        }
+        let others = with_factoriser(store.get("l0hw").values.f32().to_vec(), "l0hf");
+        first
+            .chunks(low)
+            .zip(others.chunks(hidden - low))
+            .flat_map(|(first, others)| first.iter().chain(others).copied())
+            .collect()
+    });
+    let hidden_biases = SavedFormat::id("l0b").transform(move |store, biases| {
+        if narrow {
+            let others = store.get("l0hb").values.f32().to_vec();
+            biases.into_iter().chain(others).collect()
+        } else {
+            biases
+        }
+    });
     // bullet keeps the output weights input by input; the engine reads
     // them bucket by bucket, as bullet's output-bucket example saves them.
     let output_weights = SavedFormat::id("l1w").round().quantise::<i16>(QB);
@@ -326,7 +386,7 @@ where
         let bias = |id, rows| merged(id, rows).round().quantise::<i32>(QS);
         vec![
             hidden_weights.round().quantise::<i16>(QA),
-            SavedFormat::id("l0b").round().quantise::<i16>(QA),
+            hidden_biases.round().quantise::<i16>(QA),
             dense("l1w", first),
             bias("l1b", first),
             dense("l2w", second),
@@ -337,7 +397,7 @@ where
     } else {
         vec![
             hidden_weights.round().quantise::<i16>(QA),
-            SavedFormat::id("l0b").round().quantise::<i16>(QA),
+            hidden_biases.round().quantise::<i16>(QA),
             output_weights,
             SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
         ]
@@ -346,15 +406,17 @@ where
         save.insert(1, format);
     }
 
-    // The hidden layer, with the factoriser when there are buckets.
+    // The hidden layer, with the factoriser when there are buckets: `l0`,
+    // and `l0h` when the threat inputs feed only the first `low` units.
     macro_rules! hidden_layer {
         ($builder:ident) => {{
-            let mut l0 = $builder.new_affine("l0", bucketed, hidden);
+            let mut l0 = $builder.new_affine("l0", bucketed, low);
             if factorised {
                 let shared =
-                    $builder.new_weights("l0f", Shape::new(hidden, 768), InitSettings::Zeroed);
+                    $builder.new_weights("l0f", Shape::new(low, 768), InitSettings::Zeroed);
                 l0.weights = l0.weights + shared.repeat(buckets);
             }
+            let mut l0h = None;
             if threats {
                 // The threat columns follow the bucketed ones. bullet keeps a
                 // weight matrix column by column (an input's `hidden` values
@@ -366,14 +428,49 @@ where
                     mean: 0.0,
                     stdev: (2.0 / bucketed as f32).sqrt(),
                 };
-                let extra = $builder.new_weights("l0t", Shape::new(hidden, threat_columns), init);
+                let extra = $builder.new_weights("l0t", Shape::new(low, threat_columns), init);
                 l0.weights = l0
                     .weights
-                    .reshape(Shape::new(hidden * bucketed, 1))
-                    .concat(extra.reshape(Shape::new(hidden * threat_columns, 1)))
-                    .reshape(Shape::new(hidden, bucketed + threat_columns));
+                    .reshape(Shape::new(low * bucketed, 1))
+                    .concat(extra.reshape(Shape::new(low * threat_columns, 1)))
+                    .reshape(Shape::new(low, bucketed + threat_columns));
+                if narrow {
+                    let others = hidden - low;
+                    let mut high = $builder.new_affine("l0h", bucketed, others);
+                    if factorised {
+                        let shared = $builder.new_weights(
+                            "l0hf",
+                            Shape::new(others, 768),
+                            InitSettings::Zeroed,
+                        );
+                        high.weights = high.weights + shared.repeat(buckets);
+                    }
+                    let zeros = $builder.new_weights(
+                        "l0hz",
+                        Shape::new(others, threat_columns),
+                        InitSettings::Zeroed,
+                    );
+                    high.weights = high
+                        .weights
+                        .reshape(Shape::new(others * bucketed, 1))
+                        .concat(zeros.reshape(Shape::new(others * threat_columns, 1)))
+                        .reshape(Shape::new(others, bucketed + threat_columns));
+                    l0h = Some(high);
+                }
             }
-            l0
+            (l0, l0h)
+        }};
+    }
+
+    // The hidden layer's output for one side's inputs: with a narrow threat
+    // block, the two parts' outputs one after the other.
+    macro_rules! hidden_forward {
+        ($l0:ident, $l0h:ident, $inputs:expr) => {{
+            let inputs = $inputs;
+            match $l0h {
+                Some(high) => $l0.forward(inputs).concat(high.forward(inputs)),
+                None => $l0.forward(inputs),
+            }
         }};
     }
 
@@ -389,14 +486,28 @@ where
                 };
                 $trainer.optimiser.set_params_for_weight("l0w", clipped);
                 $trainer.optimiser.set_params_for_weight("l0f", clipped);
+                if narrow {
+                    $trainer.optimiser.set_params_for_weight("l0hw", clipped);
+                    $trainer.optimiser.set_params_for_weight("l0hf", clipped);
+                }
             }
             if threats {
+                let bound = options.threat_clip as f32 / QA as f32;
                 let clipped = AdamWParams {
-                    max_weight: THREAT_CLIP,
-                    min_weight: -THREAT_CLIP,
+                    max_weight: bound,
+                    min_weight: -bound,
                     ..Default::default()
                 };
                 $trainer.optimiser.set_params_for_weight("l0t", clipped);
+            }
+            if narrow {
+                // The second part's threat columns stay zero.
+                let zero = AdamWParams {
+                    max_weight: 0.0,
+                    min_weight: 0.0,
+                    ..Default::default()
+                };
+                $trainer.optimiser.set_params_for_weight("l0hz", zero);
             }
             if options.shared_stacks {
                 // Each part within ±0.99, so that their sum, saved as int8
@@ -476,10 +587,10 @@ where
                 .save_format(&save)
                 .loss_fn(|output, target| output.sigmoid().squared_error(target))
                 .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
-                    let l0 = hidden_layer!(builder);
+                    let (l0, l0h) = hidden_layer!(builder);
                     let l1 = builder.new_affine("l1", 2 * hidden, $n);
-                    let stm_hidden = l0.forward(stm_inputs).screlu();
-                    let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                    let stm_hidden = hidden_forward!(l0, l0h, stm_inputs).screlu();
+                    let ntm_hidden = hidden_forward!(l0, l0h, ntm_inputs).screlu();
                     l1.forward(stm_hidden.concat(ntm_hidden))
                         .select(output_buckets)
                 });
@@ -575,10 +686,10 @@ where
                 .save_format(&save)
                 .loss_fn(|output, target| output.sigmoid().squared_error(target))
                 .build(move |builder, stm_inputs, ntm_inputs| {
-                    let l0 = hidden_layer!(builder);
+                    let (l0, l0h) = hidden_layer!(builder);
                     let l1 = builder.new_affine("l1", 2 * hidden, 1);
-                    let stm_hidden = l0.forward(stm_inputs).screlu();
-                    let ntm_hidden = l0.forward(ntm_inputs).screlu();
+                    let stm_hidden = hidden_forward!(l0, l0h, stm_inputs).screlu();
+                    let ntm_hidden = hidden_forward!(l0, l0h, ntm_inputs).screlu();
                     l1.forward(stm_hidden.concat(ntm_hidden))
                 });
             train_with!(trainer)
@@ -600,7 +711,9 @@ fn pack_final(options: &Options) -> Result<(), String> {
         options.hidden,
         options.outputs,
         options.stacks,
-        options.threats,
+        options
+            .threats
+            .then_some(options.threat_width.unwrap_or(options.hidden)),
         &bytes,
     )?;
     let packed = format!("{last}/{}.nnue", options.id);
