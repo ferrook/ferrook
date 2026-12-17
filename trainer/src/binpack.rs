@@ -244,7 +244,9 @@ impl Stats {
 /// The entry as bullet's record, its score clamped to ±3,000 (which changes
 /// only the positions `--clamp` keeps). The binpack's score and result are
 /// from the side to move's point of view; `ChessBoard::from_raw` takes them
-/// from White's.
+/// from White's. Converted as bullet_lib's binpack loader converts entries
+/// (bullet, MIT licence, by Jamie Whiting), with the clamp and the board's
+/// symmetry added.
 fn to_chess_board(entry: &TrainingDataEntry, transform: u8) -> ChessBoard {
     let pos = &entry.pos;
     let kind = |pt| {
