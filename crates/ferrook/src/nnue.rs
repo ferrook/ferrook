@@ -2519,10 +2519,10 @@ mod tests {
     fn network_hashes_cover_the_weights() {
         // A network's hash is that of its weights alone, so it is the same
         // with or without a header: the built-in one's, and the hash that
-        // crates/ferrook/networks/README.md records for clean-kb4-ob8-sb160.
+        // crates/ferrook/networks/README.md records for clean-kb4-ob8-r1r10-sb320.
         assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
         let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        assert_eq!(clean.hash, 0xf0fa_1b1c_e658_a94b);
+        assert_eq!(clean.hash, 0x4a1a_ff54_829c_7dea);
     }
 
     #[test]
