@@ -50,7 +50,8 @@
 //!
 //! The static evaluation that pruning uses, and that the quiescence search
 //! stands pat on, is corrected by the average error the search has found in
-//! it for the same pawn structure and side to move (CPW, "Static Evaluation
+//! it for the same side to move and pawn structure, and for the same
+//! arrangement of each side's other pieces (CPW, "Static Evaluation
 //! Correction History").
 //!
 //! The histories, quiet, continuation and correction, carry over from one
@@ -199,6 +200,9 @@ pub struct Histories {
     /// average error as the search has found it, in 1/256 centipawn: see
     /// [`Search::corrected_eval`].
     correction: Box<[[Score; CORRECTION_SIZE]]>,
+    /// The same per owner, side to move and arrangement of that owner's
+    /// pieces other than pawns: see [`nonpawn_index`].
+    nonpawn_correction: Box<[[[Score; CORRECTION_SIZE]; 2]]>,
 }
 
 impl Histories {
@@ -208,6 +212,7 @@ impl Histories {
             quiet: Box::new([[[0; 64]; 64]; 2]),
             continuation: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
             correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
+            nonpawn_correction: vec![[[0; CORRECTION_SIZE]; 2]; 2].into_boxed_slice(),
         }
     }
 }
@@ -229,6 +234,12 @@ impl Histories {
             .all(|&score| score == 0)
             && self.continuation.iter().all(|&score| score == 0)
             && self.correction.iter().flatten().all(|&score| score == 0)
+            && self
+                .nonpawn_correction
+                .iter()
+                .flatten()
+                .flatten()
+                .all(|&score| score == 0)
     }
 }
 
@@ -958,8 +969,8 @@ impl<'a> Search<'a> {
         } else {
             Bound::Upper
         };
-        // The result corrects the static evaluation of positions with this
-        // pawn structure when it says something about it: out of check, with
+        // The result corrects the static evaluation of positions with these
+        // pawns and these other pieces when it says something about it: out of check, with
         // neither a capture nor a promotion as the best move, without a
         // mate score, and only in the direction its bound allows.
         if let Some(eval) = eval_here
@@ -1065,18 +1076,30 @@ impl<'a> Search<'a> {
     }
 
     /// The static evaluation of `position` plus the correction learnt for
-    /// its side to move and pawn structure (CPW, "Static Evaluation
-    /// Correction History").
+    /// its side to move, its pawn structure and each side's other pieces
+    /// (CPW, "Static Evaluation Correction History"; keys for the pieces
+    /// other than pawns, one per colour, as the M4 clean-room report found
+    /// them in Weiss, Stockfish, Reckless and Viridithas).
     fn corrected_eval(&mut self, position: &Position, ply: usize) -> Score {
         (self.evaluate(position, ply) + self.correction(position))
             .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
-    /// The correction learnt for the side to move and pawn structure of
-    /// `position`, in centipawns.
+    /// The correction learnt for `position`, in centipawns: the average of
+    /// the three tables' entries for its side to move, its pawn structure
+    /// and each side's pieces other than pawns. Each table learns the whole
+    /// error, so the average, not the sum, corrects it.
     fn correction(&self, position: &Position) -> Score {
-        self.histories.correction[position.side_to_move().index()][pawn_index(position)]
-            / CORRECTION_GRAIN
+        let side = position.side_to_move().index();
+        let pawns = self.histories.correction[side][pawn_index(position)];
+        let pieces: Score = Color::ALL
+            .iter()
+            .map(|&owner| {
+                self.histories.nonpawn_correction[owner.index()][side]
+                    [nonpawn_index(position, owner)]
+            })
+            .sum();
+        (pawns + pieces) / (3 * CORRECTION_GRAIN)
     }
 
     /// The network's evaluation of `position`, the position at `ply` of the
@@ -1152,17 +1175,22 @@ impl<'a> Search<'a> {
         self.computed[ply] = false;
     }
 
-    /// Moves the correction for `position`'s side to move and pawn structure
-    /// towards the error a search to `depth` found in its corrected static
-    /// evaluation: `error` is the search's score minus that evaluation. The
-    /// entry becomes a moving average of the static evaluation's error, in
-    /// which deeper searches weigh more.
+    /// Moves the corrections for `position`'s side to move, pawn structure and
+    /// each side's other pieces towards the error a search to `depth` found in
+    /// its corrected static evaluation: `error` is the search's score minus
+    /// that evaluation. Each entry becomes a moving average of the static
+    /// evaluation's error, in which deeper searches weigh more.
     fn update_correction(&mut self, position: &Position, error: Score, depth: i32) {
-        let entry =
-            &mut self.histories.correction[position.side_to_move().index()][pawn_index(position)];
+        let side = position.side_to_move().index();
         let weight = (depth + 1).min(tune::correction_weight_max());
         let step = error.clamp(-CORRECTION_ERROR_LIMIT, CORRECTION_ERROR_LIMIT) * weight;
+        let entry = &mut self.histories.correction[side][pawn_index(position)];
         *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
+        for owner in Color::ALL {
+            let entry = &mut self.histories.nonpawn_correction[owner.index()][side]
+                [nonpawn_index(position, owner)];
+            *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
+        }
     }
 
     /// The earlier moves whose continuation histories count at `ply`: the
@@ -1450,13 +1478,13 @@ const RAZOR_MAX_DEPTH: i32 = 3;
 /// The least depth at which a null move is tried.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
 
-/// The number of pawn structures per side to move that the correction
-/// history tells apart.
+/// The number of arrangements (of the pawns, or of a side's other pieces)
+/// per side to move that each correction table tells apart.
 const CORRECTION_SIZE: usize = 16_384;
 /// Corrections are kept in 1/256 of a centipawn.
 const CORRECTION_GRAIN: Score = 256;
 /// Errors beyond 256 centipawns count as 256: they come from tactics more
-/// than from the pawn structure.
+/// than from the arrangement of the pieces.
 const CORRECTION_ERROR_LIMIT: Score = 256;
 /// The largest correction, 128 centipawns.
 const CORRECTION_LIMIT: Score = 128 * CORRECTION_GRAIN;
@@ -1470,6 +1498,23 @@ fn pawn_index(position: &Position) -> usize {
     let hash = white
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(black.wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
+}
+
+/// The slot of `owner`'s pieces other than pawns, king included, in its
+/// correction history: the top bits of a multiplicative hash of their
+/// bitboards.
+fn nonpawn_index(position: &Position, owner: Color) -> usize {
+    const KINDS: [(PieceKind, u64); 5] = [
+        (PieceKind::Knight, 0x9E37_79B9_7F4A_7C15),
+        (PieceKind::Bishop, 0xBF58_476D_1CE4_E5B9),
+        (PieceKind::Rook, 0x94D0_49BB_1331_11EB),
+        (PieceKind::Queen, 0xD6E8_FEB8_6659_FD93),
+        (PieceKind::King, 0xA076_1D64_78BD_642F),
+    ];
+    let hash = KINDS.iter().fold(0u64, |hash, &(kind, multiplier)| {
+        hash.wrapping_add(position.pieces(owner, kind).0.wrapping_mul(multiplier))
+    });
     (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
 }
 
@@ -1968,7 +2013,7 @@ mod tests {
     }
 
     #[test]
-    fn the_correction_history_learns_a_pawn_structures_error() {
+    fn the_correction_history_learns_an_evaluations_error() {
         let start = Position::startpos();
         let table = TranspositionTable::new(1);
         let mut histories = Histories::new();
@@ -1993,12 +2038,13 @@ mod tests {
             search.update_correction(&start, raw + 50 - eval, 15);
         }
         assert_eq!(search.corrected_eval(&start, 0), raw + 50);
-        // Other pieces with the same pawns share the correction; the other
-        // side to move has its own.
+        // Other pieces with the same pawns share the pawn table's third of
+        // it (12,800 / 768 is 16 with the remainder dropped); the other side
+        // to move has its own.
         let knights_out =
             Position::from_fen("r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
                 .unwrap();
-        assert_eq!(search.correction(&knights_out), 50);
+        assert_eq!(search.correction(&knights_out), 16);
         let black =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
         assert_eq!(search.correction(&black), 0);
