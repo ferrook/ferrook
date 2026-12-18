@@ -624,15 +624,25 @@ where
                         );
                         l0.weights = l0.weights + shared.repeat(buckets);
                     }
-                    let l1 = builder.new_affine("l1", hidden, $n * first);
-                    let l2 = builder.new_affine("l2", first, $n * second);
-                    let l3 = builder.new_affine("l3", second, $n);
-                    let half = |input, start, end| l0.slice(start, end).forward(input).crelu();
-                    let stm_hidden =
-                        half(stm_inputs, 0, hidden / 2) * half(stm_inputs, hidden / 2, hidden);
-                    let ntm_hidden =
-                        half(ntm_inputs, 0, hidden / 2) * half(ntm_inputs, hidden / 2, hidden);
-                    let layer1 = stm_hidden.concat(ntm_hidden);
+                    // The stacks, layer by layer: an affine holding every
+                    // bucket's weights, its name, and one bucket's input and
+                    // output widths.
+                    let layers = [
+                        ("l1", hidden, first),
+                        ("l2", first, second),
+                        ("l3", second, 1),
+                    ]
+                    .map(|(id, inputs, rows)| {
+                        (builder.new_affine(id, inputs, $n * rows), id, inputs, rows)
+                    });
+                    // A side's accumulator, clipped, its first half times its
+                    // second: the input of the stacks, both sides one after
+                    // the other.
+                    let pairwise = |input| {
+                        let [low, high] = [(0, hidden / 2), (hidden / 2, hidden)]
+                            .map(|(start, end)| l0.slice(start, end).forward(input).crelu());
+                        low * high
+                    };
                     // Each layer: the stack's own neurons, plus, with
                     // --shared-stacks, a part every stack shares, which starts
                     // at zero (a linear sum, so merged into every stack when
@@ -650,21 +660,20 @@ where
                         );
                         weights.matmul(input) + bias
                     };
-                    let mut out = l1.forward(layer1).select(output_buckets);
-                    if shared {
-                        out = out + shared_part("l1", hidden, first, layer1);
+                    // Through the bucket's stack, each layer but the first on
+                    // the squared clipped activation of the last.
+                    let mut signal = pairwise(stm_inputs).concat(pairwise(ntm_inputs));
+                    for (depth, (layer, id, inputs, rows)) in layers.into_iter().enumerate() {
+                        if depth > 0 {
+                            signal = signal.screlu();
+                        }
+                        let mut out = layer.forward(signal).select(output_buckets);
+                        if shared {
+                            out = out + shared_part(id, inputs, rows, signal);
+                        }
+                        signal = out;
                     }
-                    let layer2 = out.screlu();
-                    let mut out = l2.forward(layer2).select(output_buckets);
-                    if shared {
-                        out = out + shared_part("l2", first, second, layer2);
-                    }
-                    let layer3 = out.screlu();
-                    let mut out = l3.forward(layer3).select(output_buckets);
-                    if shared {
-                        out = out + shared_part("l3", second, 1, layer3);
-                    }
-                    out
+                    signal
                 });
             train_with!(trainer)
         }};
