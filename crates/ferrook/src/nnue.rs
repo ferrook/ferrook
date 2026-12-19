@@ -49,10 +49,11 @@ use crate::simd;
 pub const HIDDEN: usize = 512;
 
 /// The hidden units of each side's layer that the threat and pawn-pair
-/// inputs feed, the first ones: all of them, or, in a network whose threats
-/// feed only part of the layer (`train --threat-width`, header bytes 56-57),
-/// that part. A network's threat block must have this engine's width.
-pub const THREAT_WIDTH: usize = HIDDEN;
+/// inputs feed: the first 128 (`train --threat-width 128`; header bytes
+/// 56-57 give a network's width, 0 when its threats feed every unit). A
+/// network's threat block must have this engine's width, so a network whose
+/// threats feed all 512 units does not load; one without threats does.
+pub const THREAT_WIDTH: usize = 128;
 const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(64));
 /// The scale of the hidden layer's weights and biases.
 pub(crate) const QA: i32 = 255;
@@ -2534,7 +2535,14 @@ mod tests {
         let mut bytes = BUILT_IN.to_vec();
         let buckets = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
         let outputs = usize::from(u16::from_le_bytes([bytes[44], bytes[45]]));
-        let start = HEADER + 2 * (768 * buckets * HIDDEN + HIDDEN);
+        // The output layer follows the first layer's 16-bit values and, when
+        // the built-in network has threat inputs, their int8 block.
+        let threat_bytes = if NETWORK.has_threats() {
+            (threats::THREATS + threats::PAIRS) * THREAT_WIDTH
+        } else {
+            0
+        };
+        let start = HEADER + 2 * (768 * buckets * HIDDEN + HIDDEN) + threat_bytes;
         let biases = start + outputs * 4 * HIDDEN;
         for pair in bytes[start..biases].as_chunks_mut::<2>().0 {
             *pair = (MAX_OUTPUT_WEIGHT as i16).to_le_bytes();
