@@ -352,15 +352,27 @@ impl Board {
         }
         // Each slider attacking the square reaches, without the piece, the
         // first piece beyond it on the same line, and only that one more.
-        let without = occupied.without(square);
         let (diagonal, straight) = self.sliders();
         let blocked = (attacks::bishop_attacks(square, occupied) & diagonal)
             | (attacks::rook_attacks(square, occupied) & straight);
         for from in blocked {
-            let slider = self.at(from);
-            let beyond = reach(slider, from, without) & !reach(slider, from, occupied);
-            for to in beyond & victims {
-                change(slider, from, self.at(to), to, -sign);
+            // Squares are numbered monotonically along a line, so the piece
+            // past `square` is the lowest occupied square past it when the
+            // line runs up from the slider, the highest when it runs down.
+            let at = square.bitboard().0;
+            let upward = square.index() > from.index();
+            let past = if upward { !(at | (at - 1)) } else { at - 1 };
+            let ahead = attacks::line(from, square).0 & past & occupied.0;
+            if ahead == 0 {
+                continue;
+            }
+            let to = Square::from_index(if upward {
+                ahead.trailing_zeros()
+            } else {
+                63 - ahead.leading_zeros()
+            });
+            if victims.contains(to) {
+                change(self.at(from), from, self.at(to), to, -sign);
             }
         }
     }
