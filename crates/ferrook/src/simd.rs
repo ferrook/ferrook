@@ -111,16 +111,32 @@ fn fixed<const S: usize, const A: usize>(
     }
 }
 
-/// The sum over `layer` of `clamp(value, 0, QA)²` times the weight, exact.
+/// The lengths [`dot`] takes are multiples of this: the most values any of
+/// its vector paths takes in one step (AVX-512's, four vectors of 32).
+pub const DOT_STEP: usize = 128;
+
+/// The sum over `values` of `clamp(value, 0, QA)²` times the matching
+/// weight, exact. `values` and `weights` have the same length, a multiple of
+/// [`DOT_STEP`] and at most [`HIDDEN`]: the evaluation passes a whole side's
+/// layer, or its threat block and the rest apart. Checked here, since the
+/// vector paths' loads rely on it.
 ///
 /// The network's bounds keep an activation times an output weight within 16
 /// bits, so the sum is computed as that product times the activation again:
 /// the shape of the multiply-add that vector units do in one step.
 #[inline]
-pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
+pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+    assert!(
+        values.len() == weights.len()
+            && values.len() <= HIDDEN
+            && values.len().is_multiple_of(DOT_STEP),
+        "a dot product over {} values and {} weights",
+        values.len(),
+        weights.len()
+    );
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
     {
-        avx512::dot(layer, weights)
+        avx512::dot(values, weights)
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -128,18 +144,18 @@ pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
         not(target_feature = "avx512bw")
     ))]
     {
-        avx2::dot(layer, weights)
+        avx2::dot(values, weights)
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        neon::dot(layer, weights)
+        neon::dot(values, weights)
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
-        portable::dot(layer, weights)
+        portable::dot(values, weights)
     }
 }
 
@@ -314,12 +330,10 @@ pub mod portable {
 
     /// See [`super::dot`]. The terms are added in 32 bits [`CHUNK`] at a
     /// time, and the chunks' sums in 64.
-    pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
-        let (values, _) = layer.0.as_chunks::<CHUNK>();
-        let (weights, _) = weights.0.as_chunks::<CHUNK>();
+    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
         values
-            .iter()
-            .zip(weights)
+            .chunks(CHUNK)
+            .zip(weights.chunks(CHUNK))
             .map(|(values, weights)| {
                 let mut sum = 0i32;
                 for (&value, &weight) in values.iter().zip(weights) {
@@ -342,6 +356,7 @@ mod avx512 {
 
     const WIDTH: usize = 32;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
+    const _: () = assert!(super::DOT_STEP.is_multiple_of(UNROLL * WIDTH));
     // Each of the 16 lanes of an accumulator gets two terms per vector it
     // takes.
     const _: () = assert!((HIDDEN / (UNROLL * WIDTH) * 2) as i64 * MAX_TERM <= i32::MAX as i64);
@@ -375,20 +390,23 @@ mod avx512 {
         }
     }
 
-    pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
+    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 16]; UNROLL];
         // SAFETY: as in `update`; VNNI's instruction is used only when the
-        // build enables AVX512VNNI too. Each final store writes 16 lanes of
-        // 32 bits into an array of exactly that.
+        // build enables AVX512VNNI too. `super::dot` checked that both slices
+        // have the same length, a multiple of DOT_STEP and so of
+        // UNROLL * WIDTH, so each load takes WIDTH values inside them; at most
+        // HIDDEN values keep the lanes' sums within 32 bits. Each final store
+        // writes 16 lanes of 32 bits into an array of exactly that.
         unsafe {
             let zero = _mm512_setzero_si512();
             let top = _mm512_set1_epi16(QA as i16);
             let mut sums = [_mm512_setzero_si512(); UNROLL];
-            for i in (0..HIDDEN).step_by(UNROLL * WIDTH) {
+            for i in (0..values.len()).step_by(UNROLL * WIDTH) {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     let at = i + k * WIDTH;
-                    let value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
-                    let weight = _mm512_loadu_si512(weights.0.as_ptr().add(at).cast());
+                    let value = _mm512_loadu_si512(values.as_ptr().add(at).cast());
+                    let weight = _mm512_loadu_si512(weights.as_ptr().add(at).cast());
                     let activation = _mm512_min_epi16(_mm512_max_epi16(value, zero), top);
                     let product = _mm512_mullo_epi16(activation, weight);
                     #[cfg(target_feature = "avx512vnni")]
@@ -592,6 +610,7 @@ mod avx2 {
 
     const WIDTH: usize = 16;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
+    const _: () = assert!(super::DOT_STEP.is_multiple_of(UNROLL * WIDTH));
     // Each of the 8 lanes of an accumulator gets two terms per vector it
     // takes.
     const _: () = assert!((HIDDEN / (UNROLL * WIDTH) * 2) as i64 * MAX_TERM <= i32::MAX as i64);
@@ -625,20 +644,23 @@ mod avx2 {
         }
     }
 
-    pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
+    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 8]; UNROLL];
         // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
-        // the build enables `avxvnni` too. Each final store writes 8 lanes
-        // of 32 bits into an array of exactly that.
+        // the build enables `avxvnni` too. `super::dot` checked that both
+        // slices have the same length, a multiple of DOT_STEP and so of
+        // UNROLL * WIDTH, so each load takes WIDTH values inside them; at most
+        // HIDDEN values keep the lanes' sums within 32 bits. Each final store
+        // writes 8 lanes of 32 bits into an array of exactly that.
         unsafe {
             let zero = _mm256_setzero_si256();
             let top = _mm256_set1_epi16(QA as i16);
             let mut sums = [_mm256_setzero_si256(); UNROLL];
-            for i in (0..HIDDEN).step_by(UNROLL * WIDTH) {
+            for i in (0..values.len()).step_by(UNROLL * WIDTH) {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     let at = i + k * WIDTH;
-                    let value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
-                    let weight = _mm256_loadu_si256(weights.0.as_ptr().add(at).cast());
+                    let value = _mm256_loadu_si256(values.as_ptr().add(at).cast());
+                    let weight = _mm256_loadu_si256(weights.as_ptr().add(at).cast());
                     let activation = _mm256_min_epi16(_mm256_max_epi16(value, zero), top);
                     let product = _mm256_mullo_epi16(activation, weight);
                     #[cfg(target_feature = "avxvnni")]
@@ -840,6 +862,7 @@ mod neon {
 
     const WIDTH: usize = 8;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
+    const _: () = assert!(super::DOT_STEP.is_multiple_of(UNROLL * WIDTH));
     // Each of the 8 lanes of an accumulator's pair of vectors gets one term
     // per vector it takes.
     const _: () = assert!((HIDDEN / (UNROLL * WIDTH)) as i64 * MAX_TERM <= i32::MAX as i64);
@@ -869,18 +892,21 @@ mod neon {
         }
     }
 
-    pub fn dot(layer: &Layer, weights: &Layer) -> i64 {
-        // SAFETY: as in `update`.
+    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+        // SAFETY: as in `update`. `super::dot` checked that both slices have
+        // the same length, a multiple of DOT_STEP and so of UNROLL * WIDTH,
+        // so each load takes WIDTH values inside them; at most HIDDEN values
+        // keep the lanes' sums within 32 bits.
         unsafe {
             let zero = vdupq_n_s16(0);
             let top = vdupq_n_s16(QA as i16);
             let mut low = [vdupq_n_s32(0); UNROLL];
             let mut high = [vdupq_n_s32(0); UNROLL];
-            for i in (0..HIDDEN).step_by(UNROLL * WIDTH) {
+            for i in (0..values.len()).step_by(UNROLL * WIDTH) {
                 for k in 0..UNROLL {
                     let at = i + k * WIDTH;
-                    let value = vld1q_s16(layer.0.as_ptr().add(at));
-                    let weight = vld1q_s16(weights.0.as_ptr().add(at));
+                    let value = vld1q_s16(values.as_ptr().add(at));
+                    let weight = vld1q_s16(weights.as_ptr().add(at));
                     let activation = vminq_s16(vmaxq_s16(value, zero), top);
                     let product = vmulq_s16(activation, weight);
                     low[k] = vmlal_s16(low[k], vget_low_s16(product), vget_low_s16(activation));
@@ -1097,7 +1123,32 @@ mod tests {
             let values = if round % 2 == 0 { any } else { near_activation };
             let layer_ = layer(&mut rng, values);
             let weights = layer(&mut rng, output_weight);
-            assert_eq!(dot(&layer_, &weights), portable::dot(&layer_, &weights));
+            assert_eq!(
+                dot(&layer_.0, &weights.0),
+                portable::dot(&layer_.0, &weights.0)
+            );
+        }
+    }
+
+    #[test]
+    fn sums_over_parts_add_up_to_the_whole() {
+        let mut rng = SplitMix64::new(4);
+        for round in 0..500 {
+            let values = if round % 2 == 0 { any } else { near_activation };
+            let layer_ = layer(&mut rng, values);
+            let weights = layer(&mut rng, output_weight);
+            let whole = dot(&layer_.0, &weights.0);
+            for split in (0..=HIDDEN).step_by(DOT_STEP) {
+                let (head, tail) = layer_.0.split_at(split);
+                let (head_weights, tail_weights) = weights.0.split_at(split);
+                let parts = dot(head, head_weights) + dot(tail, tail_weights);
+                assert_eq!(parts, whole, "split at {split}");
+                assert_eq!(
+                    portable::dot(head, head_weights),
+                    dot(head, head_weights),
+                    "{split}"
+                );
+            }
         }
     }
 
@@ -1287,7 +1338,7 @@ mod tests {
             0
         });
         time("output dot (1,024)", &mut || {
-            dot(std::hint::black_box(&layer_), &layer_) as u32
+            dot(std::hint::black_box(&layer_.0), &layer_.0) as u32
         });
     }
 
@@ -1297,17 +1348,17 @@ mod tests {
         for weight in [MAX_OUTPUT_WEIGHT as i16, -(MAX_OUTPUT_WEIGHT as i16)] {
             let weights = Layer([weight; HIDDEN]);
             let expected = HIDDEN as i64 * MAX_TERM * i64::from(weight.signum());
-            assert_eq!(dot(&top, &weights), expected);
-            assert_eq!(portable::dot(&top, &weights), expected);
+            assert_eq!(dot(&top.0, &weights.0), expected);
+            assert_eq!(portable::dot(&top.0, &weights.0), expected);
         }
         // Values above the activation's ceiling or below zero clamp.
         let high = Layer([i16::MAX; HIDDEN]);
         let low = Layer([i16::MIN; HIDDEN]);
         let ones = Layer([1; HIDDEN]);
         assert_eq!(
-            dot(&high, &ones),
+            dot(&high.0, &ones.0),
             HIDDEN as i64 * i64::from(QA) * i64::from(QA)
         );
-        assert_eq!(dot(&low, &ones), 0);
+        assert_eq!(dot(&low.0, &ones.0), 0);
     }
 }

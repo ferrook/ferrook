@@ -54,7 +54,7 @@ pub const HIDDEN: usize = 512;
 /// network's threat block must have this engine's width, so a network whose
 /// threats feed all 512 units does not load; one without threats does.
 pub const THREAT_WIDTH: usize = 128;
-const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(64));
+const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(simd::DOT_STEP));
 /// The scale of the hidden layer's weights and biases.
 pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
@@ -516,6 +516,19 @@ impl Network {
         !self.threat_weights.is_empty()
     }
 
+    /// The output bucket of a position of `pieces` pieces, kings included.
+    fn bucket(&self, pieces: u32) -> usize {
+        let bucket = (pieces.saturating_sub(2) / self.material_divisor) as usize;
+        bucket.min(self.outputs - 1)
+    }
+
+    /// The output in centipawns of `bucket` for the sum `sum` of its output
+    /// layer's terms.
+    fn output(&self, bucket: usize, sum: i64) -> Score {
+        let output = sum / i64::from(QA) + i64::from(self.output_bias[bucket]);
+        (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
+    }
+
     /// What `perspective`'s king on `king` makes of that side's inputs.
     fn key(&self, perspective: Color, king: Square) -> Key {
         let own = seen_by(perspective, king.index());
@@ -734,7 +747,9 @@ impl Accumulator {
     /// [`Accumulator::evaluate`] with the threat and pawn-pair sums `sums`
     /// added to the first [`THREAT_WIDTH`] units of each side's layer: in 32
     /// bits, then clamped to [0, QA], as both activations clamp there, so
-    /// the clamp loses nothing.
+    /// the clamp loses nothing. Only those units are copied, and the output
+    /// layer takes them and the rest of the layer apart: integer sums, so
+    /// the result is the same as over one combined copy.
     pub fn evaluate_with(
         &self,
         network: &Network,
@@ -742,16 +757,26 @@ impl Accumulator {
         side: Color,
         pieces: u32,
     ) -> Score {
-        let mut combined = Accumulator {
-            sides: self.sides,
-            keys: self.keys,
-        };
-        for (out, threat) in combined.sides.iter_mut().zip(&sums.sides) {
-            for (out, &threat) in out.0.iter_mut().zip(threat) {
-                *out = (i32::from(*out) + i32::from(threat)).clamp(0, QA) as i16;
+        debug_assert!(network.stacks.is_none(), "threat inputs with stacks");
+        let bucket = network.bucket(pieces);
+        let [ours_weights, theirs_weights] = &network.output_weights[bucket];
+        let sum_for = |side: Color, weights: &Layer| -> i64 {
+            let values = &self.sides[side.index()].0;
+            let mut threatened = [0i16; THREAT_WIDTH];
+            for ((out, &value), &threat) in threatened
+                .iter_mut()
+                .zip(values)
+                .zip(&sums.sides[side.index()])
+            {
+                *out = (i32::from(value) + i32::from(threat)).clamp(0, QA) as i16;
             }
-        }
-        combined.evaluate(network, side, pieces)
+            simd::dot(&threatened, &weights.0[..THREAT_WIDTH])
+                + simd::dot(&values[THREAT_WIDTH..], &weights.0[THREAT_WIDTH..])
+        };
+        network.output(
+            bucket,
+            sum_for(side, ours_weights) + sum_for(!side, theirs_weights),
+        )
     }
 
     /// The network's output in centipawns, for `side` to move in a position
@@ -760,17 +785,15 @@ impl Accumulator {
     /// [`simd::dot`] sums the terms exactly in 64 bits, where even the
     /// widest network's largest output is far from overflowing.
     pub fn evaluate(&self, network: &Network, side: Color, pieces: u32) -> Score {
-        let bucket = (pieces.saturating_sub(2) / network.material_divisor) as usize;
-        let bucket = bucket.min(network.outputs - 1);
+        let bucket = network.bucket(pieces);
         if let Some(stacks) = &network.stacks {
             return self.evaluate_stacks(stacks, side, bucket);
         }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let ours = &self.sides[side.index()];
         let theirs = &self.sides[(!side).index()];
-        let sum = simd::dot(ours, ours_weights) + simd::dot(theirs, theirs_weights);
-        let output = sum / i64::from(QA) + i64::from(network.output_bias[bucket]);
-        (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
+        let sum = simd::dot(&ours.0, &ours_weights.0) + simd::dot(&theirs.0, &theirs_weights.0);
+        network.output(bucket, sum)
     }
 
     /// The output of `bucket`'s stack (see [`Stacks`]), in centipawns, for
