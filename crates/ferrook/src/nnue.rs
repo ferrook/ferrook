@@ -745,11 +745,10 @@ impl Accumulator {
     }
 
     /// [`Accumulator::evaluate`] with the threat and pawn-pair sums `sums`
-    /// added to the first [`THREAT_WIDTH`] units of each side's layer: in 32
-    /// bits, then clamped to [0, QA], as both activations clamp there, so
-    /// the clamp loses nothing. Only those units are copied, and the output
-    /// layer takes them and the rest of the layer apart: integer sums, so
-    /// the result is the same as over one combined copy.
+    /// added to the first [`THREAT_WIDTH`] units of each side's layer, in the
+    /// loop that sums the output (see [`simd::dot_shifted`]). The output
+    /// layer takes those units and the rest of the layer apart: integer
+    /// sums, so the result is the same as over one combined layer.
     pub fn evaluate_with(
         &self,
         network: &Network,
@@ -761,17 +760,10 @@ impl Accumulator {
         let bucket = network.bucket(pieces);
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let sum_for = |side: Color, weights: &Layer| -> i64 {
-            let values = &self.sides[side.index()].0;
-            let mut threatened = [0i16; THREAT_WIDTH];
-            for ((out, &value), &threat) in threatened
-                .iter_mut()
-                .zip(values)
-                .zip(&sums.sides[side.index()])
-            {
-                *out = (i32::from(value) + i32::from(threat)).clamp(0, QA) as i16;
-            }
-            simd::dot(&threatened, &weights.0[..THREAT_WIDTH])
-                + simd::dot(&values[THREAT_WIDTH..], &weights.0[THREAT_WIDTH..])
+            let (threatened, rest) = self.sides[side.index()].0.split_at(THREAT_WIDTH);
+            let (threatened_weights, rest_weights) = weights.0.split_at(THREAT_WIDTH);
+            simd::dot_shifted(threatened, &sums.sides[side.index()], threatened_weights)
+                + simd::dot(rest, rest_weights)
         };
         network.output(
             bucket,

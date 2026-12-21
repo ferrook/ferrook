@@ -167,6 +167,29 @@ pub const DOT_STEP: usize = 128;
 /// the shape of the multiply-add that vector units do in one step.
 #[inline]
 pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+    dispatch::<false>(values, &[], weights)
+}
+
+/// [`dot`] over `values` with the matching `shifts` added: the threat-fed
+/// units with their threat sums (see [`crate::nnue::Accumulator::evaluate_with`]).
+/// The additions saturate at 16 bits, which changes nothing: the clamp to
+/// [0, [`QA`]] that follows sends a saturated value where it would send the
+/// exact one.
+#[inline]
+pub fn dot_shifted(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
+    assert!(
+        shifts.len() == values.len(),
+        "{} shifts for {} values",
+        shifts.len(),
+        values.len()
+    );
+    dispatch::<true>(values, shifts, weights)
+}
+
+/// The version of [`dot`] or, with `SHIFTED`, of [`dot_shifted`] that the
+/// build has; without it, `shifts` is empty and never read.
+#[inline(always)]
+fn dispatch<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
     assert!(
         values.len() == weights.len()
             && values.len() <= HIDDEN
@@ -177,7 +200,7 @@ pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
     );
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
     {
-        avx512::dot(values, weights)
+        avx512::dot::<SHIFTED>(values, shifts, weights)
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -185,18 +208,18 @@ pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
         not(target_feature = "avx512bw")
     ))]
     {
-        avx2::dot(values, weights)
+        avx2::dot::<SHIFTED>(values, shifts, weights)
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        neon::dot(values, weights)
+        neon::dot::<SHIFTED>(values, shifts, weights)
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
-        portable::dot(values, weights)
+        portable::dot::<SHIFTED>(values, shifts, weights)
     }
 }
 
@@ -392,13 +415,16 @@ pub mod portable {
 
     /// See [`super::dot`]. The terms are added in 32 bits [`CHUNK`] at a
     /// time, and the chunks' sums in 64.
-    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+    pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
+        let shift = |i: usize| if SHIFTED { shifts[i] } else { 0 };
         values
             .chunks(CHUNK)
             .zip(weights.chunks(CHUNK))
-            .map(|(values, weights)| {
+            .enumerate()
+            .map(|(chunk, (values, weights))| {
                 let mut sum = 0i32;
-                for (&value, &weight) in values.iter().zip(weights) {
+                for (k, (&value, &weight)) in values.iter().zip(weights).enumerate() {
+                    let value = value.saturating_add(shift(chunk * CHUNK + k));
                     let activation = value.clamp(0, QA as i16);
                     sum += i32::from(activation * weight) * i32::from(activation);
                 }
@@ -494,7 +520,7 @@ mod avx512 {
         }
     }
 
-    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+    pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 16]; UNROLL];
         // SAFETY: as in `update`; VNNI's instruction is used only when the
         // build enables AVX512VNNI too. `super::dot` checked that both slices
@@ -509,7 +535,11 @@ mod avx512 {
             for i in (0..values.len()).step_by(UNROLL * WIDTH) {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     let at = i + k * WIDTH;
-                    let value = _mm512_loadu_si512(values.as_ptr().add(at).cast());
+                    let mut value = _mm512_loadu_si512(values.as_ptr().add(at).cast());
+                    if SHIFTED {
+                        let shift = _mm512_loadu_si512(shifts.as_ptr().add(at).cast());
+                        value = _mm512_adds_epi16(value, shift);
+                    }
                     let weight = _mm512_loadu_si512(weights.as_ptr().add(at).cast());
                     let activation = _mm512_min_epi16(_mm512_max_epi16(value, zero), top);
                     let product = _mm512_mullo_epi16(activation, weight);
@@ -790,10 +820,10 @@ mod avx2 {
         }
     }
 
-    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+    pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 8]; UNROLL];
         // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
-        // the build enables `avxvnni` too. `super::dot` checked that both
+        // the build enables `avxvnni` too. `super::dispatch` checked that both
         // slices have the same length, a multiple of DOT_STEP and so of
         // UNROLL * WIDTH, so each load takes WIDTH values inside them; at most
         // HIDDEN values keep the lanes' sums within 32 bits. Each final store
@@ -805,7 +835,11 @@ mod avx2 {
             for i in (0..values.len()).step_by(UNROLL * WIDTH) {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     let at = i + k * WIDTH;
-                    let value = _mm256_loadu_si256(values.as_ptr().add(at).cast());
+                    let mut value = _mm256_loadu_si256(values.as_ptr().add(at).cast());
+                    if SHIFTED {
+                        let shift = _mm256_loadu_si256(shifts.as_ptr().add(at).cast());
+                        value = _mm256_adds_epi16(value, shift);
+                    }
                     let weight = _mm256_loadu_si256(weights.as_ptr().add(at).cast());
                     let activation = _mm256_min_epi16(_mm256_max_epi16(value, zero), top);
                     let product = _mm256_mullo_epi16(activation, weight);
@@ -1082,7 +1116,7 @@ mod neon {
         }
     }
 
-    pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
+    pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         // SAFETY: as in `update`. `super::dot` checked that both slices have
         // the same length, a multiple of DOT_STEP and so of UNROLL * WIDTH,
         // so each load takes WIDTH values inside them; at most HIDDEN values
@@ -1095,7 +1129,10 @@ mod neon {
             for i in (0..values.len()).step_by(UNROLL * WIDTH) {
                 for k in 0..UNROLL {
                     let at = i + k * WIDTH;
-                    let value = vld1q_s16(values.as_ptr().add(at));
+                    let mut value = vld1q_s16(values.as_ptr().add(at));
+                    if SHIFTED {
+                        value = vqaddq_s16(value, vld1q_s16(shifts.as_ptr().add(at)));
+                    }
                     let weight = vld1q_s16(weights.as_ptr().add(at));
                     let activation = vminq_s16(vmaxq_s16(value, zero), top);
                     let product = vmulq_s16(activation, weight);
@@ -1347,7 +1384,35 @@ mod tests {
             let weights = layer(&mut rng, output_weight);
             assert_eq!(
                 dot(&layer_.0, &weights.0),
-                portable::dot(&layer_.0, &weights.0)
+                portable::dot::<false>(&layer_.0, &[], &weights.0)
+            );
+        }
+    }
+
+    #[test]
+    fn shifted_sums_match_a_plain_sum() {
+        // Any 16-bit values and shifts, so that many additions saturate, and
+        // values and shifts around the activation's range.
+        let mut rng = SplitMix64::new(6);
+        for round in 0..1_000 {
+            let pick = if round % 2 == 0 { any } else { near_activation };
+            let values = layer(&mut rng, pick);
+            let shifts = layer(&mut rng, pick);
+            let weights = layer(&mut rng, output_weight);
+            let expected: i64 = values
+                .0
+                .iter()
+                .zip(&shifts.0)
+                .zip(&weights.0)
+                .map(|((&value, &shift), &weight)| {
+                    let activation = (i64::from(value) + i64::from(shift)).clamp(0, i64::from(QA));
+                    activation * activation * i64::from(weight)
+                })
+                .sum();
+            assert_eq!(dot_shifted(&values.0, &shifts.0, &weights.0), expected);
+            assert_eq!(
+                portable::dot::<true>(&values.0, &shifts.0, &weights.0),
+                expected
             );
         }
     }
@@ -1366,7 +1431,7 @@ mod tests {
                 let parts = dot(head, head_weights) + dot(tail, tail_weights);
                 assert_eq!(parts, whole, "split at {split}");
                 assert_eq!(
-                    portable::dot(head, head_weights),
+                    portable::dot::<false>(head, &[], head_weights),
                     dot(head, head_weights),
                     "{split}"
                 );
@@ -1571,7 +1636,7 @@ mod tests {
             let weights = Layer([weight; HIDDEN]);
             let expected = HIDDEN as i64 * MAX_TERM * i64::from(weight.signum());
             assert_eq!(dot(&top.0, &weights.0), expected);
-            assert_eq!(portable::dot(&top.0, &weights.0), expected);
+            assert_eq!(portable::dot::<false>(&top.0, &[], &weights.0), expected);
         }
         // Values above the activation's ceiling or below zero clamp.
         let high = Layer([i16::MAX; HIDDEN]);
