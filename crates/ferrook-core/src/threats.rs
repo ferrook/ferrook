@@ -86,6 +86,19 @@ fn empty_reach(shape: usize, square: Square) -> Bitboard {
     }
 }
 
+/// What both sides make of a threat between two pieces, wherever they stand.
+#[derive(Clone, Copy)]
+struct Pair {
+    /// Each side's first input for it, White's then Black's, or
+    /// [`NO_INPUT`]: a king has none.
+    starts: [u32; 2],
+    /// The attacker's [`shape`] as each side sees it.
+    shapes: [u8; 2],
+    /// Whether the two are of one kind, so that only one of the threats
+    /// between them is an input.
+    alike: bool,
+}
+
 /// The index tables: for each attack shape, each square's empty-board reach
 /// and the count of reached squares before it; and each block's start.
 struct Tables {
@@ -95,6 +108,8 @@ struct Tables {
     /// (kinds pawn to queen): the block's first index, or `u32::MAX` when
     /// that threat is no input.
     start: [[[[u32; 5]; 2]; 5]; 2],
+    /// By attacker and victim (see [`Piece::index`]), for [`Numbering`].
+    pairs: [[Pair; 12]; 12],
 }
 
 static TABLES: LazyLock<Tables> = LazyLock::new(|| {
@@ -123,10 +138,30 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
         }
     }
     assert_eq!(next as usize, THREATS);
+    let pairs = Piece::ALL.map(|attacker| {
+        Piece::ALL.map(|victim| {
+            let (kind, victim_kind) = (attacker.kind(), victim.kind());
+            let king = kind == PieceKind::King || victim_kind == PieceKind::King;
+            let own = Color::ALL.map(|side| (attacker.color() == side, victim.color() == side));
+            Pair {
+                starts: own.map(|(own, victim_own)| {
+                    if king {
+                        NO_INPUT
+                    } else {
+                        start[usize::from(!own)][kind.index()][usize::from(!victim_own)]
+                            [victim_kind.index()]
+                    }
+                }),
+                shapes: own.map(|(own, _)| shape(own, kind) as u8),
+                alike: kind == victim_kind,
+            }
+        })
+    });
     Tables {
         reach,
         before,
         start,
+        pairs,
     }
 });
 
@@ -209,27 +244,20 @@ impl Numbering {
     }
 
     /// Both sides' inputs for the threat of `attacker` on `from` against
-    /// `victim` on `to` (which `from` attacks), or [`NO_INPUT`]. Neither
-    /// piece is a king.
+    /// `victim` on `to` (which `from` attacks), or [`NO_INPUT`]; none with a
+    /// king in it.
     #[inline]
     pub fn threat(self, attacker: Piece, from: Square, victim: Piece, to: Square) -> [u32; 2] {
-        let (kind, victim_kind) = (attacker.kind(), victim.kind());
-        debug_assert!(kind != PieceKind::King && victim_kind != PieceKind::King);
-        let white = attacker.color() == Color::White;
-        let victim_white = victim.color() == Color::White;
+        let pair = &self.tables.pairs[attacker.index()][victim.index()];
         [0, 1].map(|side| {
-            // Whether the attacker is this side's, and the victim.
-            let own = white == (side == 0);
-            let victim_own = victim_white == (side == 0);
-            let start = self.tables.start[usize::from(!own)][kind.index()]
-                [usize::from(!victim_own)][victim_kind.index()];
-            let shape = shape(own, kind);
+            let start = pair.starts[side];
+            let shape = usize::from(pair.shapes[side]);
             let from = (from.index() ^ self.views[side]) & 63;
             let to = (to.index() ^ self.views[side]) & 63;
             let below = Bitboard((1u64 << to) - 1);
             let place =
                 self.tables.before[shape][from] + (self.tables.reach[shape][from] & below).count();
-            if start == NO_INPUT || (kind == victim_kind && to < from) {
+            if start == NO_INPUT || (pair.alike && to < from) {
                 NO_INPUT
             } else {
                 start + place
