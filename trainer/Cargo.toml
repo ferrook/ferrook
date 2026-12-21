@@ -46,6 +46,10 @@ name = "interleave"
 path = "src/interleave.rs"
 
 [[bin]]
+name = "pool"
+path = "src/pool.rs"
+
+[[bin]]
 name = "train"
 path = "src/train.rs"
 required-features = ["train"]
