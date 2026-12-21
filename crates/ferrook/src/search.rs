@@ -612,21 +612,27 @@ impl<'a> Search<'a> {
             }
         }
 
-        let mut moves = if root {
+        // The moves are generated only when needed. In check they are needed
+        // at once, as no pruning below returns without them; elsewhere the
+        // pruning returns from many nodes first, and until a node survives it,
+        // all that matters is whether there is a move, as a side without one
+        // is stalemated.
+        let in_check = position.in_check();
+        let generated = if root {
             let mut list = MoveList::new();
             for &mv in &self.root_moves {
                 list.push(mv);
             }
-            list
+            Some(list)
         } else {
-            position.legal_moves()
+            in_check.then(|| position.legal_moves())
         };
-        if moves.is_empty() {
-            return if position.in_check() {
-                -MATE + ply as Score
-            } else {
-                DRAW
-            };
+        let none = match &generated {
+            Some(moves) => moves.is_empty(),
+            None => !position.has_legal_move(),
+        };
+        if none {
+            return if in_check { -MATE + ply as Score } else { DRAW };
         }
         // Fifty moves without a capture or pawn move draw, unless the last
         // of them mated, which the empty move list above has caught.
@@ -635,7 +641,6 @@ impl<'a> Search<'a> {
         }
 
         let pv_node = beta - alpha > 1;
-        let in_check = position.in_check();
         // The static evaluation, never taken in check, where it means
         // little. It is kept per ply to tell whether the side to move is
         // improving: whether it beats the evaluation two plies earlier, or
@@ -739,11 +744,10 @@ impl<'a> Search<'a> {
                     && hit.bound != Bound::Lower
             });
             if !short {
+                debug_assert!(!root, "a static evaluation at a root");
                 let mut captures = MoveList::new();
-                for &mv in &moves {
-                    if (mv.is_capture() || mv.promotion() == Some(PieceKind::Queen))
-                        && see(position, mv) >= raised - eval
-                    {
+                for &mv in &position.legal_captures() {
+                    if see(position, mv) >= raised - eval {
                         captures.push(mv);
                     }
                 }
@@ -781,6 +785,8 @@ impl<'a> Search<'a> {
         if !root && depth >= IIR_MIN_DEPTH && table_move.is_none() {
             depth -= 1;
         }
+
+        let mut moves = generated.unwrap_or_else(|| position.legal_moves());
 
         // Singular extension: when the table's move scored at least so much
         // from nearly this depth, the node is searched again without it, at
