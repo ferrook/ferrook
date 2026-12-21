@@ -30,7 +30,8 @@
 //! **Pawn pairs.** Every unordered pair of pawns whose files differ by at most
 //! one, by the two pawns' ids (own or opponent's, and one of 48 squares on
 //! ranks 2–7, as the side sees them): 96 ids, [`PAIRS`] = 96 × 95 / 2 index
-//! slots, of which only pairs of neighbouring files are ever used.
+//! slots, of which only pairs on the same or neighbouring files are ever
+//! used.
 
 use std::sync::LazyLock;
 
