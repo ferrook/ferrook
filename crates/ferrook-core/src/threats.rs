@@ -182,7 +182,78 @@ pub fn pair_input(side: Color, mirror: usize, a: (Piece, Square), b: (Piece, Squ
     let id = |(pawn, square): (Piece, Square)| {
         usize::from(pawn.color() != side) * 48 + view(side, mirror, square) - 8
     };
-    let (x, y) = (id(a), id(b));
+    pair_of(id(a), id(b))
+}
+
+/// What [`Numbering`] gives a side for a threat that is no input of its.
+pub const NO_INPUT: u32 = u32::MAX;
+
+/// Numbers inputs for both sides at once, as the updates of a move need them
+/// (see [`Board::threat_changes`]): White's number, then Black's, the ones
+/// [`threat_input`] and [`pair_input`] give each side alone.
+#[derive(Clone, Copy)]
+pub struct Numbering {
+    tables: &'static Tables,
+    /// What each side's view of a square is, by exclusive or with its index.
+    views: [usize; 2],
+}
+
+impl Numbering {
+    /// For sides seeing the board with `mirrors`, White's then Black's (see
+    /// [`mirror_of`]).
+    pub fn new(mirrors: [usize; 2]) -> Numbering {
+        Numbering {
+            tables: &TABLES,
+            views: [mirrors[0], mirrors[1] ^ 56],
+        }
+    }
+
+    /// Both sides' inputs for the threat of `attacker` on `from` against
+    /// `victim` on `to` (which `from` attacks), or [`NO_INPUT`]. Neither
+    /// piece is a king.
+    #[inline]
+    pub fn threat(self, attacker: Piece, from: Square, victim: Piece, to: Square) -> [u32; 2] {
+        let (kind, victim_kind) = (attacker.kind(), victim.kind());
+        debug_assert!(kind != PieceKind::King && victim_kind != PieceKind::King);
+        let white = attacker.color() == Color::White;
+        let victim_white = victim.color() == Color::White;
+        [0, 1].map(|side| {
+            // Whether the attacker is this side's, and the victim.
+            let own = white == (side == 0);
+            let victim_own = victim_white == (side == 0);
+            let start = self.tables.start[usize::from(!own)][kind.index()]
+                [usize::from(!victim_own)][victim_kind.index()];
+            let shape = shape(own, kind);
+            let from = (from.index() ^ self.views[side]) & 63;
+            let to = (to.index() ^ self.views[side]) & 63;
+            let below = Bitboard((1u64 << to) - 1);
+            let place =
+                self.tables.before[shape][from] + (self.tables.reach[shape][from] & below).count();
+            if start == NO_INPUT || (kind == victim_kind && to < from) {
+                NO_INPUT
+            } else {
+                start + place
+            }
+        })
+    }
+
+    /// Both sides' inputs for the pawns `a` and `b` (on files at most one
+    /// apart).
+    #[inline]
+    pub fn pair(self, a: (Piece, Square), b: (Piece, Square)) -> [u32; 2] {
+        [0, 1].map(|side| {
+            let id = |(pawn, square): (Piece, Square)| {
+                let own = (pawn.color() == Color::White) == (side == 0);
+                usize::from(!own) * 48 + ((square.index() ^ self.views[side]) & 63) - 8
+            };
+            pair_of(id(a), id(b)) as u32
+        })
+    }
+}
+
+/// The pair input of the pawns with ids `x` and `y` (see [`pair_input`]).
+#[inline]
+fn pair_of(x: usize, y: usize) -> usize {
     let (i, j) = (x.min(y), x.max(y));
     i * (2 * 96 - i - 1) / 2 + (j - i - 1)
 }
@@ -285,15 +356,12 @@ impl Board {
         )
     }
 
-    /// The pieces other than kings that attack `square`, with `occupied`.
-    fn attackers(&self, square: Square, occupied: Bitboard) -> Bitboard {
-        let (diagonal, straight) = self.sliders();
+    /// The pawns and knights that attack `square`.
+    fn leapers(&self, square: Square) -> Bitboard {
         let [white, black] = self.by_color;
         (attacks::pawn_attacks(Color::Black, square) & white & self.pawns())
             | (attacks::pawn_attacks(Color::White, square) & black & self.pawns())
             | (attacks::knight_attacks(square) & self.by_kind[PieceKind::Knight.index()])
-            | (attacks::bishop_attacks(square, occupied) & diagonal)
-            | (attacks::rook_attacks(square, occupied) & straight)
     }
 
     /// Calls `input` with the index of each threat input present for `side`.
@@ -342,20 +410,32 @@ impl Board {
         let occupied = self.occupied();
         let victims = occupied & !self.kings();
         let piece = self.at(square);
+        // The square's diagonals and its rank and file, each up to the first
+        // piece either way: what a bishop and a rook on it attack, and so
+        // the sliders that attack it, which are also those it blocks.
+        let diagonals = attacks::bishop_attacks(square, occupied);
+        let straights = attacks::rook_attacks(square, occupied);
+        let (diagonal, straight) = self.sliders();
+        let sliders = (diagonals & diagonal) | (straights & straight);
+        let reached = match piece.kind() {
+            PieceKind::Pawn => attacks::pawn_attacks(piece.color(), square),
+            PieceKind::Knight => attacks::knight_attacks(square),
+            PieceKind::Bishop => diagonals,
+            PieceKind::Rook => straights,
+            PieceKind::Queen => diagonals | straights,
+            PieceKind::King => Bitboard::EMPTY,
+        };
+        for to in reached & victims {
+            change(piece, square, self.at(to), to, sign);
+        }
         if piece.kind() != PieceKind::King {
-            for to in reach(piece, square, occupied) & victims {
-                change(piece, square, self.at(to), to, sign);
-            }
-            for from in self.attackers(square, occupied) {
+            for from in self.leapers(square) | sliders {
                 change(self.at(from), from, piece, square, sign);
             }
         }
         // Each slider attacking the square reaches, without the piece, the
         // first piece beyond it on the same line, and only that one more.
-        let (diagonal, straight) = self.sliders();
-        let blocked = (attacks::bishop_attacks(square, occupied) & diagonal)
-            | (attacks::rook_attacks(square, occupied) & straight);
-        for from in blocked {
+        for from in sliders {
             // Squares are numbered monotonically along a line, so the piece
             // past `square` is the lowest occupied square past it when the
             // line runs up from the slider, the highest when it runs down.
@@ -390,11 +470,16 @@ impl Board {
         if piece.kind() != PieceKind::Pawn {
             return;
         }
-        let pawns = self.pawns().without(square);
-        for other in pawns {
-            if other.file().abs_diff(square.file()) <= 1 {
-                change((piece, square), (self.at(other), other), sign);
-            }
+        let file = square.file();
+        let mut near = Bitboard::file(file);
+        if file > 0 {
+            near |= Bitboard::file(file - 1);
+        }
+        if file < 7 {
+            near |= Bitboard::file(file + 1);
+        }
+        for other in (self.pawns() & near).without(square) {
+            change((piece, square), (self.at(other), other), sign);
         }
     }
 }
@@ -676,6 +761,80 @@ mod tests {
                 "{moves} moves, {views} views changed"
             );
         }
+    }
+
+    #[test]
+    fn numbering_both_sides_matches_numbering_each() {
+        // On random boards, every threat between two pieces other than kings
+        // and every pawn pair, numbered for both sides at once and for each
+        // side alone, for all four pairs of mirrors.
+        let mut rng = SplitMix64::new(76);
+        let mut inputs = 0;
+        for _ in 0..200 {
+            let mut squares: Vec<Square> = Square::all().collect();
+            for i in (1..64).rev() {
+                squares.swap(i, rng.below(i as u64 + 1) as usize);
+            }
+            let mut pieces = vec![
+                (squares[0], Piece::new(Color::White, PieceKind::King)),
+                (squares[1], Piece::new(Color::Black, PieceKind::King)),
+            ];
+            for &square in &squares[2..2 + rng.below(29) as usize] {
+                let color = if rng.below(2) == 0 {
+                    Color::White
+                } else {
+                    Color::Black
+                };
+                let kind = if (1..=6).contains(&square.rank()) {
+                    KINDS[rng.below(5) as usize]
+                } else {
+                    KINDS[1 + rng.below(4) as usize]
+                };
+                pieces.push((square, Piece::new(color, kind)));
+            }
+            let board = Board::from_pieces(pieces);
+            let occupied = board.occupied();
+            let victims = occupied & !board.kings();
+            for mirrors in [[0, 0], [0, 7], [7, 0], [7, 7]] {
+                let numbering = Numbering::new(mirrors);
+                for from in victims {
+                    let attacker = board.at(from);
+                    for to in reach(attacker, from, occupied) & victims {
+                        let victim = board.at(to);
+                        let both = numbering.threat(attacker, from, victim, to);
+                        for side in Color::ALL {
+                            let alone = threat_input(
+                                side,
+                                mirrors[side.index()],
+                                attacker,
+                                from,
+                                victim,
+                                to,
+                            );
+                            assert_eq!(
+                                both[side.index()],
+                                alone.map_or(NO_INPUT, |input| input as u32)
+                            );
+                            inputs += usize::from(alone.is_some());
+                        }
+                    }
+                }
+                let pawns = board.pawns();
+                for a in pawns {
+                    for b in pawns {
+                        if a != b && a.file().abs_diff(b.file()) <= 1 {
+                            let (x, y) = ((board.at(a), a), (board.at(b), b));
+                            let both = numbering.pair(x, y);
+                            for side in Color::ALL {
+                                let alone = pair_input(side, mirrors[side.index()], x, y);
+                                assert_eq!(both[side.index()] as usize, alone);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(inputs > 10_000, "{inputs} threat inputs compared");
     }
 
     #[test]

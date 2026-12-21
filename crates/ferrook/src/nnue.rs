@@ -856,26 +856,13 @@ const MAX_PAIRS: i32 = 16 * 15 / 2;
 /// columns in 16 bits, exact under the loader's bound (see
 /// [`MAX_THREATS`]), added to the piece-square layers at evaluation
 /// ([`Accumulator::evaluate_with`]).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreatSums {
     /// White's, then Black's.
     sides: [[i16; THREAT_WIDTH]; 2],
     /// Which way each side saw the board (see [`threats::mirror_of`]).
     mirrors: [usize; 2],
-    /// Room for each side's change over the move that led here, in 16 bits
-    /// (see [`ThreatSums::apply_from`]); no part of the sums.
-    scratch: [[i16; THREAT_WIDTH]; 2],
 }
-
-/// Sums are equal when they hold the same values for the same views; the
-/// scratch is left out.
-impl PartialEq for ThreatSums {
-    fn eq(&self, other: &ThreatSums) -> bool {
-        self.sides == other.sides && self.mirrors == other.mirrors
-    }
-}
-
-impl Eq for ThreatSums {}
 
 /// Adds an int8 `column` to `sums`, wrapping, which the loader's bound
 /// keeps exact.
@@ -891,7 +878,6 @@ impl ThreatSums {
         let mut sums = ThreatSums {
             sides: [[0; THREAT_WIDTH]; 2],
             mirrors: Color::ALL.map(|side| board.mirror(side)),
-            scratch: [[0; THREAT_WIDTH]; 2],
         };
         for side in Color::ALL {
             sums.sum(network, board, side);
@@ -920,84 +906,48 @@ impl ThreatSums {
     /// board before the move, is played forward by `change`: each piece the
     /// move removes taken off, then each it adds put on, every step giving
     /// the inputs it makes and breaks (see
-    /// [`threats::Board::threat_changes`]). Their columns are summed into a
-    /// 16-bit change a side, then added to the parent's sums: the change is
-    /// exact, as at most [`MOVE_COLUMNS`] int8 columns cannot carry it past
-    /// 16 bits. A side whose king crosses the middle sees the board the other
-    /// way round, every input changed: its sums are taken afresh from the
-    /// board after the move.
+    /// [`threats::Board::threat_changes`]). Both sides' numbers for them go
+    /// into `list`, then each side's columns onto the parent's sums in one
+    /// pass (see [`simd::accumulate`]). A side whose king crosses the middle
+    /// sees the board the other way round, every input changed: its sums are
+    /// taken afresh from the board after the move.
     pub fn apply_from(
         &mut self,
         parent: &ThreatSums,
         network: &Network,
         board: &mut threats::Board,
         change: &Change,
+        list: &mut ThreatList,
     ) {
-        let columns = &network.threat_weights;
         let mut mirrors = parent.mirrors;
         for &(piece, square) in change.added() {
             if piece.kind() == PieceKind::King {
                 mirrors[piece.color().index()] = threats::mirror_of(square);
             }
         }
-        let fresh = [0, 1].map(|side| mirrors[side] != parent.mirrors[side]);
         self.mirrors = mirrors;
-        let [white, black] = &mut self.scratch;
-        let mut changes = [Change16::new(white), Change16::new(black)];
-        let mut step = |board: &threats::Board, square: Square, sign: i32| {
-            board.threat_changes(square, sign, |attacker, from, victim, to, sign| {
-                for side in Color::ALL {
-                    let s = side.index();
-                    if fresh[s] {
-                        continue;
-                    }
-                    if let Some(input) =
-                        threats::threat_input(side, mirrors[s], attacker, from, victim, to)
-                    {
-                        changes[s].push(&columns[input], sign);
-                    }
-                }
-            });
-            board.pair_changes(square, sign, |a, b, sign| {
-                for side in Color::ALL {
-                    let s = side.index();
-                    if !fresh[s] {
-                        let input = threats::THREATS + threats::pair_input(side, mirrors[s], a, b);
-                        changes[s].push(&columns[input], sign);
-                    }
-                }
-            });
-        };
+        let numbering = threats::Numbering::new(mirrors);
+        list.clear();
         for &(_, square) in change.removed() {
-            step(board, square, -1);
+            list.step(board, numbering, square, -1);
             board.take(square);
         }
         for &(piece, square) in change.added() {
             board.put(square, piece);
-            step(board, square, 1);
+            list.step(board, numbering, square, 1);
         }
-        // What each side does with its change: none, no columns (the
-        // parent's sums), or sums from the parent's and the change.
-        let outcome = changes.map(|mut change| {
-            change.flush();
-            (change.count, change.started)
-        });
         for side in Color::ALL {
             let s = side.index();
-            let (count, started) = outcome[s];
-            debug_assert!(count <= MOVE_COLUMNS, "{count} columns in one move");
-            if fresh[s] {
-                self.sum(network, board, side);
-            } else if started {
-                for ((sum, &from), &delta) in self.sides[s]
-                    .iter_mut()
-                    .zip(&parent.sides[s])
-                    .zip(&self.scratch[s])
-                {
-                    *sum = from.wrapping_add(delta);
-                }
+            if mirrors[s] == parent.mirrors[s] {
+                simd::accumulate(
+                    &mut self.sides[s],
+                    &parent.sides[s],
+                    &network.threat_weights,
+                    list.broken(s),
+                    list.made(s),
+                );
             } else {
-                self.sides[s] = parent.sides[s];
+                self.sum(network, board, side);
             }
         }
     }
@@ -1012,106 +962,75 @@ impl ThreatSums {
 /// king steps reporting only the threats the king blocks, 8 each: 153.
 const MOVE_COLUMNS: usize = 153;
 
-// So a move's change of int8 columns, whatever their weights, fits in 16
-// bits, and its wrapping sum is exact.
-const _: () = assert!(MOVE_COLUMNS as i32 * 128 <= i16::MAX as i32);
-
-/// A column of zeros, which fills a partial batch of [`Change16`].
-static ZERO_COLUMN: Layer8 = Layer8([0; THREAT_WIDTH]);
-
-/// One side's change of threat sums over a move, in 16 bits, wrapping (see
-/// [`ThreatSums::apply_from`]), summed into a borrowed array: its columns are
-/// gathered four at a time, those to add apart from those to subtract, and
-/// each four summed in one pass, the first four written rather than added,
-/// so the array needs no clearing.
-struct Change16<'a, 'b> {
-    sums: &'b mut [i16; THREAT_WIDTH],
-    /// Whether `sums` holds a change yet.
-    started: bool,
-    added: [&'a Layer8; 4],
-    adds: usize,
-    subtracted: [&'a Layer8; 4],
-    subs: usize,
-    /// The columns so far.
-    count: usize,
+/// The inputs one move makes and breaks, for both sides (see
+/// [`ThreatSums::apply_from`]). A search keeps one list and uses it for
+/// every move, so that no move pays for clearing it.
+pub struct ThreatList {
+    /// The inputs' numbers in the network's threat block (the pawn pairs
+    /// after the threats): by whether the move breaks or makes them, then by
+    /// side. One place more than a move can list, as [`ThreatList::push`]
+    /// writes before it knows whether a number counts.
+    inputs: [[[u32; MOVE_COLUMNS + 1]; 2]; 2],
+    /// How many of them count, in the same order.
+    counts: [[usize; 2]; 2],
 }
 
-impl<'a, 'b> Change16<'a, 'b> {
-    fn new(sums: &'b mut [i16; THREAT_WIDTH]) -> Change16<'a, 'b> {
-        Change16 {
-            sums,
-            started: false,
-            added: [&ZERO_COLUMN; 4],
-            adds: 0,
-            subtracted: [&ZERO_COLUMN; 4],
-            subs: 0,
-            count: 0,
+impl ThreatList {
+    /// An empty list, on the heap, as it is a few kilobytes long.
+    pub fn new() -> Box<ThreatList> {
+        Box::new(ThreatList {
+            inputs: [[[0; MOVE_COLUMNS + 1]; 2]; 2],
+            counts: [[0; 2]; 2],
+        })
+    }
+
+    fn clear(&mut self) {
+        self.counts = [[0; 2]; 2];
+    }
+
+    /// Lists what the piece on `square` makes, just put on `board` with
+    /// `sign` 1, or breaks, just before it is taken off, with `sign` −1.
+    #[inline]
+    fn step(
+        &mut self,
+        board: &threats::Board,
+        numbering: threats::Numbering,
+        square: Square,
+        sign: i32,
+    ) {
+        board.threat_changes(square, sign, |attacker, from, victim, to, sign| {
+            self.push(numbering.threat(attacker, from, victim, to), sign);
+        });
+        board.pair_changes(square, sign, |a, b, sign| {
+            let pairs = numbering
+                .pair(a, b)
+                .map(|pair| threats::THREATS as u32 + pair);
+            self.push(pairs, sign);
+        });
+    }
+
+    /// Lists White's and Black's numbers for one input, made with a positive
+    /// `sign` and broken otherwise. The number is written first and counted
+    /// only if it is one, so that a side for which the threat is no input
+    /// costs no branch.
+    #[inline]
+    fn push(&mut self, inputs: [u32; 2], sign: i32) {
+        let made = usize::from(sign > 0);
+        for (side, input) in inputs.into_iter().enumerate() {
+            let count = &mut self.counts[made][side];
+            self.inputs[made][side][*count] = input;
+            *count += usize::from(input != threats::NO_INPUT);
         }
     }
 
-    fn push(&mut self, column: &'a Layer8, sign: i32) {
-        self.count += 1;
-        if sign > 0 {
-            self.added[self.adds] = column;
-            self.adds += 1;
-            if self.adds == 4 {
-                let four = self.added;
-                self.sum_four::<false>(&four);
-                self.adds = 0;
-            }
-        } else {
-            self.subtracted[self.subs] = column;
-            self.subs += 1;
-            if self.subs == 4 {
-                let four = self.subtracted;
-                self.sum_four::<true>(&four);
-                self.subs = 0;
-            }
-        }
+    /// The inputs the move breaks for a side (0 White, 1 Black).
+    fn broken(&self, side: usize) -> &[u32] {
+        &self.inputs[0][side][..self.counts[0][side]]
     }
 
-    fn sum_four<const SUBTRACT: bool>(&mut self, columns: &[&Layer8; 4]) {
-        if self.started {
-            add_four::<SUBTRACT, false>(self.sums, columns);
-        } else {
-            add_four::<SUBTRACT, true>(self.sums, columns);
-            self.started = true;
-        }
-    }
-
-    /// Sums in the columns still waiting, the missing ones zeros.
-    fn flush(&mut self) {
-        if self.adds > 0 {
-            self.added[self.adds..].fill(&ZERO_COLUMN);
-            let four = self.added;
-            self.sum_four::<false>(&four);
-            self.adds = 0;
-        }
-        if self.subs > 0 {
-            self.subtracted[self.subs..].fill(&ZERO_COLUMN);
-            let four = self.subtracted;
-            self.sum_four::<true>(&four);
-            self.subs = 0;
-        }
-    }
-}
-
-/// Adds four int8 columns to `sums`, or subtracts them for `SUBTRACT`,
-/// wrapping; with `SET`, `sums` is overwritten instead.
-#[inline(always)]
-fn add_four<const SUBTRACT: bool, const SET: bool>(
-    sums: &mut [i16; THREAT_WIDTH],
-    columns: &[&Layer8; 4],
-) {
-    let [a, b, c, d] = columns.map(|column| &column.0);
-    for k in 0..THREAT_WIDTH {
-        let four = i16::from(a[k]) + i16::from(b[k]) + i16::from(c[k]) + i16::from(d[k]);
-        let four = if SUBTRACT { four.wrapping_neg() } else { four };
-        sums[k] = if SET {
-            four
-        } else {
-            sums[k].wrapping_add(four)
-        };
+    /// The inputs the move makes for a side.
+    fn made(&self, side: usize) -> &[u32] {
+        &self.inputs[1][side][..self.counts[1][side]]
     }
 }
 
@@ -1915,12 +1834,13 @@ mod tests {
             }
         }
         let rounds = 20;
+        let mut list = ThreatList::new();
         let mut next = moves[0].2.clone();
         let start = std::time::Instant::now();
         for _ in 0..rounds {
             for (board, change, sums) in &moves {
                 let mut board = board.clone();
-                next.apply_from(sums, &network, &mut board, change);
+                next.apply_from(sums, &network, &mut board, change, &mut list);
                 std::hint::black_box(&next);
             }
         }
@@ -1933,50 +1853,28 @@ mod tests {
         for _ in 0..repeats {
             for (board, change, sums) in hot {
                 let mut board = board.clone();
-                next.apply_from(sums, &network, &mut board, change);
+                next.apply_from(sums, &network, &mut board, change, &mut list);
                 std::hint::black_box(&next);
             }
         }
         let cached = start.elapsed().as_nanos() as f64 / (repeats * hot.len()) as f64;
         let start = std::time::Instant::now();
-        let mut checksum = 0usize;
         for _ in 0..rounds {
             for (board, change, sums) in &moves {
                 let mut board = board.clone();
-                let mirrors = sums.mirrors;
-                let mut step = |board: &threats::Board, square: Square, sign: i32| {
-                    board.threat_changes(square, sign, |attacker, from, victim, to, _| {
-                        for side in Color::ALL {
-                            let mirror = mirrors[side.index()];
-                            if let Some(i) =
-                                threats::threat_input(side, mirror, attacker, from, victim, to)
-                            {
-                                checksum = checksum.wrapping_add(i);
-                            }
-                        }
-                    });
-                    board.pair_changes(square, sign, |a, b, _| {
-                        for side in Color::ALL {
-                            checksum = checksum.wrapping_add(threats::pair_input(
-                                side,
-                                mirrors[side.index()],
-                                a,
-                                b,
-                            ));
-                        }
-                    });
-                };
+                let numbering = threats::Numbering::new(sums.mirrors);
+                list.clear();
                 for &(_, square) in change.removed() {
-                    step(&board, square, -1);
+                    list.step(&board, numbering, square, -1);
                     board.take(square);
                 }
                 for &(piece, square) in change.added() {
                     board.put(square, piece);
-                    step(&board, square, 1);
+                    list.step(&board, numbering, square, 1);
                 }
+                std::hint::black_box(&list.counts);
             }
         }
-        std::hint::black_box(checksum);
         let bookkeeping = start.elapsed().as_nanos() as f64 / (rounds * moves.len()) as f64;
         println!(
             "{} moves: update {full:.1} ns a move ({cached:.1} ns over 100 moves repeated), of which bookkeeping {bookkeeping:.1} ns",
@@ -2203,6 +2101,7 @@ mod tests {
         let games = if cfg!(debug_assertions) { 1 } else { 6 };
         for largest in [30, 91] {
             let network = threats_network_of(73, largest);
+            let mut list = ThreatList::new();
             let (mut moves, mut fresh) = (0, 0);
             for fen in FENS.iter().chain(KING_FENS) {
                 for _ in 0..games {
@@ -2216,7 +2115,8 @@ mod tests {
                         }
                         let mv = legal[rng.below(legal.len() as u64) as usize];
                         let mut next = sums.clone();
-                        next.apply_from(&sums, &network, &mut board, &Change::of(&position, mv));
+                        let change = Change::of(&position, mv);
+                        next.apply_from(&sums, &network, &mut board, &change, &mut list);
                         position.play(mv);
                         let expected =
                             ThreatSums::new(&network, &threats::Board::from_position(&position));
