@@ -92,8 +92,12 @@ tunables! {
     /// correction history.
     correction_weight_max = "CorrectionWeightMax": 17 in 2..=64;
     /// How far below the table's score, per ply of depth, the singular
-    /// extension's window lies, in centipawns.
-    se_margin = "SeMargin": 1 in 1..=16;
+    /// extension's window lies, in 1/16 centipawn.
+    se_margin = "SeMargin": 16 in 0..=160;
+    /// How far below the singular extension's window every other move must
+    /// fail for the table's move to be searched two plies deeper, in
+    /// centipawns.
+    se_double_margin = "SeDoubleMargin": 20 in 0..=100;
     /// How far above beta ProbCut's raised beta lies, in centipawns.
     probcut_margin = "ProbcutMargin": 206 in 50..=500;
 }

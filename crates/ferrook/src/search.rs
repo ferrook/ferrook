@@ -147,6 +147,9 @@ pub struct Search<'a> {
     evals: [Option<Score>; MAX_PLY],
     /// Per ply, the move a singular-extension search leaves out there.
     excluded: [Option<Move>; MAX_PLY],
+    /// Per ply, how many moves of the current line up to the one searched
+    /// from there were extended by two plies.
+    doubles: [i32; MAX_PLY],
     /// Per ply, the piece and destination of the move being searched from
     /// there, or `None` for a null move.
     played: [Option<(usize, usize)>; MAX_PLY],
@@ -330,6 +333,7 @@ impl<'a> Search<'a> {
             histories,
             evals: [None; MAX_PLY],
             excluded: [None; MAX_PLY],
+            doubles: [0; MAX_PLY],
             played: [None; MAX_PLY],
             accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
             threat_sums: threat_sums(&network, root),
@@ -554,6 +558,9 @@ impl<'a> Search<'a> {
         // Set when this is the search of a singular extension, which leaves
         // the table's move out: it takes no cutoff from the table.
         let excluded = self.excluded[ply];
+        // How many moves of the line that led here were extended by two plies.
+        let doubles = ply.checked_sub(1).map_or(0, |parent| self.doubles[parent]);
+        self.doubles[ply] = doubles;
         let key = position.key();
         let hit = self.table.probe(key, ply);
         if let Some(hit) = hit
@@ -822,12 +829,17 @@ impl<'a> Search<'a> {
         // Singular extension: when the table's move scored at least so much
         // from nearly this depth, the node is searched again without it, at
         // half the depth, on a null window a margin below that score. If
-        // every other move fails low there, the table's move is singular
-        // and is searched one ply deeper (CPW, "Singular Extensions"). If
-        // instead the window lies at or above beta, another move reaches
-        // beta too, and the node fails high at once (CPW, "Multi-Cut"). Not
-        // at the root, nor past twice the iteration's depth.
-        let mut singular = None;
+        // every other move fails low there, the table's move is singular and
+        // is searched one ply deeper (CPW, "Singular Extensions"), or two off
+        // the principal variation if the others fall short by a further
+        // margin, which only so many moves of a line may get. If instead
+        // another move reaches beta too, the node fails high at once with
+        // that move's score (CPW, "Multi-Cut"; the second clean-room report
+        // of M7 found this score returned in Hobbes). Failing that, where the
+        // table's move should fail high but is not alone, it is searched one
+        // ply shallower. Not at the root, nor past twice the iteration's
+        // depth.
+        let mut extension = 0;
         if let Some(hit) = hit
             && let Some(table_move) = table_move
             && !root
@@ -839,7 +851,7 @@ impl<'a> Search<'a> {
             && hit.score.abs() < MATE_BOUND
             && moves.contains(&table_move)
         {
-            let singular_beta = hit.score - tune::se_margin() * depth;
+            let singular_beta = hit.score - tune::se_margin() * depth / 16;
             self.excluded[ply] = Some(table_move);
             let score = self.negamax(
                 position,
@@ -856,9 +868,16 @@ impl<'a> Search<'a> {
                 return 0;
             }
             if score < singular_beta {
-                singular = Some(table_move);
-            } else if singular_beta >= beta {
-                return singular_beta;
+                let clearly = score < singular_beta - tune::se_double_margin();
+                extension = if clearly && !pv_node && doubles < SE_MAX_DOUBLES {
+                    2
+                } else {
+                    1
+                };
+            } else if score >= beta {
+                return score.min(MATE_BOUND - 1);
+            } else if hit.score >= beta || cut_node {
+                extension = -1;
             }
         }
 
@@ -877,7 +896,9 @@ impl<'a> Search<'a> {
             if Some(mv) == excluded {
                 continue;
             }
-            let new_depth = depth - 1 + i32::from(Some(mv) == singular);
+            let extension = if Some(mv) == table_move { extension } else { 0 };
+            let new_depth = depth - 1 + extension;
+            self.doubles[ply] = doubles + i32::from(extension == 2);
             // Late-move pruning: near the horizon, off the principal
             // variation and out of check, once enough quiet moves have
             // failed, the remaining ones are skipped. Only after a move that
@@ -1663,7 +1684,10 @@ const PROBCUT_MIN_DEPTH: i32 = 5;
 const PROBCUT_REDUCTION: i32 = 3;
 
 /// The least depth at which the table's move may get a singular extension.
-const SE_MIN_DEPTH: i32 = 8;
+const SE_MIN_DEPTH: i32 = 6;
+
+/// The most moves of one line that are extended by two plies.
+const SE_MAX_DOUBLES: i32 = 6;
 
 /// The least depth at which a node without a move from the table is
 /// searched one ply shallower.
