@@ -135,6 +135,9 @@ pub struct Search<'a> {
     /// on the search path, or 0: positions before it cannot repeat.
     null_barrier: usize,
     root_moves: Vec<Move>,
+    /// The last root move that raised alpha in the current iteration, with its
+    /// score, for an iteration that is cut short.
+    root_best: Option<(Move, Score)>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_length: [usize; MAX_PLY],
     histories: &'a mut Histories,
@@ -333,6 +336,7 @@ impl<'a> Search<'a> {
             root_index: history.len(),
             null_barrier: 0,
             root_moves,
+            root_best: None,
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
             pv_length: [0; MAX_PLY],
             histories,
@@ -395,7 +399,8 @@ impl<'a> Search<'a> {
     }
 
     /// Searches deeper and deeper until a limit is reached, and returns the
-    /// best move of the last completed iteration.
+    /// best move of the last completed iteration, or a better one that the
+    /// iteration cut short by the limit had already found.
     pub fn run(&mut self, root: &Position) -> Outcome {
         // Once per search: the main thread marks it, not its helpers.
         if !self.helper {
@@ -436,8 +441,30 @@ impl<'a> Search<'a> {
         for depth in 1..=max_depth {
             self.seldepth = 0;
             self.root_depth = depth as i32;
+            self.root_best = None;
             let score = self.aspiration(root, depth as i32, previous);
             if self.aborted {
+                // The root starts with the table's move, nearly always the
+                // last iteration's best. A move that raised alpha after it is
+                // better, although the rest of the iteration is missing (CPW,
+                // "Iterative Deepening", section "How it Works").
+                if let Some((mv, score)) = self.root_best
+                    && outcome.best_move != Some(mv)
+                {
+                    if self.pv_length[0] == 0 || self.pv[0][0] != mv {
+                        self.pv[0][0] = mv;
+                        self.pv_length[0] = 1;
+                    }
+                    outcome = Outcome {
+                        best_move: Some(mv),
+                        score,
+                        pv: self.pv[0][..self.pv_length[0]].to_vec(),
+                        nodes: self.nodes,
+                    };
+                    if self.verbose {
+                        self.report(depth, score);
+                    }
+                }
                 break;
             }
             let drop = if depth > 1 && previous.abs() < MATE_BOUND && score.abs() < MATE_BOUND {
@@ -501,27 +528,38 @@ impl<'a> Search<'a> {
     }
 
     /// Searches the root to `depth` in a window around `guess`, the previous
-    /// iteration's score. A score at or below the window's lower end moves
-    /// that end down past it, and the upper end halfway towards it; a score
-    /// at or above the upper end moves that end up past it. Each failure
-    /// widens the next step by half, until the score lies inside.
+    /// iteration's score, the wider the further that lies from zero: large
+    /// scores change more from one iteration to the next. A score at or below
+    /// the window's lower end moves that end down past it, and the upper end
+    /// halfway towards it; a score at or above the upper end moves that end
+    /// up past it, and the next search is a ply shallower, by up to three
+    /// plies in a row: the move that did better than expected is then likely
+    /// to be played, and the next iteration searches it in full (the M4
+    /// clean-room report found this in Stockfish, Reckless, Viridithas,
+    /// Ethereal and Weiss). Each failure widens the next step by half, until
+    /// the score lies inside.
     fn aspiration(&mut self, root: &Position, depth: i32, guess: Score) -> Score {
         if depth < ASPIRATION_MIN_DEPTH || guess.abs() >= MATE_BOUND {
             return self.negamax(root, depth, 0, -INFINITY, INFINITY, false);
         }
-        let mut delta = tune::aspiration_window();
+        let mut delta = tune::aspiration_window() + guess.abs().min(2_000).pow(2) / 16_384;
         let mut alpha = (guess - delta).max(-INFINITY);
         let mut beta = (guess + delta).min(INFINITY);
+        let mut shallower = 0;
         loop {
-            let score = self.negamax(root, depth, 0, alpha, beta, false);
+            let score = self.negamax(root, depth - shallower, 0, alpha, beta, false);
             if self.aborted {
                 return score;
             }
             if score <= alpha {
                 beta = (alpha + beta) / 2;
                 alpha = (score - delta).max(-INFINITY);
+                shallower = 0;
             } else if score >= beta {
                 beta = (score + delta).min(INFINITY);
+                if score < MATE_BOUND {
+                    shallower = (shallower + 1).min(3);
+                }
             } else {
                 return score;
             }
@@ -1058,6 +1096,9 @@ impl<'a> Search<'a> {
                 if score > alpha {
                     alpha = score;
                     self.update_pv(ply, mv);
+                    if root {
+                        self.root_best = Some((mv, score));
+                    }
                     if score >= beta {
                         if is_quiet(mv) {
                             // The cutoff move gains, up to twice as much the

@@ -28,12 +28,12 @@
 //! same window as the rest, and the reserve stays that of a 100 ms
 //! increment, until the cap of four-fifths of the clock takes over.
 //!
-//! An iteration that does not finish is thrown away, so the search does not
-//! start one that is unlikely to finish: see [`Budget::starts_another`]. That
-//! keeps the time per move near the soft limit on average. Without it, an
-//! iteration begun just before the soft limit usually ran into the hard one,
-//! the engine spent about twice its plan, and at 8+0.08 it spent most of its
-//! clock within 25 moves.
+//! Of an iteration that does not finish, at most a better move is kept, so the
+//! search does not start one that is unlikely to finish: see
+//! [`Budget::starts_another`]. That keeps the time per move near the soft limit
+//! on average. Without it, an iteration begun just before the soft limit
+//! usually ran into the hard one, the engine spent about twice its plan, and at
+//! 8+0.08 it spent most of its clock within 25 moves.
 
 use std::time::Duration;
 
