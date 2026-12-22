@@ -13,7 +13,7 @@
 //! see how often each special case came up.
 
 use ferrook_core::rng::SplitMix64;
-use ferrook_core::{Move, Position};
+use ferrook_core::{Bitboard, Color, Move, Position, Square};
 use shakmaty::fen::Fen;
 use shakmaty::uci::UciMove;
 use shakmaty::{CastlingMode, Chess, EnPassantMode, Position as _};
@@ -112,6 +112,12 @@ fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<Stri
     let their_fen = Fen::from_position(theirs, EnPassantMode::Legal).to_string();
     assert_eq!(fen, their_fen, "the FEN differs");
     assert_eq!(ours.check_invariants(), Ok(()), "in {fen}");
+    for by in Color::ALL {
+        let attacked: Bitboard = Square::all()
+            .filter(|&square| ours.is_attacked(square, by, ours.occupied()))
+            .collect();
+        assert_eq!(ours.attacks_of(by), attacked, "{by:?}'s attacks in {fen}");
+    }
     for &mv in &legal {
         let mut child = ours.clone();
         child.play(mv);

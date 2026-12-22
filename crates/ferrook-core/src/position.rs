@@ -253,6 +253,31 @@ impl Position {
         (self.attackers_to(square, occupied) & self.by_color(by)).any()
     }
 
+    /// Every square that some piece of `by` attacks, its own pieces' squares
+    /// included where another piece protects them.
+    pub fn attacks_of(&self, by: Color) -> Bitboard {
+        let occupied = self.occupied();
+        let pawns = self.pieces(by, PieceKind::Pawn);
+        let left = (pawns & !Bitboard::file(0)).0;
+        let right = (pawns & !Bitboard::file(7)).0;
+        let mut attacked = attacks::king_attacks(self.king(by))
+            | Bitboard(match by {
+                Color::White => left << 7 | right << 9,
+                Color::Black => left >> 9 | right >> 7,
+            });
+        for knight in self.pieces(by, PieceKind::Knight) {
+            attacked |= attacks::knight_attacks(knight);
+        }
+        let queens = self.pieces(by, PieceKind::Queen);
+        for slider in self.pieces(by, PieceKind::Bishop) | queens {
+            attacked |= attacks::bishop_attacks(slider, occupied);
+        }
+        for slider in self.pieces(by, PieceKind::Rook) | queens {
+            attacked |= attacks::rook_attacks(slider, occupied);
+        }
+        attacked
+    }
+
     /// Whether `mv`, which must be one of [`legal_moves`](Self::legal_moves),
     /// gives check: what [`in_check`](Self::in_check) says once it is played,
     /// without playing it.
