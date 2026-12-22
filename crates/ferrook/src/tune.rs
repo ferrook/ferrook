@@ -60,6 +60,17 @@ tunables! {
     /// A late quiet move is reduced one ply less for each this much of its
     /// ordering score.
     lmr_history_divisor = "LmrHistoryDivisor": 5345 in 2048..=32768;
+    /// How much less a late move is reduced on the principal variation, in
+    /// 1/1024 ply.
+    lmr_pv = "LmrPv": 1024 in 0..=3072;
+    /// The same for a move that gives check.
+    lmr_gives_check = "LmrGivesCheck": 1024 in 0..=3072;
+    /// How much more a late move is reduced when the side to move is not
+    /// improving, in 1/1024 ply.
+    lmr_not_improving = "LmrNotImproving": 1024 in 0..=3072;
+    /// How much more a late move is reduced at an expected cut node, in
+    /// 1/1024 ply.
+    lmr_cut_node = "LmrCutNode": 1024 in 0..=3072;
     /// Futility pruning's margin at depth 0, in centipawns.
     futility_base = "FutilityBase": 88 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.

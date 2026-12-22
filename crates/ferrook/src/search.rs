@@ -496,13 +496,13 @@ impl<'a> Search<'a> {
     /// widens the next step by half, until the score lies inside.
     fn aspiration(&mut self, root: &Position, depth: i32, guess: Score) -> Score {
         if depth < ASPIRATION_MIN_DEPTH || guess.abs() >= MATE_BOUND {
-            return self.negamax(root, depth, 0, -INFINITY, INFINITY);
+            return self.negamax(root, depth, 0, -INFINITY, INFINITY, false);
         }
         let mut delta = tune::aspiration_window();
         let mut alpha = (guess - delta).max(-INFINITY);
         let mut beta = (guess + delta).min(INFINITY);
         loop {
-            let score = self.negamax(root, depth, 0, alpha, beta);
+            let score = self.negamax(root, depth, 0, alpha, beta, false);
             if self.aborted {
                 return score;
             }
@@ -518,6 +518,14 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Searches `position` to `depth` in the window from `alpha` to `beta`.
+    ///
+    /// `cut_node` says that the node is expected to fail high: in a search
+    /// off the principal variation, cut nodes, which one good move settles,
+    /// and all nodes, where every move fails low, alternate (CPW, "Node
+    /// Types"; Knuth and Moore, 1975). A node searched at a reduced depth is
+    /// expected to refute its move, so it is a cut node; the principal
+    /// variation's nodes are neither.
     fn negamax(
         &mut self,
         position: &Position,
@@ -525,6 +533,7 @@ impl<'a> Search<'a> {
         ply: usize,
         mut alpha: Score,
         beta: Score,
+        cut_node: bool,
     ) -> Score {
         self.pv_length[ply] = ply;
         if depth <= 0 {
@@ -712,7 +721,7 @@ impl<'a> Search<'a> {
             self.keys.push(child.key());
             let barrier = std::mem::replace(&mut self.null_barrier, self.keys.len() - 1);
             let reduced = depth - 1 - null_move_reduction(depth);
-            let score = -self.negamax(&child, reduced, ply + 1, -beta, -beta + 1);
+            let score = -self.negamax(&child, reduced, ply + 1, -beta, -beta + 1, !cut_node);
             self.null_barrier = barrier;
             self.keys.pop();
             if self.aborted {
@@ -772,7 +781,14 @@ impl<'a> Search<'a> {
                     let mut score = -self.quiescence(&child, ply + 1, -raised, -raised + 1);
                     if score >= raised && !self.aborted {
                         let reduced = depth - 1 - PROBCUT_REDUCTION;
-                        score = -self.negamax(&child, reduced, ply + 1, -raised, -raised + 1);
+                        score = -self.negamax(
+                            &child,
+                            reduced,
+                            ply + 1,
+                            -raised,
+                            -raised + 1,
+                            !cut_node,
+                        );
                     }
                     self.keys.pop();
                     if self.aborted {
@@ -831,6 +847,7 @@ impl<'a> Search<'a> {
                 ply,
                 singular_beta - 1,
                 singular_beta,
+                cut_node,
             );
             self.excluded[ply] = None;
             // Its line is not this node's.
@@ -914,37 +931,49 @@ impl<'a> Search<'a> {
             // proves more cheaply. One that beats alpha at a node of the
             // principal variation is searched again with the full window,
             // for its exact score.
+            let next_cuts = !pv_node && !cut_node;
             let mut score = if i == 0 {
-                -self.negamax(&child, new_depth, ply + 1, -beta, -alpha)
+                -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
                 // Late-move reductions, for quiet moves other than the
-                // killers, neither out of check nor giving check: one ply
-                // less on the principal variation, one more when the side
-                // to move is not improving, and less or more as the move's
-                // history, its ordering score, is good or bad.
+                // killers, out of check: less on the principal variation and
+                // for a move that gives check, more when the side to move is
+                // not improving and at an expected cut node, and less or more
+                // as the move's history, its ordering score, is good or bad.
+                // The sum is kept in 1/1024 ply and rounded once, so that
+                // small parts of it count together.
                 let reduction = if depth >= LMR_MIN_DEPTH
                     && i >= LMR_MIN_INDEX
                     && is_quiet(mv)
                     && !self.killers[ply].contains(&Some(mv))
                     && !in_check
-                    && !child.in_check()
                 {
-                    let reduction = late_move_reduction(depth, i) - i32::from(pv_node)
-                        + i32::from(!improving)
-                        - order / tune::lmr_history_divisor();
-                    reduction.clamp(0, depth - 2)
+                    let reduction = late_move_reduction(depth, i)
+                        - tune::lmr_pv() * i32::from(pv_node)
+                        - tune::lmr_gives_check() * i32::from(child.in_check())
+                        + tune::lmr_not_improving() * i32::from(!improving)
+                        + tune::lmr_cut_node() * i32::from(cut_node)
+                        - order * 1024 / tune::lmr_history_divisor();
+                    (reduction >> 10).clamp(0, depth - 2)
                 } else {
                     0
                 };
-                let mut score =
-                    -self.negamax(&child, new_depth - reduction, ply + 1, -alpha - 1, -alpha);
+                let mut score = -self.negamax(
+                    &child,
+                    new_depth - reduction,
+                    ply + 1,
+                    -alpha - 1,
+                    -alpha,
+                    reduction > 0 || !cut_node,
+                );
                 if reduction > 0 && score > alpha && !self.aborted {
-                    score = -self.negamax(&child, new_depth, ply + 1, -alpha - 1, -alpha);
+                    score =
+                        -self.negamax(&child, new_depth, ply + 1, -alpha - 1, -alpha, !cut_node);
                 }
                 score
             };
             if i > 0 && pv_node && score > alpha && score < beta && !self.aborted {
-                score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha);
+                score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, false);
             }
             self.keys.pop();
             if self.aborted {
@@ -1534,14 +1563,14 @@ const LN_1024: [i32; 64] = [
 ];
 
 /// The reduction of the move at `index` (from 0) at `depth`, before
-/// adjustments: `lmr_base` / 1024 + ln(depth) · ln(index + 1) · 100 /
-/// `lmr_divisor`, rounded down. It grows slowly with both, so that a late
-/// move at a deep node loses a few plies.
+/// adjustments, in 1/1024 ply: `lmr_base` + 1024 · ln(depth) · ln(index + 1)
+/// · 100 / `lmr_divisor`. It grows slowly with both, so that a late move at a
+/// deep node loses a few plies.
 fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let depth = LN_1024[depth.clamp(1, 63) as usize];
     let number = LN_1024[(index + 1).min(63)];
     // At most 4243 * 4243 * 100 < 2^31.
-    (tune::lmr_base() * 1024 + depth * number * 100 / tune::lmr_divisor()) >> 20
+    tune::lmr_base() + ((depth * number * 100 / tune::lmr_divisor()) >> 10)
 }
 
 /// The greatest depth at which futility pruning applies.
@@ -1940,11 +1969,8 @@ mod tests {
             let exact = f64::from(tune::lmr_base()) / 1024.0
                 + f64::from(depth).ln() * ((index + 1).min(63) as f64).ln() * 100.0
                     / f64::from(tune::lmr_divisor());
-            let reduction = f64::from(late_move_reduction(depth, index));
-            assert!(
-                reduction <= exact + 0.01 && exact < reduction + 1.01,
-                "{depth} {index}"
-            );
+            let reduction = f64::from(late_move_reduction(depth, index)) / 1024.0;
+            assert!((reduction - exact).abs() < 0.01, "{depth} {index}");
         }
     }
 
