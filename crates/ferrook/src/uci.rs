@@ -133,11 +133,15 @@ impl Engine {
         let args = &words[start + 1..];
         match words[start] {
             "uci" => identify(),
-            "isready" => println!("readyok"),
+            "isready" => {
+                // The first use of the built-in network unpacks it: better
+                // here than on the first move's clock.
+                let _ = crate::nnue::current();
+                println!("readyok");
+            }
             "ucinewgame" => {
                 self.stop_search();
-                self.table_mut().clear();
-                self.histories = Some(new_histories(self.threads));
+                self.forget();
             }
             "position" => {
                 self.stop_search();
@@ -165,6 +169,12 @@ impl Engine {
         let megabytes = self.hash_megabytes;
         self.table
             .get_or_insert_with(|| TranspositionTable::new(megabytes))
+    }
+
+    /// Forgets everything that earlier searches found.
+    fn forget(&mut self) {
+        self.table_mut().clear();
+        self.histories = Some(new_histories(self.threads));
     }
 
     /// Stops the running search, if any, and waits for it to print its
@@ -318,6 +328,7 @@ impl Engine {
             "evalfile" => {
                 if value.is_empty() || value == BUILT_IN_NETWORK {
                     crate::nnue::choose(None);
+                    self.forget();
                 } else {
                     match crate::nnue::Network::from_file(std::path::Path::new(&value)) {
                         Ok(network) => {
@@ -326,6 +337,8 @@ impl Engine {
                                 network.name, network.hash
                             );
                             crate::nnue::choose(Some(network));
+                            // The table's scores are the old network's.
+                            self.forget();
                         }
                         Err(why) => println!("info string ignoring EvalFile: {why}"),
                     }
@@ -383,6 +396,10 @@ fn identify() {
     println!("uciok");
 }
 
+/// The longest time taken from a `go` command, in milliseconds: more than 30
+/// years, and small enough for the time manager's products.
+const MAX_TIME: u64 = 1 << 40;
+
 /// The limits of a `go` command. Unknown words are skipped; clock times
 /// below zero, which some GUIs send, count as zero.
 fn parse_go(args: &[&str]) -> Limits {
@@ -393,15 +410,16 @@ fn parse_go(args: &[&str]) -> Limits {
             .ok()
             .or_else(|| word.parse::<i64>().ok().map(|n| n.max(0) as u64))
     };
+    let time = |at: usize| number(at).map(|millis| millis.min(MAX_TIME));
     let mut at = 0;
     while at < args.len() {
         match args[at] {
-            "wtime" => limits.white_time = number(at + 1),
-            "btime" => limits.black_time = number(at + 1),
-            "winc" => limits.white_increment = number(at + 1).unwrap_or(0),
-            "binc" => limits.black_increment = number(at + 1).unwrap_or(0),
+            "wtime" => limits.white_time = time(at + 1),
+            "btime" => limits.black_time = time(at + 1),
+            "winc" => limits.white_increment = time(at + 1).unwrap_or(0),
+            "binc" => limits.black_increment = time(at + 1).unwrap_or(0),
             "movestogo" => limits.moves_to_go = number(at + 1).filter(|&moves| moves > 0),
-            "movetime" => limits.move_time = number(at + 1),
+            "movetime" => limits.move_time = time(at + 1),
             "depth" => {
                 limits.depth = number(at + 1).map(|depth| depth.min(u64::from(u32::MAX)) as u32)
             }
@@ -460,6 +478,13 @@ mod tests {
         assert_eq!(limits.black_time, Some(0));
         assert_eq!((limits.white_increment, limits.black_increment), (10, 20));
         assert_eq!(limits.moves_to_go, Some(5));
+
+        // No clock is long enough to overflow the time manager.
+        let most = u64::MAX.to_string();
+        let limits = parse_go(&["wtime", &most, "winc", &most, "movestogo", "1"]);
+        let budget = limits.budget(ferrook_core::Color::White).unwrap();
+        assert!(budget.soft.as_millis() > u128::from(MAX_TIME / 2));
+        assert!(budget.soft <= budget.hard);
 
         let limits = parse_go(
             &"searchmoves e2e4 d2d4 depth 7 nodes 5000 infinite"

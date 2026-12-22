@@ -304,6 +304,25 @@ fn ucinewgame_resets_the_search() {
 }
 
 #[test]
+fn a_new_network_starts_afresh() {
+    let network = concat!(env!("CARGO_MANIFEST_DIR"), "/networks/clean.bin");
+    let choose = format!("setoption name EvalFile value {network}");
+    let search = |engine: &mut Engine| {
+        engine.send("position startpos moves e2e4");
+        engine.send("go depth 7");
+        nodes(&engine.until("bestmove"))
+    };
+    let mut engine = Engine::start();
+    engine.send(&choose);
+    let fresh = search(&mut engine);
+    // What an earlier search found with the other network is forgotten.
+    let mut engine = Engine::start();
+    assert_ne!(search(&mut engine), fresh);
+    engine.send(&choose);
+    assert_eq!(search(&mut engine), fresh);
+}
+
+#[test]
 fn quits_even_during_a_search() {
     let mut engine = Engine::start();
     engine.send("go infinite");

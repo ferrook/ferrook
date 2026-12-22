@@ -565,7 +565,15 @@ impl<'a> Search<'a> {
         // How many moves of the line that led here were extended by two plies.
         let doubles = ply.checked_sub(1).map_or(0, |parent| self.doubles[parent]);
         self.doubles[ply] = doubles;
-        let key = position.key();
+        // A search of only some of the root's moves does not tell what the
+        // position is worth: it has a table entry of its own, and corrects no
+        // evaluation.
+        let restricted = root && !self.limits.search_moves.is_empty();
+        let key = if restricted {
+            !position.key()
+        } else {
+            position.key()
+        };
         let hit = self.table.probe(key, ply);
         if let Some(hit) = hit
             && !root
@@ -872,7 +880,7 @@ impl<'a> Search<'a> {
                     1
                 };
             } else if score >= beta {
-                return score.min(MATE_BOUND - 1);
+                return score;
             } else if hit.score >= beta || cut_node {
                 extension = -1;
             }
@@ -1051,6 +1059,7 @@ impl<'a> Search<'a> {
         // neither a capture nor a promotion as the best move, without a
         // mate score, and only in the direction its bound allows.
         if let Some(eval) = eval_here
+            && !restricted
             && best_move.is_none_or(is_quiet)
             && best_score.abs() < MATE_BOUND
             && match bound {
@@ -1916,6 +1925,22 @@ mod tests {
     }
 
     #[test]
+    fn no_mate_hides_behind_the_largest_other_score() {
+        // Multi-cut, which finds two mating moves in these endings, used to
+        // lower their score to just below every mate's, and with it the
+        // root's.
+        for (fen, depth) in [
+            ("8/6k1/3R4/8/6K1/8/8/8 w - - 0 1", 11),
+            ("8/6k1/3R4/8/6K1/8/8/8 w - - 0 1", 14),
+            ("8/8/8/6R1/8/k2K4/3p4/8 w - - 0 1", 11),
+            ("8/8/8/6R1/8/k2K4/3p4/8 w - - 0 1", 14),
+        ] {
+            let score = search(fen, depth).score;
+            assert!(!(20_000..MATE_BOUND).contains(&score), "{fen}: {score}");
+        }
+    }
+
+    #[test]
     fn finds_legals_mate_in_two() {
         // 1. Bxf7+ Ke7 2. Nd5#. At depth 4, razoring leaves the position
         // after 1. Bxf7+ Ke7, a queen down, to the quiescence search, which
@@ -2276,6 +2301,8 @@ mod tests {
         )
         .run(&position);
         assert_eq!(outcome.best_move.unwrap().to_string(), "a2a3");
+        // What that search found for a2a3 is not the position's score.
+        assert!(table.probe(position.key(), 0).is_none());
 
         let limits = Limits {
             nodes: Some(1_000),

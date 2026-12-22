@@ -122,6 +122,17 @@ impl Position {
                 ));
             }
         }
+        // No game has more, and the rest of Ferrook counts on it: a move list,
+        // for one, holds 256 moves (a search for the most that 16 pieces can
+        // have found 241).
+        for color in Color::ALL {
+            if self.by_color(color).count() > 16 {
+                return Err(FenError::IllegalPosition("a side has more than 16 pieces"));
+            }
+            if self.pieces(color, PieceKind::Pawn).count() > 8 {
+                return Err(FenError::IllegalPosition("a side has more than 8 pawns"));
+            }
+        }
         if (self.by_kind(PieceKind::Pawn) & (Bitboard::rank(0) | Bitboard::rank(7))).any() {
             return Err(FenError::IllegalPosition(
                 "a pawn stands on the first or last rank",
@@ -367,6 +378,10 @@ mod tests {
             "r3k3/8/8/8/8/8/8/4K3 w k - 0 1",
             "4k3/4R3/8/8/8/8/8/4K3 w - - 0 1",
             "3k4/8/8/8/8/8/8/3QK3 w - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/N7/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "QQQQQQQK/Q6Q/Q6Q/Q6Q/Q6Q/2Q4Q/pp5Q/kBNQQQQQ w - - 0 1",
+            "4k3/8/8/8/8/8/PPPPPPPP/P3K3 w - - 0 1",
+            "4k3/pppppppp/p7/8/8/8/8/4K3 w - - 0 1",
         ] {
             assert!(
                 matches!(Position::from_fen(fen), Err(FenError::IllegalPosition(_))),
