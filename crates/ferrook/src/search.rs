@@ -695,13 +695,18 @@ impl<'a> Search<'a> {
             && matches!((eval_here, self.evals[ply - 1]), (Some(here), Some(before)) if here > -before);
         // Nodes on the principal variation are not pruned on it.
         let static_eval = eval_here.filter(|_| !pv_node);
+        // What the pruning of whole nodes goes by, up to the null move: the
+        // table's score instead, where it knows better.
+        let node_eval = static_eval.map(|eval| hit.map_or(eval, |hit| hit.refine(eval)));
 
         // Reverse futility pruning: near the horizon, an evaluation that
         // beats beta by more than a margin growing with the depth is taken
         // to hold, and the node fails high without a search. The margin is
         // one ply smaller for a side that is improving, and again where the
         // opponent's last move made its own evaluation worse, as in Stockfish.
-        if let Some(eval) = static_eval
+        // The score returned lies halfway to beta, as the evaluation may not
+        // hold in full.
+        if let Some(eval) = node_eval
             && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
@@ -709,7 +714,7 @@ impl<'a> Search<'a> {
             let better = i32::from(improving) + i32::from(worsening);
             let margin = tune::rfp_margin() * depth - tune::rfp_improving() * better;
             if eval - margin >= beta {
-                return eval;
+                return beta + (eval - beta) * tune::rfp_blend() / 64;
             }
         }
 
@@ -717,7 +722,7 @@ impl<'a> Search<'a> {
         // unlikely to be lifted by a quiet move, so the quiescence search
         // decides, and if it fails low too, the node fails low with it (CPW,
         // "Razoring").
-        if let Some(eval) = static_eval
+        if let Some(eval) = node_eval
             && excluded.is_none()
             && depth <= RAZOR_MAX_DEPTH
             && alpha.abs() < MATE_BOUND
@@ -736,7 +741,8 @@ impl<'a> Search<'a> {
         // with a knight, bishop, rook or queen to move: with pawns and king
         // alone, passing could be the best move (zugzwang) and the test would
         // mislead.
-        if let Some(eval) = static_eval
+        let mut near_miss = false;
+        if let Some(eval) = node_eval
             && excluded.is_none()
             && depth >= NULL_MOVE_MIN_DEPTH
             && self.null_barrier != self.keys.len() - 1
@@ -763,6 +769,7 @@ impl<'a> Search<'a> {
                 // A mate found after passing is not a proof of mate.
                 return if score >= MATE_BOUND { beta } else { score };
             }
+            near_miss = score > beta - tune::null_move_near_miss();
         }
 
         let table_move = hit.and_then(|hit| hit.best_move);
@@ -771,8 +778,11 @@ impl<'a> Search<'a> {
         // material to lift the evaluation past a raised beta, and that a
         // quiescence search and then a search four plies shallower confirm
         // against that raised beta, makes the node fail high (CPW,
-        // "ProbCut", after Buro, here with captures only). Skipped when the
-        // table already shows the node short of the raised beta.
+        // "ProbCut", after Buro, here with captures only). The further the
+        // evaluation lies above beta, the shallower that search, by up to
+        // three plies more (the second clean-room report of M7 found this
+        // in Reckless and Viridithas). Skipped when the table already shows
+        // the node short of the raised beta.
         if let Some(eval) = static_eval
             && excluded.is_none()
             && depth >= PROBCUT_MIN_DEPTH
@@ -786,6 +796,8 @@ impl<'a> Search<'a> {
             });
             if !short {
                 debug_assert!(!root, "a static evaluation at a root");
+                let surplus = ((eval - beta) / tune::probcut_surplus()).clamp(0, 3);
+                let shallower = PROBCUT_REDUCTION + surplus;
                 self.quiet_played[ply] = None;
                 let mut captures = MoveList::new();
                 for &mv in &position.legal_captures() {
@@ -806,10 +818,9 @@ impl<'a> Search<'a> {
                     self.keys.push(child.key());
                     let mut score = -self.quiescence(&child, ply + 1, -raised, -raised + 1);
                     if score >= raised && !self.aborted {
-                        let reduced = depth - 1 - PROBCUT_REDUCTION;
                         score = -self.negamax(
                             &child,
-                            reduced,
+                            depth - 1 - shallower,
                             ply + 1,
                             -raised,
                             -raised + 1,
@@ -824,7 +835,7 @@ impl<'a> Search<'a> {
                         let found = Hit {
                             best_move: Some(mv),
                             score,
-                            depth: (depth - PROBCUT_REDUCTION) as u8,
+                            depth: (depth - shallower).max(1) as u8,
                             bound: Bound::Lower,
                             eval: network_eval,
                         };
@@ -838,8 +849,10 @@ impl<'a> Search<'a> {
         // Internal iterative reduction: without a move from the table, the
         // moves are searched in a poorer order, and the node is searched one
         // ply shallower instead of first searching to find a good move
-        // (CPW, "Internal Iterative Reductions"). Not at the root.
-        if !root && depth >= IIR_MIN_DEPTH && table_move.is_none() {
+        // (CPW, "Internal Iterative Reductions"). Not at the root. The same
+        // where the null move failed by very little: one ply less then
+        // suffices to show that a move reaches beta.
+        if near_miss || !root && depth >= IIR_MIN_DEPTH && table_move.is_none() {
             depth -= 1;
         }
 
@@ -1101,6 +1114,14 @@ impl<'a> Search<'a> {
             self.reward_last_move(ply, history_bonus(depth) * tune::prior_bonus() / 64);
         }
 
+        // A score above beta is a bound, found by a search that looked no
+        // further: the shallower that was, the closer to beta the score is
+        // taken to lie (the clean-room reports found such blends in Stockfish,
+        // Viridithas and PlentyChess, among others).
+        if best_score > beta && best_score < tablebase::WIN && beta > -tablebase::WIN {
+            let weight = tune::temper_main();
+            best_score = (best_score * depth * 64 + beta * weight) / (depth * 64 + weight);
+        }
         if let Some(ceiling) = tablebase_ceiling {
             best_score = best_score.min(ceiling);
         }

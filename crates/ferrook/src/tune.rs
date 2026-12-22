@@ -54,10 +54,22 @@ tunables! {
     /// improving, and again where the opponent's evaluation has got worse, in
     /// centipawns.
     rfp_improving = "RfpImproving": 92 in 0..=400;
+    /// How far reverse futility pruning's score lies from beta towards the
+    /// evaluation, in 1/64.
+    rfp_blend = "RfpBlend": 32 in 0..=64;
+    /// How much of a fail-high score's part above beta is taken off at depth 1,
+    /// less at greater ones, in 1/64 of the score's own weight.
+    temper_main = "TemperMain": 64 in 0..=256;
+    /// How far the evaluation lies above beta for each ply that ProbCut's
+    /// search is shallower, in centipawns.
+    probcut_surplus = "ProbcutSurplus": 300 in 50..=1500;
     /// How much shallower the search after a null move is, in 1/1024 ply.
     null_move_base = "NullMoveBase": 4096 in 1024..=8192;
     /// The same per ply of depth.
     null_move_per_depth = "NullMovePerDepth": 342 in 64..=768;
+    /// How little the search after a null move may fall short of beta for the
+    /// node to be searched one ply shallower, in centipawns.
+    null_move_near_miss = "NullMoveNearMiss": 40 in 0..=200;
     /// Razoring's margin per ply of depth, in centipawns.
     razor_margin = "RazorMargin": 193 in 50..=600;
     /// The constant term of the late-move reduction, in 1/1024 ply.

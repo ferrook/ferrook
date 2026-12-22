@@ -127,6 +127,23 @@ impl Hit {
             Bound::Upper => self.score <= alpha,
         }
     }
+
+    /// The static evaluation `eval`, or the score in its place where a search
+    /// knows better: where the score's bound puts the true value beyond
+    /// `eval`. A mate score is left out, as pruning margins mean nothing to
+    /// it.
+    pub fn refine(&self, eval: i32) -> i32 {
+        let better = match self.bound {
+            Bound::Exact => true,
+            Bound::Lower => self.score > eval,
+            Bound::Upper => self.score < eval,
+        };
+        if better && self.score.abs() < MATE_BOUND {
+            self.score
+        } else {
+            eval
+        }
+    }
 }
 
 pub struct TranspositionTable {
@@ -328,6 +345,24 @@ mod tests {
         assert_eq!(table.probe(43, 1).unwrap().score, -(MATE - 6));
         table.store(44, 3, found(None, 123, 10, Bound::Exact));
         assert_eq!(table.probe(44, 9).unwrap().score, 123);
+    }
+
+    #[test]
+    fn a_score_refines_an_evaluation_its_bound_puts_aside() {
+        let hit = |bound| found(None, 20, 3, bound);
+        assert_eq!(
+            (hit(Bound::Lower).refine(10), hit(Bound::Lower).refine(30)),
+            (20, 30)
+        );
+        assert_eq!(
+            (hit(Bound::Upper).refine(10), hit(Bound::Upper).refine(30)),
+            (10, 20)
+        );
+        assert_eq!(
+            (hit(Bound::Exact).refine(10), hit(Bound::Exact).refine(30)),
+            (20, 20)
+        );
+        assert_eq!(found(None, MATE - 8, 3, Bound::Exact).refine(30), 30);
     }
 
     #[test]
