@@ -13,7 +13,7 @@
 //! see how often each special case came up.
 
 use ferrook_core::rng::SplitMix64;
-use ferrook_core::{Bitboard, Color, Move, Position, Square};
+use ferrook_core::{Attacked, Bitboard, Color, Move, PieceKind, Position, Square};
 use shakmaty::fen::Fen;
 use shakmaty::uci::UciMove;
 use shakmaty::{CastlingMode, Chess, EnPassantMode, Position as _};
@@ -113,10 +113,21 @@ fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<Stri
     assert_eq!(fen, their_fen, "the FEN differs");
     assert_eq!(ours.check_invariants(), Ok(()), "in {fen}");
     for by in Color::ALL {
-        let attacked: Bitboard = Square::all()
-            .filter(|&square| ours.is_attacked(square, by, ours.occupied()))
-            .collect();
-        assert_eq!(ours.attacks_of(by), attacked, "{by:?}'s attacks in {fen}");
+        let attacked_with = |kinds: &[PieceKind]| -> Bitboard {
+            let attackers = kinds.iter().map(|&kind| ours.pieces(by, kind));
+            let attackers = attackers.fold(Bitboard::EMPTY, |all, pieces| all | pieces);
+            Square::all()
+                .filter(|&square| (ours.attackers_to(square, ours.occupied()) & attackers).any())
+                .collect()
+        };
+        use PieceKind::{Bishop, King, Knight, Pawn, Queen, Rook};
+        let expected = Attacked {
+            by_pawns: attacked_with(&[Pawn]),
+            by_minors: attacked_with(&[Pawn, Knight, Bishop]),
+            by_rooks: attacked_with(&[Pawn, Knight, Bishop, Rook]),
+            by_any: attacked_with(&[Pawn, Knight, Bishop, Rook, Queen, King]),
+        };
+        assert_eq!(ours.attacked(by), expected, "{by:?}'s attacks in {fen}");
     }
     for &mv in &legal {
         let mut child = ours.clone();

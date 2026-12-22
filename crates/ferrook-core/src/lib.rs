@@ -54,6 +54,6 @@ pub use list::List;
 pub use moves::{Move, MoveList};
 pub use perft::{divide, perft};
 pub use piece::{Color, Piece, PieceKind};
-pub use position::{CastlingRights, Position};
+pub use position::{Attacked, CastlingRights, Position};
 pub use square::Square;
 pub use unmake::{Undo, perft_unmake};

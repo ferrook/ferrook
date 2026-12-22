@@ -71,6 +71,9 @@ tunables! {
     /// How much more a late move is reduced at an expected cut node, in
     /// 1/1024 ply.
     lmr_cut_node = "LmrCutNode": 1024 in 0..=3072;
+    /// The weight of threats by lesser pieces in a quiet move's ordering
+    /// score, in 1/64.
+    threat_order_weight = "ThreatOrderWeight": 64 in 0..=256;
     /// Futility pruning's margin at depth 0, in centipawns.
     futility_base = "FutilityBase": 88 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.
@@ -88,6 +91,9 @@ tunables! {
     history_bonus_per_ply = "HistoryBonusPerPly": 165 in 16..=640;
     /// The largest history bonus of a cutoff.
     history_bonus_max = "HistoryBonusMax": 1324 in 200..=4000;
+    /// The bonus of the move that led to a node that failed low, in 1/64 of a
+    /// cutoff's.
+    prior_bonus = "PriorBonus": 64 in 0..=256;
     /// The largest weight, in 1/256, with which a search's result moves the
     /// correction history.
     correction_weight_max = "CorrectionWeightMax": 17 in 2..=64;

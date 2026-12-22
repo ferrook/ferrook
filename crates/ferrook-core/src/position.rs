@@ -112,6 +112,20 @@ impl fmt::Debug for CastlingRights {
     }
 }
 
+/// The squares that one side's pieces attack, by the worth of the pieces: its
+/// own pieces' squares included where another piece protects them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attacked {
+    /// The squares its pawns attack.
+    pub by_pawns: Bitboard,
+    /// The squares its pawns, knights or bishops attack.
+    pub by_minors: Bitboard,
+    /// The squares its pawns, knights, bishops or rooks attack.
+    pub by_rooks: Bitboard,
+    /// The squares any of its pieces attacks.
+    pub by_any: Bitboard,
+}
+
 /// A chess position: the pieces, the side to move, the castling rights, the
 /// en passant square and the move counters.
 ///
@@ -253,29 +267,38 @@ impl Position {
         (self.attackers_to(square, occupied) & self.by_color(by)).any()
     }
 
-    /// Every square that some piece of `by` attacks, its own pieces' squares
-    /// included where another piece protects them.
-    pub fn attacks_of(&self, by: Color) -> Bitboard {
+    /// The squares that the pieces of `by` attack.
+    pub fn attacked(&self, by: Color) -> Attacked {
         let occupied = self.occupied();
         let pawns = self.pieces(by, PieceKind::Pawn);
         let left = (pawns & !Bitboard::file(0)).0;
         let right = (pawns & !Bitboard::file(7)).0;
-        let mut attacked = attacks::king_attacks(self.king(by))
-            | Bitboard(match by {
-                Color::White => left << 7 | right << 9,
-                Color::Black => left >> 9 | right >> 7,
-            });
+        let by_pawns = Bitboard(match by {
+            Color::White => left << 7 | right << 9,
+            Color::Black => left >> 9 | right >> 7,
+        });
+        let mut by_minors = by_pawns;
         for knight in self.pieces(by, PieceKind::Knight) {
-            attacked |= attacks::knight_attacks(knight);
+            by_minors |= attacks::knight_attacks(knight);
         }
-        let queens = self.pieces(by, PieceKind::Queen);
-        for slider in self.pieces(by, PieceKind::Bishop) | queens {
-            attacked |= attacks::bishop_attacks(slider, occupied);
+        for bishop in self.pieces(by, PieceKind::Bishop) {
+            by_minors |= attacks::bishop_attacks(bishop, occupied);
         }
-        for slider in self.pieces(by, PieceKind::Rook) | queens {
-            attacked |= attacks::rook_attacks(slider, occupied);
+        let mut by_rooks = by_minors;
+        for rook in self.pieces(by, PieceKind::Rook) {
+            by_rooks |= attacks::rook_attacks(rook, occupied);
         }
-        attacked
+        let mut by_any = by_rooks | attacks::king_attacks(self.king(by));
+        for queen in self.pieces(by, PieceKind::Queen) {
+            by_any |= attacks::bishop_attacks(queen, occupied);
+            by_any |= attacks::rook_attacks(queen, occupied);
+        }
+        Attacked {
+            by_pawns,
+            by_minors,
+            by_rooks,
+            by_any,
+        }
     }
 
     /// Whether `mv`, which must be one of [`legal_moves`](Self::legal_moves),

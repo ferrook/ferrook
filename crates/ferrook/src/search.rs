@@ -78,7 +78,7 @@ use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::threats;
-use ferrook_core::{Bitboard, Color, List, Move, MoveList, PieceKind, Position};
+use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatSums};
@@ -149,6 +149,8 @@ pub struct Search<'a> {
     /// Per ply, the piece and destination of the move being searched from
     /// there, or `None` for a null move.
     played: [Option<(usize, usize)>; MAX_PLY],
+    /// Per ply, that move's place in the quiet history, if it is a quiet one.
+    quiet_played: [Option<usize>; MAX_PLY],
     /// Per ply of the current line, the network's accumulator for the
     /// position there, valid where `computed` says so; the root's always
     /// is. Each make of a move records its change at the next ply, and an
@@ -338,6 +340,7 @@ impl<'a> Search<'a> {
             excluded: [None; MAX_PLY],
             doubles: [0; MAX_PLY],
             played: [None; MAX_PLY],
+            quiet_played: [None; MAX_PLY],
             accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
             threat_sums: threat_sums(&network, root),
             threat_list: ThreatList::new(),
@@ -737,6 +740,7 @@ impl<'a> Search<'a> {
             self.table.prefetch(child.key());
             self.record_change(ply + 1, Change::NONE);
             self.played[ply] = None;
+            self.quiet_played[ply] = None;
             self.keys.push(child.key());
             let barrier = std::mem::replace(&mut self.null_barrier, self.keys.len() - 1);
             let reduced = depth - 1 - null_move_reduction(depth);
@@ -773,6 +777,7 @@ impl<'a> Search<'a> {
             });
             if !short {
                 debug_assert!(!root, "a static evaluation at a root");
+                self.quiet_played[ply] = None;
                 let mut captures = MoveList::new();
                 for &mv in &position.legal_captures() {
                     if see::reaches(position, mv, raised - eval) {
@@ -888,13 +893,14 @@ impl<'a> Search<'a> {
 
         // The squares the opponent attacks: moving away from one, or onto
         // one, a quiet move is a different move for its history.
-        let attacked = position.attacks_of(!position.side_to_move());
+        let attacked = position.attacked(!position.side_to_move());
         let count = moves.len();
         let mut keys = List::new();
         let mut picker = Picker::new(position, &mut moves, &mut keys, table_move, |mv| {
-            self.quiet_score(position, attacked, mv, ply)
+            self.quiet_score(position, &attacked, mv, ply)
         });
         let mut quiets_tried = MoveList::new();
+        let mut captures_tried = 0;
         let original_alpha = alpha;
         let mut best_score = tablebase_floor.unwrap_or(-INFINITY);
         let mut best_move = None;
@@ -953,6 +959,8 @@ impl<'a> Search<'a> {
             self.table.prefetch(child.key());
             self.record_change(ply + 1, Change::of(position, mv));
             self.played[ply] = Some(piece_and_destination(position, mv));
+            self.quiet_played[ply] =
+                is_quiet(mv).then(|| quiet_index(position.side_to_move(), attacked.by_any, mv));
             self.keys.push(child.key());
             // Principal variation search: after the first move, a move only
             // has to be shown no better than alpha, which a null window
@@ -1011,17 +1019,27 @@ impl<'a> Search<'a> {
                     self.update_pv(ply, mv);
                     if score >= beta {
                         if is_quiet(mv) {
-                            // The cutoff move gains, unless it was the first
-                            // quiet one tried near the horizon, which says
-                            // little (the reports found such an exception in
-                            // Viridithas); the quiet moves tried before it,
-                            // which did not cut off, lose.
-                            let bonus = history_bonus(depth);
+                            // The cutoff move gains, up to twice as much the
+                            // more moves were tried before it, as it was then
+                            // harder to find (the second clean-room report of
+                            // M7 found this in Stormphrax and Stockfish), and
+                            // as if a ply deeper where the static evaluation
+                            // had not promised the score (as in Viridithas and
+                            // Stockfish). It gains nothing as the first quiet
+                            // one tried near the horizon, which says little
+                            // (the reports found this in Ethereal). The quiet
+                            // moves tried before it, which did not cut off,
+                            // lose.
+                            let surprise = eval_here.is_some_and(|eval| eval <= best_score);
+                            let bonus = history_bonus(depth + i32::from(surprise));
                             if depth > 3 || !quiets_tried.is_empty() {
-                                self.update_quiet(position, attacked, mv, ply, bonus);
+                                let tried = quiets_tried.len() + captures_tried;
+                                let harder = bonus * (16 + tried.min(16) as Score) / 16;
+                                self.update_quiet(position, attacked.by_any, mv, ply, harder);
                             }
+                            let malus = history_bonus(depth);
                             for &tried in &quiets_tried {
-                                self.update_quiet(position, attacked, tried, ply, -bonus);
+                                self.update_quiet(position, attacked.by_any, tried, ply, -malus);
                             }
                         }
                         break;
@@ -1030,6 +1048,8 @@ impl<'a> Search<'a> {
             }
             if is_quiet(mv) {
                 quiets_tried.push(mv);
+            } else {
+                captures_tried += usize::from(mv.is_capture());
             }
         }
 
@@ -1042,6 +1062,15 @@ impl<'a> Search<'a> {
             } else {
                 best_score
             };
+        }
+
+        // Where no move beats alpha, the move that led here was a good one. That
+        // is news only where a move was expected to. (The second clean-room
+        // report of M7 found this in Stockfish, Reckless, Viridithas, Hobbes,
+        // Halogen, Stormphrax, Integral and Caissa, and the condition in
+        // Reckless.)
+        if best_score <= original_alpha && (cut_node || pv_node) {
+            self.reward_last_move(ply, history_bonus(depth) * tune::prior_bonus() / 64);
         }
 
         if let Some(ceiling) = tablebase_ceiling {
@@ -1361,15 +1390,18 @@ impl<'a> Search<'a> {
 
     /// The ordering score of the quiet move `mv` at `ply`, where the opponent
     /// attacks the squares `attacked`: its history plus its continuation
-    /// histories after the last two moves.
-    fn quiet_score(&self, position: &Position, attacked: Bitboard, mv: Move, ply: usize) -> Score {
+    /// histories after the last two moves, and what it does about a threat to
+    /// its piece.
+    fn quiet_score(&self, position: &Position, attacked: &Attacked, mv: Move, ply: usize) -> Score {
         let (piece, to) = piece_and_destination(position, mv);
-        Score::from(self.histories.quiet[quiet_index(position.side_to_move(), attacked, mv)])
+        let index = quiet_index(position.side_to_move(), attacked.by_any, mv);
+        Score::from(self.histories.quiet[index])
             + self
                 .earlier_moves(ply)
                 .map(|earlier| continuation_index(earlier, piece, to))
                 .map(|index| Score::from(self.histories.continuation[index]))
                 .sum::<Score>()
+            + escape(position, attacked, mv) * tune::threat_order_weight() / 64
     }
 
     /// Adds `bonus` (a malus if negative) to the history and continuation
@@ -1382,9 +1414,26 @@ impl<'a> Search<'a> {
         ply: usize,
         bonus: Score,
     ) {
-        let (piece, to) = piece_and_destination(position, mv);
         let index = quiet_index(position.side_to_move(), attacked, mv);
         update_history(&mut self.histories.quiet[index], bonus);
+        self.update_continuations(piece_and_destination(position, mv), ply, bonus);
+    }
+
+    /// Adds `bonus` to the same histories of the move that led to `ply`, if it
+    /// was a quiet one.
+    fn reward_last_move(&mut self, ply: usize, bonus: Score) {
+        if let Some(last) = ply.checked_sub(1)
+            && let Some(index) = self.quiet_played[last]
+            && let Some(played) = self.played[last]
+        {
+            update_history(&mut self.histories.quiet[index], bonus);
+            self.update_continuations(played, last, bonus);
+        }
+    }
+
+    /// Adds `bonus` to the continuation histories, after the earlier moves
+    /// that count at `ply`, of a move by its piece and destination.
+    fn update_continuations(&mut self, (piece, to): (usize, usize), ply: usize, bonus: Score) {
         for earlier in self.earlier_moves(ply) {
             let index = continuation_index(earlier, piece, to);
             update_history(&mut self.histories.continuation[index], bonus);
@@ -1761,6 +1810,21 @@ fn history_bonus(depth: i32) -> Score {
 fn update_history(entry: &mut i16, bonus: Score) {
     let score = Score::from(*entry);
     *entry = (score + bonus - score * bonus.abs() / HISTORY_MAX) as i16;
+}
+
+/// What the quiet move `mv` gains in the ordering by taking its piece off a
+/// square where a lesser one attacks it, or loses by putting it on one, where
+/// the opponent attacks the squares `attacked` (the second clean-room report
+/// of M7 found this in Stockfish, Viridithas, Reckless, Integral and Caissa).
+fn escape(position: &Position, attacked: &Attacked, mv: Move) -> Score {
+    let (by_lesser, worth) = match position.piece_at(mv.from()).map(|piece| piece.kind()) {
+        Some(PieceKind::Knight | PieceKind::Bishop) => (attacked.by_pawns, 6_000),
+        Some(PieceKind::Rook) => (attacked.by_minors, 9_000),
+        Some(PieceKind::Queen) => (attacked.by_rooks, 14_000),
+        _ => return 0,
+    };
+    let threatened = |square| Score::from(by_lesser.contains(square));
+    worth * (threatened(mv.from()) - threatened(mv.to()))
 }
 
 /// The ordering score of the table's move, above every other.
