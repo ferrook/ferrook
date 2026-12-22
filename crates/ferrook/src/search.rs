@@ -688,20 +688,29 @@ impl<'a> Search<'a> {
                 })
                 .is_some_and(|earlier| eval > earlier)
         });
+        // Whether the opponent's last move left it worse off than it thought
+        // before: the evaluation for the side to move is better than the last
+        // one was bad.
+        let worsening = ply > 0
+            && matches!((eval_here, self.evals[ply - 1]), (Some(here), Some(before)) if here > -before);
         // Nodes on the principal variation are not pruned on it.
         let static_eval = eval_here.filter(|_| !pv_node);
 
         // Reverse futility pruning: near the horizon, an evaluation that
         // beats beta by more than a margin growing with the depth is taken
         // to hold, and the node fails high without a search. The margin is
-        // one ply smaller for a side that is improving.
+        // one ply smaller for a side that is improving, and again where the
+        // opponent's last move made its own evaluation worse, as in Stockfish.
         if let Some(eval) = static_eval
             && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
-            && eval - tune::rfp_margin() * (depth - i32::from(improving)) >= beta
         {
-            return eval;
+            let better = i32::from(improving) + i32::from(worsening);
+            let margin = tune::rfp_margin() * depth - tune::rfp_improving() * better;
+            if eval - margin >= beta {
+                return eval;
+            }
         }
 
         // Razoring: near the horizon, an evaluation this far below alpha is
@@ -912,11 +921,23 @@ impl<'a> Search<'a> {
             let extension = if Some(mv) == table_move { extension } else { 0 };
             let new_depth = depth - 1 + extension;
             self.doubles[ply] = doubles + i32::from(extension == 2);
-            // Late-move pruning: near the horizon, off the principal
-            // variation and out of check, once enough quiet moves have
-            // failed, the remaining ones are skipped. Only after a move that
-            // does not lose to mate, so that a way out is never cut.
-            if !pv_node
+            // The reduction a late quiet move gets, in 1/1024 ply, but for
+            // what a check it gives takes off: less on the principal
+            // variation, more when the side to move is not improving and at
+            // an expected cut node, and less or more as the move's history,
+            // its ordering score, is good or bad. Rounded only once summed,
+            // small parts of it count together.
+            let reduction = late_move_reduction(depth, i) - tune::lmr_pv() * i32::from(pv_node)
+                + tune::lmr_not_improving() * i32::from(!improving)
+                + tune::lmr_cut_node() * i32::from(cut_node)
+                - order * 1024 / tune::lmr_history_divisor();
+            // The depth a quiet move is then searched to, plus one.
+            let quiet_depth = (depth - (reduction >> 10)).clamp(1, depth);
+            // Late-move pruning: near the horizon and out of check, once
+            // enough quiet moves have failed, the remaining ones are skipped.
+            // Not at the root, and only after a move that does not lose to
+            // mate, so that a way out is never cut.
+            if !root
                 && !in_check
                 && depth <= LMP_MAX_DEPTH
                 && best_score > -MATE_BOUND
@@ -925,15 +946,29 @@ impl<'a> Search<'a> {
             {
                 continue;
             }
-            // Futility pruning: near the horizon, a quiet move cannot lift a
-            // static evaluation this far below alpha above it, so it is not
-            // searched, unless it gives check. Again only after a move that
-            // does not lose to mate.
-            if let Some(eval) = static_eval
-                && depth <= FUTILITY_MAX_DEPTH
+            // History pruning: near the horizon and out of check, a quiet
+            // move whose history is worse than a bound that falls with the
+            // depth is skipped. Again not at the root, and only after a move
+            // that does not lose to mate.
+            if !root
+                && !in_check
+                && quiet_depth <= HISTORY_PRUNING_MAX_DEPTH
                 && best_score > -MATE_BOUND
                 && is_quiet(mv)
-                && eval + futility_margin(depth) <= alpha
+                && order < -tune::history_pruning_margin() * depth
+            {
+                continue;
+            }
+            // Futility pruning: near the horizon, a quiet move cannot lift a
+            // static evaluation this far below alpha above it, so it is not
+            // searched, unless it gives check. How near the horizon is goes
+            // by the depth the move would be searched to. Again only after a
+            // move that does not lose to mate.
+            if let Some(eval) = static_eval
+                && quiet_depth <= FUTILITY_MAX_DEPTH
+                && best_score > -MATE_BOUND
+                && is_quiet(mv)
+                && eval + futility_margin(quiet_depth) <= alpha
                 && !position.gives_check(mv)
             {
                 continue;
@@ -941,15 +976,17 @@ impl<'a> Search<'a> {
             // SEE pruning: near the horizon and out of check, a move that
             // loses more material by static exchange evaluation than a
             // margin growing with the depth is not searched, unless it gives
-            // check. Not at the root, and again only after a move that does
-            // not lose to mate. A capture ordered among the good ones is
-            // known to lose nothing.
+            // check. For a quiet move, that depth too is the one it would be
+            // searched to. Not at the root, and again only after a move that
+            // does not lose to mate. A capture ordered among the good ones
+            // is known to lose nothing.
+            let see_depth = if is_quiet(mv) { quiet_depth } else { depth };
             if !root
                 && !in_check
-                && depth <= SEE_PRUNING_MAX_DEPTH
+                && see_depth <= SEE_PRUNING_MAX_DEPTH
                 && best_score > -MATE_BOUND
                 && !(mv.is_capture() && order > 0 && order < TABLE_MOVE_ORDER)
-                && !see::reaches(position, mv, see_pruning_margin(depth, is_quiet(mv)))
+                && !see::reaches(position, mv, see_pruning_margin(see_depth, is_quiet(mv)))
                 && !position.gives_check(mv)
             {
                 continue;
@@ -971,21 +1008,12 @@ impl<'a> Search<'a> {
             let mut score = if i == 0 {
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
-                // Late-move reductions, for quiet moves out of check: less on
-                // the principal variation and for a move that gives check,
-                // more when the side to move is not improving and at an
-                // expected cut node, and less or more as the move's history,
-                // its ordering score, is good or bad. The sum is kept in
-                // 1/1024 ply and rounded once, so that small parts of it
-                // count together.
+                // Late-move reductions, for quiet moves out of check, less for
+                // one that gives check.
                 let reduction =
                     if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX && is_quiet(mv) && !in_check {
-                        let reduction = late_move_reduction(depth, i)
-                            - tune::lmr_pv() * i32::from(pv_node)
-                            - tune::lmr_gives_check() * i32::from(child.in_check())
-                            + tune::lmr_not_improving() * i32::from(!improving)
-                            + tune::lmr_cut_node() * i32::from(cut_node)
-                            - order * 1024 / tune::lmr_history_divisor();
+                        let reduction =
+                            reduction - tune::lmr_gives_check() * i32::from(child.in_check());
                         (reduction >> 10).clamp(0, depth - 2)
                     } else {
                         0
@@ -1647,7 +1675,11 @@ fn late_move_reduction(depth: i32, index: usize) -> i32 {
     tune::lmr_base() + ((depth * number * 100 / tune::lmr_divisor()) >> 10)
 }
 
-/// The greatest depth at which futility pruning applies.
+/// The greatest depth at which history pruning applies, for the depth a move
+/// would be searched to, plus one.
+const HISTORY_PRUNING_MAX_DEPTH: i32 = 4;
+
+/// The greatest depth at which futility pruning applies, for that depth too.
 const FUTILITY_MAX_DEPTH: i32 = 6;
 
 /// How far below alpha the static evaluation must lie, at `depth`, for
@@ -1747,10 +1779,10 @@ const SE_MAX_DOUBLES: i32 = 6;
 const IIR_MIN_DEPTH: i32 = 4;
 
 /// How much shallower the search after a null move is than a normal one:
-/// more at greater depths (CPW, "Null Move Pruning", on adaptive
-/// reductions).
+/// four plies, and one more for every three of depth (CPW, "Null Move
+/// Pruning", on adaptive reductions).
 fn null_move_reduction(depth: i32) -> i32 {
-    3 + depth / 3
+    (tune::null_move_base() + tune::null_move_per_depth() * depth) >> 10
 }
 
 /// Whether the side to move has a piece other than pawns and the king.
@@ -2017,8 +2049,9 @@ mod tests {
 
     #[test]
     fn sees_being_mated() {
-        // Black's only move, Kb8, allows Rh8 mate.
-        let outcome = search("k7/8/1K6/8/8/8/8/7R b - - 0 1", 4);
+        // Black's only move, Kb8, allows Rh8 mate. Up to depth 5, late-move
+        // pruning skips that quiet move among White's others.
+        let outcome = search("k7/8/1K6/8/8/8/8/7R b - - 0 1", 6);
         assert_eq!(outcome.score, -(MATE - 2));
         assert_eq!(uci_score(outcome.score), "mate -1");
     }

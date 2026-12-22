@@ -50,6 +50,14 @@ tunables! {
     aspiration_window = "AspirationWindow": 13 in 5..=80;
     /// Reverse futility pruning's margin per ply of depth, in centipawns.
     rfp_margin = "RfpMargin": 92 in 20..=200;
+    /// How much smaller reverse futility pruning's margin is for a side that is
+    /// improving, and again where the opponent's evaluation has got worse, in
+    /// centipawns.
+    rfp_improving = "RfpImproving": 92 in 0..=400;
+    /// How much shallower the search after a null move is, in 1/1024 ply.
+    null_move_base = "NullMoveBase": 4096 in 1024..=8192;
+    /// The same per ply of depth.
+    null_move_per_depth = "NullMovePerDepth": 342 in 64..=768;
     /// Razoring's margin per ply of depth, in centipawns.
     razor_margin = "RazorMargin": 193 in 50..=600;
     /// The constant term of the late-move reduction, in 1/1024 ply.
@@ -74,13 +82,16 @@ tunables! {
     /// The weight of threats by lesser pieces in a quiet move's ordering
     /// score, in 1/64.
     threat_order_weight = "ThreatOrderWeight": 64 in 0..=256;
+    /// History pruning skips a quiet move whose ordering score lies this far
+    /// below zero per ply of depth.
+    history_pruning_margin = "HistoryPruningMargin": 3500 in 500..=16384;
     /// Futility pruning's margin at depth 0, in centipawns.
     futility_base = "FutilityBase": 88 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.
     futility_per_depth = "FutilityPerDepth": 70 in 20..=200;
     /// Late-move pruning keeps this many quiet moves plus the square of the
     /// depth, half as many when not improving.
-    lmp_base = "LmpBase": 2 in 0..=12;
+    lmp_base = "LmpBase": 5 in 0..=12;
     /// A quiet move may lose this many centipawns per ply of depth by static
     /// exchange evaluation before SEE pruning skips it.
     see_quiet_margin = "SeeQuietMargin": 51 in 10..=150;
