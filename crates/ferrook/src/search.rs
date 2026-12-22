@@ -80,7 +80,7 @@ use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::threats;
-use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
+use ferrook_core::{Color, List, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatSums};
@@ -752,7 +752,15 @@ impl<'a> Search<'a> {
                     }
                 }
                 let count = captures.len();
-                let mut picker = Picker::new(position, &mut captures, table_move, [None; 2], |_| 0);
+                let mut keys = List::new();
+                let mut picker = Picker::new(
+                    position,
+                    &mut captures,
+                    &mut keys,
+                    table_move,
+                    [None; 2],
+                    |_| 0,
+                );
                 for i in 0..count {
                     let (mv, _) = picker.pick(position, i);
                     let mut child = position.clone();
@@ -838,7 +846,9 @@ impl<'a> Search<'a> {
         }
 
         let count = moves.len();
-        let mut picker = Picker::new(position, &mut moves, table_move, self.killers[ply], |mv| {
+        let mut keys = List::new();
+        let killers = self.killers[ply];
+        let mut picker = Picker::new(position, &mut moves, &mut keys, table_move, killers, |mv| {
             self.quiet_score(position, mv, ply)
         });
         let mut quiets_tried = MoveList::new();
@@ -1108,7 +1118,15 @@ impl<'a> Search<'a> {
         }
         let table_move = hit.and_then(|hit| hit.best_move);
         let count = moves.len();
-        let mut picker = Picker::new(position, &mut moves, table_move, [None; 2], |_| 0);
+        let mut keys = List::new();
+        let mut picker = Picker::new(
+            position,
+            &mut moves,
+            &mut keys,
+            table_move,
+            [None; 2],
+            |_| 0,
+        );
         let mut best_move = None;
         for i in 0..count {
             let (mv, order) = picker.pick(position, i);
@@ -1694,7 +1712,7 @@ struct Picker<'a> {
     /// plus 255 less the place. The largest key then belongs to the best move
     /// left, and of equal ones to the first, and finding it takes nothing but
     /// a maximum, which compiles to vector instructions.
-    keys: [i32; 256],
+    keys: &'a mut List<i32, 256>,
 }
 
 impl<'a> Picker<'a> {
@@ -1702,12 +1720,13 @@ impl<'a> Picker<'a> {
     fn new(
         position: &Position,
         moves: &'a mut MoveList,
+        keys: &'a mut List<i32, 256>,
         table_move: Option<Move>,
         killers: [Option<Move>; 2],
         quiet_score: impl Fn(Move) -> Score,
     ) -> Picker<'a> {
-        let mut keys = [0; 256];
-        for ((key, &mv), place) in keys.iter_mut().zip(moves.iter()).zip(0..) {
+        debug_assert!(keys.is_empty());
+        for (&mv, place) in moves.iter().zip(0..) {
             let score = if Some(mv) == table_move {
                 TABLE_MOVE_ORDER
             } else if mv.is_capture() {
@@ -1731,7 +1750,7 @@ impl<'a> Picker<'a> {
             } else {
                 quiet_score(mv)
             };
-            *key = score * 256 + (255 - place);
+            keys.push(score * 256 + (255 - place));
         }
         Picker { moves, keys }
     }
@@ -1743,9 +1762,8 @@ impl<'a> Picker<'a> {
     /// evaluated, and if it loses material, it goes back among the others
     /// that do.
     fn pick(&mut self, position: &Position, i: usize) -> (Move, Score) {
-        let count = self.moves.len();
         loop {
-            let key = self.keys[i..count]
+            let key = self.keys[i..]
                 .iter()
                 .fold(Score::MIN, |best, &key| best.max(key));
             let best = 255 - (key & 255) as usize;

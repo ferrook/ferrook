@@ -30,6 +30,7 @@ pub mod attacks;
 mod bitboard;
 mod fen;
 pub mod hq;
+mod list;
 pub mod magic;
 mod movegen;
 mod moves;
@@ -49,6 +50,7 @@ mod zobrist;
 
 pub use bitboard::{Bitboard, Squares};
 pub use fen::{FenError, STARTPOS_FEN};
+pub use list::List;
 pub use moves::{Move, MoveList};
 pub use perft::{divide, perft};
 pub use piece::{Color, Piece, PieceKind};

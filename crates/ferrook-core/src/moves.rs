@@ -5,8 +5,8 @@
 //! Moves and move lists.
 
 use std::fmt;
-use std::ops::{Deref, DerefMut};
 
+use crate::list::List;
 use crate::piece::PieceKind;
 use crate::square::Square;
 
@@ -135,69 +135,9 @@ impl fmt::Debug for Move {
     }
 }
 
-/// Room for more moves than any position has: the maximum in a reachable
-/// position is 218 (CPW, "Chess Position").
-const CAPACITY: usize = 256;
-
-/// The legal moves of a position, held without allocating.
-#[derive(Clone)]
-pub struct MoveList {
-    moves: [Move; CAPACITY],
-    len: usize,
-}
-
-impl MoveList {
-    /// An empty list.
-    pub const fn new() -> MoveList {
-        MoveList {
-            moves: [Move(0); CAPACITY],
-            len: 0,
-        }
-    }
-
-    /// Adds a move at the end. Panics if the list is full, which no
-    /// position's legal moves can make it.
-    pub fn push(&mut self, mv: Move) {
-        self.moves[self.len] = mv;
-        self.len += 1;
-    }
-}
-
-impl Default for MoveList {
-    fn default() -> MoveList {
-        MoveList::new()
-    }
-}
-
-impl Deref for MoveList {
-    type Target = [Move];
-
-    fn deref(&self) -> &[Move] {
-        &self.moves[..self.len]
-    }
-}
-
-/// The moves can be reordered in place, as move ordering does.
-impl DerefMut for MoveList {
-    fn deref_mut(&mut self) -> &mut [Move] {
-        &mut self.moves[..self.len]
-    }
-}
-
-impl<'a> IntoIterator for &'a MoveList {
-    type Item = &'a Move;
-    type IntoIter = std::slice::Iter<'a, Move>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl fmt::Debug for MoveList {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_list().entries(self.iter()).finish()
-    }
-}
+/// The legal moves of a position, with room for more than any position has:
+/// the maximum in a reachable position is 218 (CPW, "Chess Position").
+pub type MoveList = List<Move, 256>;
 
 #[cfg(test)]
 mod tests {

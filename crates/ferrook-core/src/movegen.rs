@@ -28,16 +28,22 @@ use crate::square::Square;
 
 impl Position {
     /// All legal moves, in no particular order.
+    #[inline]
     pub fn legal_moves(&self) -> MoveList {
-        self.generate::<false>()
+        let mut moves = MoveList::new();
+        self.generate::<false>(&mut moves);
+        moves
     }
 
     /// The legal moves that capture (en passant included) and the pushes
     /// that promote to a queen: the moves of [`Position::legal_moves`] for
     /// which `is_capture()` holds or `promotion()` is a queen, in the same
     /// order, generated without the others.
+    #[inline]
     pub fn legal_captures(&self) -> MoveList {
-        self.generate::<true>()
+        let mut moves = MoveList::new();
+        self.generate::<true>(&mut moves);
+        moves
     }
 
     /// Whether the side to move has a legal move, as `!legal_moves().is_empty()`
@@ -124,8 +130,7 @@ impl Position {
     /// [`Position::legal_captures`], in one order: the king's, then the
     /// knights', bishops' and queens' diagonal, rooks' and queens' straight,
     /// the pawns', en passant, castling.
-    fn generate<const CAPTURES: bool>(&self) -> MoveList {
-        let mut moves = MoveList::new();
+    fn generate<const CAPTURES: bool>(&self, moves: &mut MoveList) {
         let us = self.side_to_move();
         let them = !us;
         let own = self.by_color(us);
@@ -145,7 +150,7 @@ impl Position {
 
         let checkers = self.checkers();
         if checkers.more_than_one() {
-            return moves;
+            return;
         }
         // Where any other piece may go: anywhere but onto its own pieces,
         // and when in check only onto the checker or between it and the king.
@@ -165,7 +170,7 @@ impl Position {
 
         for from in self.pieces(us, PieceKind::Knight) & !pinned {
             push_moves(
-                &mut moves,
+                moves,
                 from,
                 attacks::knight_attacks(from) & targets & landing,
                 enemy,
@@ -175,22 +180,21 @@ impl Position {
         for from in self.pieces(us, PieceKind::Bishop) | queens {
             let reach =
                 attacks::bishop_attacks(from, occupied) & targets & landing & pin_line(from);
-            push_moves(&mut moves, from, reach, enemy);
+            push_moves(moves, from, reach, enemy);
         }
         for from in self.pieces(us, PieceKind::Rook) | queens {
             let reach = attacks::rook_attacks(from, occupied) & targets & landing & pin_line(from);
-            push_moves(&mut moves, from, reach, enemy);
+            push_moves(moves, from, reach, enemy);
         }
         // A pawn's push lands on an empty square, so pawns take the targets
         // without `landing`; with CAPTURES only a push to a queen stays.
         for from in self.pieces(us, PieceKind::Pawn) {
-            self.pawn_moves::<CAPTURES>(&mut moves, from, targets & pin_line(from), occupied);
+            self.pawn_moves::<CAPTURES>(moves, from, targets & pin_line(from), occupied);
         }
-        self.en_passant_moves(&mut moves);
+        self.en_passant_moves(moves);
         if !CAPTURES && checkers.is_empty() {
-            self.castling_moves(&mut moves, occupied);
+            self.castling_moves(moves, occupied);
         }
-        moves
     }
 
     /// The legal move written `text` in UCI notation, with castling written
