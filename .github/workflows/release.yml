@@ -1,9 +1,10 @@
 name: Release
 
-# Builds Ferrook for each platform and CPU level and checks each build's bench
-# where the runner's CPU can run it. A tag v* also drafts a GitHub release with
-# the archives, the clean lineage's network and SHA256SUMS; a pull request that
-# changes this file, or a manual run, only builds and checks.
+# Builds Ferrook for each platform and CPU level, guided by a profile of its
+# bench, and checks each build's bench where the runner's CPU can run it. A tag
+# v* also drafts a GitHub release with the archives, the clean lineage's network
+# and SHA256SUMS; a pull request that changes this file, or a manual run, only
+# builds and checks.
 
 on:
   push:
@@ -29,24 +30,30 @@ jobs:
     name: Build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    env:
+      # Every build but macOS's links its C library statically. For Linux that
+      # is glibc, so the builds run on any distribution; with musl they were 3
+      # to 6% slower.
+      STATIC: ${{ matrix.os != 'macos-15' && '-C target-feature=+crt-static' || '' }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
     strategy:
       fail-fast: false
       matrix:
         # x86-64 at four levels: v2 (SSE4.2 and POPCNT); avx2 (x86-64-v3
         # without BMI2, for AMD CPUs before Zen 3, whose PEXT is slow); bmi2
         # (x86-64-v3, slider attacks indexed by PEXT); avx512 (x86-64-v4).
-        # Linux builds link musl statically, so they run on any distribution;
-        # Windows builds link the C runtime statically.
+        # Not every runner has AVX-512, so that level's profile comes from an
+        # x86-64-v3 build.
         include:
-          - { name: linux-x86-64-v2, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: v2, rustflags: '-C target-cpu=x86-64-v2' }
-          - { name: linux-x86-64-avx2, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: avx2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=-bmi2' }
-          - { name: linux-x86-64-bmi2, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: bmi2, rustflags: '-C target-cpu=x86-64-v3' }
-          - { name: linux-x86-64-avx512, os: ubuntu-24.04, target: x86_64-unknown-linux-musl, level: avx512, rustflags: '-C target-cpu=x86-64-v4' }
-          - { name: windows-x86-64-v2, os: windows-2025, target: x86_64-pc-windows-msvc, level: v2, rustflags: '-C target-cpu=x86-64-v2 -C target-feature=+crt-static' }
-          - { name: windows-x86-64-avx2, os: windows-2025, target: x86_64-pc-windows-msvc, level: avx2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=-bmi2,+crt-static' }
-          - { name: windows-x86-64-bmi2, os: windows-2025, target: x86_64-pc-windows-msvc, level: bmi2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=+crt-static' }
-          - { name: windows-x86-64-avx512, os: windows-2025, target: x86_64-pc-windows-msvc, level: avx512, rustflags: '-C target-cpu=x86-64-v4 -C target-feature=+crt-static' }
-          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, level: any, rustflags: '' }
+          - { name: linux-x86-64-v2, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, level: v2, rustflags: '-C target-cpu=x86-64-v2' }
+          - { name: linux-x86-64-avx2, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, level: avx2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=-bmi2' }
+          - { name: linux-x86-64-bmi2, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, level: bmi2, rustflags: '-C target-cpu=x86-64-v3' }
+          - { name: linux-x86-64-avx512, os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, level: avx512, rustflags: '-C target-cpu=x86-64-v4', profileflags: '-C target-cpu=x86-64-v3' }
+          - { name: windows-x86-64-v2, os: windows-2025, target: x86_64-pc-windows-msvc, level: v2, rustflags: '-C target-cpu=x86-64-v2' }
+          - { name: windows-x86-64-avx2, os: windows-2025, target: x86_64-pc-windows-msvc, level: avx2, rustflags: '-C target-cpu=x86-64-v3 -C target-feature=-bmi2' }
+          - { name: windows-x86-64-bmi2, os: windows-2025, target: x86_64-pc-windows-msvc, level: bmi2, rustflags: '-C target-cpu=x86-64-v3' }
+          - { name: windows-x86-64-avx512, os: windows-2025, target: x86_64-pc-windows-msvc, level: avx512, rustflags: '-C target-cpu=x86-64-v4', profileflags: '-C target-cpu=x86-64-v3' }
+          - { name: linux-arm64, os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, level: any, rustflags: '' }
           - { name: macos-arm64, os: macos-15, target: aarch64-apple-darwin, level: any, rustflags: '' }
     steps:
       - uses: actions/checkout@v7
@@ -54,16 +61,32 @@ jobs:
           persist-credentials: false
           # The whole history, to find the last "Bench:" line.
           fetch-depth: 0
-      - name: Install the pinned toolchain and the target
+      - name: Install the pinned toolchain, its LLVM tools and the target
         run: |
           rustup toolchain install --no-self-update
+          rustup component add llvm-tools
           rustup target add ${{ matrix.target }}
       # With --target, RUSTFLAGS reach only the engine, not build.rs, which
-      # runs on the runner itself.
+      # runs on the runner itself. The first build counts which way each branch
+      # goes in the bench, and the second lays its code out for those counts.
+      - name: Record a profile of the bench
+        env:
+          RUSTFLAGS: ${{ matrix.profileflags || matrix.rustflags }} ${{ env.STATIC }} -C profile-generate=profile
+        run: |
+          cargo build --release --locked -p ferrook --target ${{ matrix.target }} --target-dir target/profiled
+          exe=target/profiled/${{ matrix.target }}/release/ferrook
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=$exe.exe; fi
+          "$exe" bench
+          "$(rustc --print target-libdir)/../bin/llvm-profdata" merge -o profile/bench.profdata profile
+      # Given a profile, LLVM also turns conditional moves into branches on
+      # x86-64 where it expects to predict them. For Ferrook that costs more
+      # than the rest of the profile gains, so it is switched off.
       - name: Build
         env:
-          RUSTFLAGS: ${{ matrix.rustflags }}
-          MACOSX_DEPLOYMENT_TARGET: '11.0'
+          RUSTFLAGS: >-
+            ${{ matrix.rustflags }} ${{ env.STATIC }}
+            -C profile-use=${{ github.workspace }}/profile/bench.profdata
+            ${{ startsWith(matrix.target, 'x86_64') && '-C llvm-args=-x86-cmov-converter=false' || '' }}
         run: cargo build --release --locked -p ferrook --target ${{ matrix.target }}
       - name: Check the bench, if this runner's CPU can run the build
         run: |

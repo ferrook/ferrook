@@ -54,3 +54,5 @@ Ferrook relies on others' tools as well: [bullet](https://github.com/jw1912/bull
 ## License
 
 Ferrook is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE) for the full text.
+
+The Linux engines of a release also contain the [GNU C Library](https://sourceware.org/glibc/), linked statically, which is free software under the GNU Lesser General Public License, version 2.1 or later.
