@@ -9,9 +9,13 @@
 //! multiply-high, which maps keys evenly onto any number of slots, so the
 //! table can use all the memory it is given. A new result replaces the slot's
 //! entry, except that a shallower result for the same position does not
-//! replace a deeper one unless it is exact. Mate scores are stored relative to
-//! the node rather than the root, so that they stay right when the same
-//! position is reached at another distance from the root.
+//! replace a deeper one unless it is exact, and that a quiescence search's,
+//! at depth 0, replaces no deeper one of the current search, whatever its
+//! position: there are many times more of them, and each saves little. Mate
+//! scores are stored relative to the node rather than the root, so that they
+//! stay right when the same position is reached at another distance from the
+//! root. An entry also keeps the position's static evaluation, so that a
+//! position met again needs no second one.
 //!
 //! Several search threads share the table without locks (CPW, "Shared Hash
 //! Table", lockless hashing). An entry is two words: the data (move, score,
@@ -55,7 +59,12 @@ struct Entry {
     /// The bound in the low two bits (0 marks an empty slot), the search
     /// generation in the other six.
     flags: u8,
+    /// The static evaluation, or [`NO_EVAL`].
+    eval: i16,
 }
+
+/// Marks an entry without a static evaluation, for a position in check.
+const NO_EVAL: i16 = i16::MIN;
 
 impl Entry {
     fn data(self) -> u64 {
@@ -63,6 +72,7 @@ impl Entry {
             | u64::from(self.score as u16) << 16
             | u64::from(self.depth) << 32
             | u64::from(self.flags) << 40
+            | u64::from(self.eval as u16) << 48
     }
 
     fn read(slot: &Slot) -> Entry {
@@ -74,6 +84,7 @@ impl Entry {
             score: (data >> 16) as u16 as i16,
             depth: (data >> 32) as u8,
             flags: (data >> 40) as u8,
+            eval: (data >> 48) as u16 as i16,
         }
     }
 
@@ -84,16 +95,35 @@ impl Entry {
     }
 }
 
-/// A hit: what an earlier search stored for this position.
+/// What a search found for a position: [`TranspositionTable::store`] takes it
+/// and [`TranspositionTable::probe`] gives it back.
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
-    /// The best move found, if any. It may be illegal here after a key
-    /// collision, so check it against the legal moves.
+    /// The best move found, if any. From a probe, it may be illegal here after
+    /// a key collision, so check it against the legal moves.
     pub best_move: Option<Move>,
-    /// The score, relative to the probing node.
+    /// The score, relative to the storing or probing node.
     pub score: i32,
+    /// The depth searched: 0 for a quiescence search.
     pub depth: u8,
     pub bound: Bound,
+    /// The network's evaluation of the position, before any correction, or
+    /// `None` if it is in check.
+    pub eval: Option<i32>,
+}
+
+impl Hit {
+    /// Whether the score settles a search with the window from `alpha` to
+    /// `beta`: it fails high or low there. An exact score inside the window
+    /// does not count: it would put the node on the principal variation, and
+    /// the table does not hold the moves that follow.
+    pub fn fails(&self, alpha: i32, beta: i32) -> bool {
+        match self.bound {
+            Bound::Exact => self.score <= alpha || self.score >= beta,
+            Bound::Lower => self.score >= beta,
+            Bound::Upper => self.score <= alpha,
+        }
+    }
 }
 
 pub struct TranspositionTable {
@@ -148,32 +178,34 @@ impl TranspositionTable {
             score: score_from_table(i32::from(entry.score), ply),
             depth: entry.depth,
             bound,
+            eval: (entry.eval != NO_EVAL).then(|| i32::from(entry.eval)),
         })
     }
 
-    /// Stores a search result for the position with `key`, searched `ply`
-    /// plies from the root.
-    pub fn store(
-        &self,
-        key: u64,
-        best_move: Option<Move>,
-        score: i32,
-        depth: u8,
-        bound: Bound,
-        ply: usize,
-    ) {
+    /// Stores what a search `ply` plies from the root found for the position
+    /// with `key`.
+    pub fn store(&self, key: u64, ply: usize, found: Hit) {
         let slot = self.slot(key);
         let old = Entry::read(slot);
-        if old.key == key && old.flags & 3 != 0 && depth < old.depth && bound != Bound::Exact {
-            return;
+        let generation = self.generation.load(Relaxed);
+        if old.flags & 3 != 0 && found.depth < old.depth {
+            let same = old.key == key;
+            let keeps = if found.depth == 0 {
+                same || old.flags >> 2 == generation
+            } else {
+                same && found.bound != Bound::Exact
+            };
+            if keeps {
+                return;
+            }
         }
-        let bound_bits = match bound {
+        let bound_bits = match found.bound {
             Bound::Exact => 1,
             Bound::Lower => 2,
             Bound::Upper => 3,
         };
         // Keep the old move when this search found none for the position.
-        let best_move = match best_move {
+        let best_move = match found.best_move {
             Some(mv) => mv.to_bits(),
             None if old.key == key => old.best_move,
             None => 0,
@@ -181,9 +213,10 @@ impl TranspositionTable {
         Entry {
             key,
             best_move,
-            score: score_to_table(score, ply) as i16,
-            depth,
-            flags: bound_bits | self.generation.load(Relaxed) << 2,
+            score: score_to_table(found.score, ply) as i16,
+            depth: found.depth,
+            flags: bound_bits | generation << 2,
+            eval: found.eval.map_or(NO_EVAL, |eval| eval as i16),
         }
         .write(slot);
     }
@@ -236,16 +269,33 @@ mod tests {
     use crate::search::MATE;
     use ferrook_core::Position;
 
+    fn found(best_move: Option<Move>, score: i32, depth: u8, bound: Bound) -> Hit {
+        Hit {
+            best_move,
+            score,
+            depth,
+            bound,
+            eval: None,
+        }
+    }
+
     #[test]
     fn stores_and_finds_a_result() {
         let mut table = TranspositionTable::new(1);
         let position = Position::startpos();
         let mv = position.parse_move("e2e4").unwrap();
         assert!(table.probe(position.key(), 0).is_none());
-        table.store(position.key(), Some(mv), 35, 7, Bound::Exact, 0);
+        table.store(position.key(), 0, found(Some(mv), 35, 7, Bound::Exact));
         let hit = table.probe(position.key(), 0).unwrap();
         assert_eq!(hit.best_move, Some(mv));
         assert_eq!((hit.score, hit.depth, hit.bound), (35, 7, Bound::Exact));
+        assert_eq!(hit.eval, None);
+        for eval in [0, -1, 1, 31_000, -31_000] {
+            let eval = Some(eval);
+            let hit = Hit { eval, ..hit };
+            table.store(position.key(), 0, hit);
+            assert_eq!(table.probe(position.key(), 0).unwrap().eval, eval);
+        }
         assert!(table.probe(position.key() ^ 1, 0).is_none());
         table.clear();
         assert!(table.probe(position.key(), 0).is_none());
@@ -256,22 +306,55 @@ mod tests {
         // Mate in 5 plies from a node at ply 3 is mate in 8 from the root;
         // reached again at ply 1, it is mate in 6.
         let table = TranspositionTable::new(1);
-        table.store(42, None, MATE - 8, 10, Bound::Exact, 3);
+        table.store(42, 3, found(None, MATE - 8, 10, Bound::Exact));
         assert_eq!(table.probe(42, 1).unwrap().score, MATE - 6);
-        table.store(43, None, -(MATE - 8), 10, Bound::Exact, 3);
+        table.store(43, 3, found(None, -(MATE - 8), 10, Bound::Exact));
         assert_eq!(table.probe(43, 1).unwrap().score, -(MATE - 6));
-        table.store(44, None, 123, 10, Bound::Exact, 3);
+        table.store(44, 3, found(None, 123, 10, Bound::Exact));
         assert_eq!(table.probe(44, 9).unwrap().score, 123);
     }
 
     #[test]
     fn a_shallower_bound_does_not_replace_a_deeper_result() {
         let table = TranspositionTable::new(1);
-        table.store(7, None, 50, 9, Bound::Lower, 0);
-        table.store(7, None, 10, 3, Bound::Upper, 0);
+        table.store(7, 0, found(None, 50, 9, Bound::Lower));
+        table.store(7, 0, found(None, 10, 3, Bound::Upper));
         assert_eq!(table.probe(7, 0).unwrap().depth, 9);
-        table.store(7, None, 20, 3, Bound::Exact, 0);
+        table.store(7, 0, found(None, 20, 3, Bound::Exact));
         assert_eq!(table.probe(7, 0).unwrap().depth, 3);
+    }
+
+    #[test]
+    fn a_quiescence_result_replaces_no_deeper_one_of_the_same_search() {
+        // One slot for every key.
+        let table = TranspositionTable::new(0);
+        table.new_search();
+        table.store(7, 0, found(None, 50, 4, Bound::Lower));
+        // Not for the same position, even exact, nor for another one.
+        table.store(7, 0, found(None, 10, 0, Bound::Exact));
+        assert_eq!(table.probe(7, 0).unwrap().depth, 4);
+        table.store(8, 0, found(None, 10, 0, Bound::Exact));
+        assert!(table.probe(8, 0).is_none());
+        // A later search's replaces another position's, not the same one's.
+        table.new_search();
+        table.store(7, 0, found(None, 10, 0, Bound::Exact));
+        assert_eq!(table.probe(7, 0).unwrap().depth, 4);
+        table.store(8, 0, found(None, 10, 0, Bound::Exact));
+        assert_eq!(table.probe(8, 0).unwrap().depth, 0);
+        // The main search's replaces a quiescence search's, and another
+        // position's whatever its depth.
+        table.store(7, 0, found(None, 50, 9, Bound::Lower));
+        table.store(8, 0, found(None, 10, 1, Bound::Upper));
+        assert_eq!(table.probe(8, 0).unwrap().depth, 1);
+    }
+
+    #[test]
+    fn a_score_settles_only_a_window_it_fails() {
+        let hit = |bound| found(None, 20, 3, bound);
+        assert!(hit(Bound::Lower).fails(10, 20) && !hit(Bound::Lower).fails(20, 21));
+        assert!(hit(Bound::Upper).fails(20, 21) && !hit(Bound::Upper).fails(19, 20));
+        assert!(hit(Bound::Exact).fails(20, 30) && hit(Bound::Exact).fails(10, 20));
+        assert!(!hit(Bound::Exact).fails(10, 30));
     }
 
     #[test]
@@ -279,7 +362,7 @@ mod tests {
         // One thread's data beside another's check word, as two threads
         // writing the same slot at once can leave it: no key matches.
         let table = TranspositionTable::new(1);
-        table.store(5, None, 100, 4, Bound::Exact, 0);
+        table.store(5, 0, found(None, 100, 4, Bound::Exact));
         let slot = table.slot(5);
         let other = Entry {
             key: 6,
@@ -287,6 +370,7 @@ mod tests {
             score: -300,
             depth: 9,
             flags: 2,
+            eval: 0,
         };
         slot.data.store(other.data(), Relaxed);
         assert!(table.probe(5, 0).is_none());
@@ -315,7 +399,7 @@ mod tests {
                         x ^= x >> 7;
                         x ^= x << 17;
                         let key = x % 64 + 1;
-                        table.store(key, None, score(key), 3, Bound::Exact, 0);
+                        table.store(key, 0, found(None, score(key), 3, Bound::Exact));
                         if let Some(hit) = table.probe(key ^ 1, 0) {
                             assert_eq!(hit.score, score(key ^ 1));
                         }
@@ -332,11 +416,8 @@ mod tests {
         for key in 0..100_000u64 {
             table.store(
                 key.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-                None,
                 0,
-                1,
-                Bound::Exact,
-                0,
+                found(None, 0, 1, Bound::Exact),
             );
         }
         assert!(table.hashfull() > 500);

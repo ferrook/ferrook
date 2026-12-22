@@ -87,7 +87,7 @@ use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatS
 use crate::see::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits};
-use crate::tt::{Bound, TranspositionTable};
+use crate::tt::{Bound, Hit, TranspositionTable};
 use crate::tune;
 
 /// The deepest ply the search reaches, quiescence included.
@@ -200,7 +200,7 @@ pub struct Histories {
     continuation: Box<[Score]>,
     /// Per side to move and pawn structure, the static evaluation's
     /// average error as the search has found it, in 1/256 centipawn: see
-    /// [`Search::corrected_eval`].
+    /// [`Search::corrected`].
     correction: Box<[[Score; CORRECTION_SIZE]]>,
     /// The same per owner, side to move and arrangement of that owner's
     /// pieces other than pawns: see [`nonpawn_index`].
@@ -552,17 +552,9 @@ impl<'a> Search<'a> {
             && excluded.is_none()
             && i32::from(hit.depth) >= depth
         {
-            // An exact score inside the window would put this node on the
-            // principal variation, and the table does not hold the moves
-            // that follow; such a node is searched again so that the
-            // variation stays whole. Every other cutoff fails high or low,
-            // off the principal variation.
-            let cutoff = match hit.bound {
-                Bound::Exact => hit.score <= alpha || hit.score >= beta,
-                Bound::Lower => hit.score >= beta,
-                Bound::Upper => hit.score <= alpha,
-            };
-            if cutoff {
+            // An exact score inside the window does not cut off, so that the
+            // principal variation stays whole.
+            if hit.fails(alpha, beta) {
                 return hit.score;
             }
         }
@@ -598,8 +590,14 @@ impl<'a> Search<'a> {
                 Bound::Upper => score <= alpha,
             };
             if cutoff {
-                let stored = (depth + TABLEBASE_DEPTH).clamp(0, i32::from(u8::MAX)) as u8;
-                self.table.store(key, None, score, stored, bound, ply);
+                let found = Hit {
+                    best_move: None,
+                    score,
+                    depth: (depth + TABLEBASE_DEPTH).clamp(0, i32::from(u8::MAX)) as u8,
+                    bound,
+                    eval: None,
+                };
+                self.table.store(key, ply, found);
                 return score;
             }
             match bound {
@@ -645,7 +643,8 @@ impl<'a> Search<'a> {
         // little. It is kept per ply to tell whether the side to move is
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
-        let eval_here = (!in_check).then(|| self.corrected_eval(position, ply));
+        let network_eval = (!in_check).then(|| self.network_eval(position, ply, hit));
+        let eval_here = network_eval.map(|eval| self.corrected(eval, position));
         if excluded.is_none() {
             self.evals[ply] = eval_here;
         }
@@ -769,9 +768,14 @@ impl<'a> Search<'a> {
                         return 0;
                     }
                     if score >= raised {
-                        let stored = (depth - PROBCUT_REDUCTION) as u8;
-                        self.table
-                            .store(key, Some(mv), score, stored, Bound::Lower, ply);
+                        let found = Hit {
+                            best_move: Some(mv),
+                            score,
+                            depth: (depth - PROBCUT_REDUCTION) as u8,
+                            bound: Bound::Lower,
+                            eval: network_eval,
+                        };
+                        self.table.store(key, ply, found);
                         return score;
                     }
                 }
@@ -993,8 +997,14 @@ impl<'a> Search<'a> {
         {
             self.update_correction(position, best_score - eval, depth);
         }
-        self.table
-            .store(key, best_move, best_score, depth as u8, bound, ply);
+        let found = Hit {
+            best_move,
+            score: best_score,
+            depth: depth as u8,
+            bound,
+            eval: network_eval,
+        };
+        self.table.store(key, ply, found);
         best_score
     }
 
@@ -1002,7 +1012,10 @@ impl<'a> Search<'a> {
     /// or every move when in check, so that the evaluation is taken only in
     /// quiet positions. The side to move may also stand pat on the static
     /// evaluation when not in check, and then skips captures that lose
-    /// material by static exchange evaluation.
+    /// material by static exchange evaluation. Its results go into the
+    /// transposition table at depth 0, and off the principal variation any
+    /// result there that fails high or low saves the search (CPW,
+    /// "Transposition Table", section "Quiescence Search").
     fn quiescence(
         &mut self,
         position: &Position,
@@ -1024,13 +1037,48 @@ impl<'a> Search<'a> {
         }
         let in_check = position.in_check();
         let fifty_moves = position.halfmove_clock() >= 100;
+        let key = position.key();
+        let hit = self.table.probe(key, ply);
+        if let Some(hit) = hit
+            && beta - alpha == 1
+            && !fifty_moves
+            && hit.fails(alpha, beta)
+        {
+            return hit.score;
+        }
+        let original_alpha = alpha;
         let mut best_score = -INFINITY;
+        let mut network_eval = None;
         if !in_check {
             if fifty_moves {
                 return DRAW;
             }
-            let stand_pat = self.corrected_eval(position, ply);
+            let eval = self.network_eval(position, ply, hit);
+            network_eval = Some(eval);
+            let mut stand_pat = self.corrected(eval, position);
+            // A search's score tells more than the evaluation where its bound
+            // puts the true value beyond it.
+            if let Some(hit) = hit
+                && hit.score.abs() < MATE_BOUND
+                && match hit.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => hit.score > stand_pat,
+                    Bound::Upper => hit.score < stand_pat,
+                }
+            {
+                stand_pat = hit.score;
+            }
             if stand_pat >= beta {
+                if hit.is_none() {
+                    let found = Hit {
+                        best_move: None,
+                        score: stand_pat,
+                        depth: 0,
+                        bound: Bound::Lower,
+                        eval: network_eval,
+                    };
+                    self.table.store(key, ply, found);
+                }
                 return stand_pat;
             }
             alpha = alpha.max(stand_pat);
@@ -1051,7 +1099,9 @@ impl<'a> Search<'a> {
             // In check, and not mated.
             return DRAW;
         }
-        let mut scores = order(position, &moves, None, [None; 2], |_| 0);
+        let table_move = hit.and_then(|hit| hit.best_move);
+        let mut scores = order(position, &moves, table_move, [None; 2], |_| 0);
+        let mut best_move = None;
         for i in 0..moves.len() {
             let mv = pick(&mut moves, &mut scores, i);
             // Out of check, only captures and queen promotions are here, and
@@ -1074,6 +1124,7 @@ impl<'a> Search<'a> {
                 best_score = score;
                 if score > alpha {
                     alpha = score;
+                    best_move = Some(mv);
                     self.update_pv(ply, mv);
                     if score >= beta {
                         break;
@@ -1081,17 +1132,38 @@ impl<'a> Search<'a> {
                 }
             }
         }
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else if best_score > original_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        let found = Hit {
+            best_move,
+            score: best_score,
+            depth: 0,
+            bound,
+            eval: network_eval,
+        };
+        self.table.store(key, ply, found);
         best_score
     }
 
-    /// The static evaluation of `position` plus the correction learnt for
-    /// its side to move, its pawn structure and each side's other pieces
-    /// (CPW, "Static Evaluation Correction History"; keys for the pieces
-    /// other than pawns, one per colour, as the M4 clean-room report found
-    /// them in Weiss, Stockfish, Reckless and Viridithas).
-    fn corrected_eval(&mut self, position: &Position, ply: usize) -> Score {
-        (self.evaluate(position, ply) + self.correction(position))
-            .clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+    /// The network's evaluation of `position`, from the table if `hit`, what
+    /// it holds for the position, has it.
+    fn network_eval(&mut self, position: &Position, ply: usize, hit: Option<Hit>) -> Score {
+        hit.and_then(|hit| hit.eval)
+            .unwrap_or_else(|| self.evaluate(position, ply))
+    }
+
+    /// The network's evaluation `eval` of `position` plus the correction
+    /// learnt for its side to move, its pawn structure and each side's other
+    /// pieces (CPW, "Static Evaluation Correction History"; keys for the
+    /// pieces other than pawns, one per colour, as the M4 clean-room report
+    /// found them in Weiss, Stockfish, Reckless and Viridithas).
+    fn corrected(&self, eval: Score, position: &Position) -> Score {
+        (eval + self.correction(position)).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
     /// The correction learnt for `position`, in centipawns: the average of
@@ -2022,6 +2094,11 @@ mod tests {
         assert_eq!(search.quiescence(&position, 1, -INFINITY, INFINITY), DRAW);
     }
 
+    fn corrected_eval(search: &mut Search, position: &Position) -> Score {
+        let eval = search.evaluate(position, 0);
+        search.corrected(eval, position)
+    }
+
     #[test]
     fn the_correction_history_learns_an_evaluations_error() {
         let start = Position::startpos();
@@ -2040,14 +2117,14 @@ mod tests {
             false,
         );
         let raw = nnue::evaluate(&start);
-        assert_eq!(search.corrected_eval(&start, 0), raw);
+        assert_eq!(corrected_eval(&mut search, &start), raw);
         // Searches that keep finding the position 50 centipawns better than
         // its evaluation move the correction there.
         for _ in 0..200 {
-            let eval = search.corrected_eval(&start, 0);
+            let eval = corrected_eval(&mut search, &start);
             search.update_correction(&start, raw + 50 - eval, 15);
         }
-        assert_eq!(search.corrected_eval(&start, 0), raw + 50);
+        assert_eq!(corrected_eval(&mut search, &start), raw + 50);
         // Other pieces with the same pawns share the pawn table's third of
         // it (12,800 / 768 is 16 with the remainder dropped); the other side
         // to move has its own.
@@ -2060,10 +2137,10 @@ mod tests {
         assert_eq!(search.correction(&black), 0);
         // Corrections stop at 128 centipawns.
         for _ in 0..200 {
-            let eval = search.corrected_eval(&start, 0);
+            let eval = corrected_eval(&mut search, &start);
             search.update_correction(&start, raw + 1_000 - eval, 15);
         }
-        assert_eq!(search.corrected_eval(&start, 0), raw + 128);
+        assert_eq!(corrected_eval(&mut search, &start), raw + 128);
     }
 
     #[test]
