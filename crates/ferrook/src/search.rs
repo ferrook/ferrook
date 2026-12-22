@@ -706,6 +706,7 @@ impl<'a> Search<'a> {
         {
             let mut child = position.clone();
             child.play_null();
+            self.table.prefetch(child.key());
             self.record_change(ply + 1, Change::NONE);
             self.played[ply] = None;
             self.keys.push(child.key());
@@ -755,6 +756,7 @@ impl<'a> Search<'a> {
                     let mv = pick(&mut captures, &mut scores, i);
                     let mut child = position.clone();
                     child.play(mv);
+                    self.table.prefetch(child.key());
                     self.record_change(ply + 1, Change::of(position, mv));
                     self.played[ply] = Some(piece_and_destination(position, mv));
                     self.keys.push(child.key());
@@ -862,6 +864,7 @@ impl<'a> Search<'a> {
             }
             let mut child = position.clone();
             child.play(mv);
+            self.table.prefetch(child.key());
             self.record_change(ply + 1, Change::of(position, mv));
             // Futility pruning: near the horizon, a quiet move cannot lift a
             // static evaluation this far below alpha above it, so it is not
@@ -1113,6 +1116,7 @@ impl<'a> Search<'a> {
             }
             let mut child = position.clone();
             child.play(mv);
+            self.table.prefetch(child.key());
             self.record_change(ply + 1, Change::of(position, mv));
             self.keys.push(child.key());
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);

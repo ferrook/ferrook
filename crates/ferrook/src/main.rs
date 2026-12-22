@@ -18,6 +18,7 @@
 mod bench;
 mod datagen;
 mod eval;
+mod memory;
 mod nnue;
 mod perft;
 mod search;

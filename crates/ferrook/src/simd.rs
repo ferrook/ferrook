@@ -35,6 +35,36 @@ use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, THREAT_WIDTH
 /// activation again.
 const MAX_TERM: i64 = QA as i64 * MAX_OUTPUT_WEIGHT as i64 * QA as i64;
 
+/// Hints that the cache line at `address` will be read soon. The processor
+/// may load it early or ignore the hint; no result depends on it, and any
+/// address is allowed, as a prefetch never faults.
+#[inline(always)]
+#[allow(unsafe_code)]
+pub fn prefetch(address: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        // SAFETY: SSE is part of every x86-64 target, and a prefetch neither
+        // faults nor changes anything a program can observe.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(address.cast()) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: PRFM is a hint of the base A64 instruction set: at most it
+    // reads the line into the caches, and it never faults, whatever the
+    // address, nor writes memory or flags.
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{address}]",
+            address = in(reg) address,
+            options(readonly, nostack, preserves_flags),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let _ = address;
+    }
+}
+
 /// How many vectors the sums work on at once, each with an accumulator of
 /// its own.
 #[cfg(any(

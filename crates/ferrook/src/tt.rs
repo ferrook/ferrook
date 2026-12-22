@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 
 use ferrook_core::Move;
 
+use crate::memory::Pages;
 use crate::search::{MATE_BOUND, MAX_PLY};
 
 /// What a stored score says about the true value.
@@ -127,7 +128,7 @@ impl Hit {
 }
 
 pub struct TranspositionTable {
-    slots: Vec<Slot>,
+    slots: Pages<Slot>,
     generation: AtomicU8,
 }
 
@@ -136,14 +137,14 @@ impl TranspositionTable {
     pub fn new(megabytes: usize) -> TranspositionTable {
         let count = (megabytes.saturating_mul(1 << 20) / size_of::<Slot>()).max(1);
         TranspositionTable {
-            slots: std::iter::repeat_with(Slot::default).take(count).collect(),
+            slots: Pages::new(count, Slot::default),
             generation: AtomicU8::new(0),
         }
     }
 
     /// Empties the table.
     pub fn clear(&mut self) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut() {
             *slot.check.get_mut() = 0;
             *slot.data.get_mut() = 0;
         }
@@ -159,6 +160,16 @@ impl TranspositionTable {
 
     fn slot(&self, key: u64) -> &Slot {
         &self.slots[((u128::from(key) * self.slots.len() as u128) >> 64) as usize]
+    }
+
+    /// Asks the processor to bring the entry for `key` into its caches, so
+    /// that a probe soon after waits less for memory: as Peter Österlund
+    /// describes in "Speculative prefetch" (TalkChess, 28 September 2014),
+    /// though he asks earlier still, before the move is known to be legal.
+    /// Only a hint: no result depends on it.
+    #[inline]
+    pub fn prefetch(&self, key: u64) {
+        crate::simd::prefetch(std::ptr::from_ref(self.slot(key)).cast());
     }
 
     /// The stored result for the position with `key`, probed `ply` plies

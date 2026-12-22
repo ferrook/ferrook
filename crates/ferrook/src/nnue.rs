@@ -43,6 +43,7 @@ use ferrook_core::threats;
 use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
+use crate::memory::Pages;
 use crate::simd;
 
 /// The width of each side's hidden layer.
@@ -155,7 +156,7 @@ pub struct Network {
     refreshes: bool,
     /// The hidden layer's weights, one column of [`HIDDEN`] per input,
     /// bucket after bucket.
-    hidden_weights: Box<[Layer]>,
+    hidden_weights: Pages<Layer>,
     hidden_bias: Layer,
     /// The output weights of each output bucket: for the side to move's
     /// activations, then the other side's.
@@ -172,7 +173,7 @@ pub struct Network {
     stacks: Option<Stacks>,
     /// In a network with threat inputs, their int8 columns: the threats,
     /// then the pawn pairs (`ferrook_core::threats`); none otherwise.
-    threat_weights: Box<[Layer8]>,
+    threat_weights: Pages<Layer8>,
 }
 
 /// The dense layers of a network of format 2, one stack per output bucket,
@@ -423,14 +424,14 @@ impl Network {
             bucket_count,
             mirrored,
             refreshes: bucket_count > 1 || mirrored,
-            hidden_weights,
+            hidden_weights: Pages::copy_of(&hidden_weights),
             hidden_bias,
             output_weights,
             output_bias,
             material_divisor: 32u32.div_ceil(outputs as u32),
             outputs,
             stacks,
-            threat_weights,
+            threat_weights: Pages::copy_of(&threat_weights),
         };
         network.check_bounds()?;
         Ok(network)
