@@ -43,6 +43,9 @@ macro_rules! tunables {
 }
 
 tunables! {
+    /// By how many plies a new result may be shallower than the table's for
+    /// the same position and still replace it.
+    table_keep = "TableKeep": 3 in 0..=16;
     /// Half the width of the first aspiration window, in centipawns.
     aspiration_window = "AspirationWindow": 13 in 5..=80;
     /// Reverse futility pruning's margin per ply of depth, in centipawns.
@@ -112,7 +115,7 @@ mod tests {
             assert!(min <= default && default <= max, "{name}");
             assert_eq!(VALUES[index].load(Ordering::Relaxed), default, "{name}");
         }
-        assert_eq!(aspiration_window(), OPTIONS[0].1);
+        assert_eq!(table_keep(), OPTIONS[0].1);
         assert_eq!(probcut_margin(), OPTIONS[OPTIONS.len() - 1].1);
     }
 }

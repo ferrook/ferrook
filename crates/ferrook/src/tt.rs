@@ -8,14 +8,15 @@
 //! One 16-byte entry per slot. The slot comes from the key by a
 //! multiply-high, which maps keys evenly onto any number of slots, so the
 //! table can use all the memory it is given. A new result replaces the slot's
-//! entry, except that a shallower result for the same position does not
-//! replace a deeper one unless it is exact, and that a quiescence search's,
-//! at depth 0, replaces no deeper one of the current search, whatever its
-//! position: there are many times more of them, and each saves little. Mate
-//! scores are stored relative to the node rather than the root, so that they
-//! stay right when the same position is reached at another distance from the
-//! root. An entry also keeps the position's static evaluation, so that a
-//! position met again needs no second one.
+//! entry, with two exceptions. A much deeper result of the current search for
+//! the same position stays, unless the new one is exact; one a few plies
+//! deeper goes, as it answered an earlier question, with another window. And
+//! a quiescence search's result, at depth 0, replaces no deeper one of the
+//! current search, whatever its position: there are many times more of them,
+//! and each saves little. Mate scores are stored relative to the node rather
+//! than the root, so that they stay right when the same position is reached
+//! at another distance from the root. An entry also keeps the position's
+//! static evaluation, so that a position met again needs no second one.
 //!
 //! Several search threads share the table without locks (CPW, "Shared Hash
 //! Table", lockless hashing). An entry is two words: the data (move, score,
@@ -31,6 +32,7 @@ use ferrook_core::Move;
 
 use crate::memory::Pages;
 use crate::search::{MATE_BOUND, MAX_PLY};
+use crate::tune;
 
 /// What a stored score says about the true value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,10 +203,13 @@ impl TranspositionTable {
         let generation = self.generation.load(Relaxed);
         if old.flags & 3 != 0 && found.depth < old.depth {
             let same = old.key == key;
+            let current = old.flags >> 2 == generation;
             let keeps = if found.depth == 0 {
-                same || old.flags >> 2 == generation
+                same || current
             } else {
-                same && found.bound != Bound::Exact
+                same && current
+                    && found.bound != Bound::Exact
+                    && i32::from(found.depth) + tune::table_keep() < i32::from(old.depth)
             };
             if keeps {
                 return;
@@ -326,13 +331,23 @@ mod tests {
     }
 
     #[test]
-    fn a_shallower_bound_does_not_replace_a_deeper_result() {
+    fn a_much_shallower_bound_does_not_replace_a_result_of_the_same_search() {
         let table = TranspositionTable::new(1);
-        table.store(7, 0, found(None, 50, 9, Bound::Lower));
-        table.store(7, 0, found(None, 10, 3, Bound::Upper));
-        assert_eq!(table.probe(7, 0).unwrap().depth, 9);
-        table.store(7, 0, found(None, 20, 3, Bound::Exact));
-        assert_eq!(table.probe(7, 0).unwrap().depth, 3);
+        table.new_search();
+        let near = 20 - tune::table_keep() as u8;
+        table.store(7, 0, found(None, 50, 20, Bound::Lower));
+        table.store(7, 0, found(None, 10, near - 1, Bound::Upper));
+        assert_eq!(table.probe(7, 0).unwrap().depth, 20);
+        // One a few plies shallower does, and an exact result.
+        table.store(7, 0, found(None, 10, near, Bound::Upper));
+        assert_eq!(table.probe(7, 0).unwrap().depth, near);
+        table.store(7, 0, found(None, 20, 1, Bound::Exact));
+        assert_eq!(table.probe(7, 0).unwrap().depth, 1);
+        // The next search's replaces a result however deep.
+        table.store(7, 0, found(None, 50, 20, Bound::Lower));
+        table.new_search();
+        table.store(7, 0, found(None, 10, 1, Bound::Upper));
+        assert_eq!(table.probe(7, 0).unwrap().depth, 1);
     }
 
     #[test]
