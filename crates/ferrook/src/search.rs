@@ -84,7 +84,7 @@ use ferrook_core::{Color, Move, MoveList, PieceKind, Position};
 
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatSums};
-use crate::see::see;
+use crate::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits};
 use crate::tt::{Bound, Hit, TranspositionTable};
@@ -747,13 +747,14 @@ impl<'a> Search<'a> {
                 debug_assert!(!root, "a static evaluation at a root");
                 let mut captures = MoveList::new();
                 for &mv in &position.legal_captures() {
-                    if see(position, mv) >= raised - eval {
+                    if see::reaches(position, mv, raised - eval) {
                         captures.push(mv);
                     }
                 }
-                let mut scores = order(position, &captures, table_move, [None; 2], |_| 0);
-                for i in 0..captures.len() {
-                    let mv = pick(&mut captures, &mut scores, i);
+                let count = captures.len();
+                let mut picker = Picker::new(position, &mut captures, table_move, [None; 2], |_| 0);
+                for i in 0..count {
+                    let (mv, _) = picker.pick(position, i);
                     let mut child = position.clone();
                     child.play(mv);
                     self.table.prefetch(child.key());
@@ -836,15 +837,16 @@ impl<'a> Search<'a> {
             }
         }
 
-        let mut scores = order(position, &moves, table_move, self.killers[ply], |mv| {
+        let count = moves.len();
+        let mut picker = Picker::new(position, &mut moves, table_move, self.killers[ply], |mv| {
             self.quiet_score(position, mv, ply)
         });
         let mut quiets_tried = MoveList::new();
         let original_alpha = alpha;
         let mut best_score = tablebase_floor.unwrap_or(-INFINITY);
         let mut best_move = None;
-        for i in 0..moves.len() {
-            let mv = pick(&mut moves, &mut scores, i);
+        for i in 0..count {
+            let (mv, order) = picker.pick(position, i);
             if Some(mv) == excluded {
                 continue;
             }
@@ -862,10 +864,6 @@ impl<'a> Search<'a> {
             {
                 continue;
             }
-            let mut child = position.clone();
-            child.play(mv);
-            self.table.prefetch(child.key());
-            self.record_change(ply + 1, Change::of(position, mv));
             // Futility pruning: near the horizon, a quiet move cannot lift a
             // static evaluation this far below alpha above it, so it is not
             // searched, unless it gives check. Again only after a move that
@@ -875,7 +873,7 @@ impl<'a> Search<'a> {
                 && best_score > -MATE_BOUND
                 && is_quiet(mv)
                 && eval + futility_margin(depth) <= alpha
-                && !child.in_check()
+                && !position.gives_check(mv)
             {
                 continue;
             }
@@ -883,16 +881,22 @@ impl<'a> Search<'a> {
             // loses more material by static exchange evaluation than a
             // margin growing with the depth is not searched, unless it gives
             // check. Not at the root, and again only after a move that does
-            // not lose to mate.
+            // not lose to mate. A capture ordered among the good ones is
+            // known to lose nothing.
             if !root
                 && !in_check
                 && depth <= SEE_PRUNING_MAX_DEPTH
                 && best_score > -MATE_BOUND
-                && !child.in_check()
-                && see(position, mv) < see_pruning_margin(depth, is_quiet(mv))
+                && !(mv.is_capture() && order > 0 && order < TABLE_MOVE_ORDER)
+                && !see::reaches(position, mv, see_pruning_margin(depth, is_quiet(mv)))
+                && !position.gives_check(mv)
             {
                 continue;
             }
+            let mut child = position.clone();
+            child.play(mv);
+            self.table.prefetch(child.key());
+            self.record_change(ply + 1, Change::of(position, mv));
             self.played[ply] = Some(piece_and_destination(position, mv));
             self.keys.push(child.key());
             // Principal variation search: after the first move, a move only
@@ -917,7 +921,7 @@ impl<'a> Search<'a> {
                 {
                     let reduction = late_move_reduction(depth, i) - i32::from(pv_node)
                         + i32::from(!improving)
-                        - scores[i] / tune::lmr_history_divisor();
+                        - order / tune::lmr_history_divisor();
                     reduction.clamp(0, depth - 2)
                 } else {
                     0
@@ -1103,15 +1107,16 @@ impl<'a> Search<'a> {
             return DRAW;
         }
         let table_move = hit.and_then(|hit| hit.best_move);
-        let mut scores = order(position, &moves, table_move, [None; 2], |_| 0);
+        let count = moves.len();
+        let mut picker = Picker::new(position, &mut moves, table_move, [None; 2], |_| 0);
         let mut best_move = None;
-        for i in 0..moves.len() {
-            let mv = pick(&mut moves, &mut scores, i);
+        for i in 0..count {
+            let (mv, order) = picker.pick(position, i);
             // Out of check, only captures and queen promotions are here, and
             // the order gives negative scores to the captures that lose
             // material, and puts them last. Such a capture is unlikely to
             // raise the score above standing pat, so the search stops there.
-            if !in_check && scores[i] < 0 {
+            if !in_check && order < 0 {
                 break;
             }
             let mut child = position.clone();
@@ -1671,68 +1676,95 @@ fn update_history(entry: &mut Score, bonus: Score) {
     *entry += bonus - *entry * bonus.abs() / HISTORY_MAX;
 }
 
-/// A sorting score for each move: the table's move first, then captures that
-/// do not lose material, by victim and attacker, then queen promotions, then
-/// the killer moves, then the rest by `quiet_score`, then the captures that
-/// lose material.
-fn order(
-    position: &Position,
-    moves: &MoveList,
-    table_move: Option<Move>,
-    killers: [Option<Move>; 2],
-    quiet_score: impl Fn(Move) -> Score,
-) -> [Score; 256] {
-    let mut scores = [0; 256];
-    for (score, &mv) in scores.iter_mut().zip(moves.iter()) {
-        *score = if Some(mv) == table_move {
-            1_000_000
-        } else if mv.is_capture() {
-            let victim = if mv.is_en_passant() {
-                PieceKind::Pawn
-            } else {
-                position
-                    .piece_at(mv.to())
-                    .map_or(PieceKind::Pawn, |piece| piece.kind())
-            };
-            let attacker = position
-                .piece_at(mv.from())
-                .map_or(PieceKind::Pawn, |piece| piece.kind());
-            let order = 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()];
-            if see(position, mv) >= 0 {
-                100_000 + order
-            } else {
-                -100_000 + order
-            }
-        } else if mv.promotion() == Some(PieceKind::Queen) {
-            90_000
-        } else if Some(mv) == killers[0] {
-            80_000
-        } else if Some(mv) == killers[1] {
-            70_000
-        } else {
-            quiet_score(mv)
-        };
-    }
-    scores
+/// The ordering score of the table's move, above every other.
+const TABLE_MOVE_ORDER: Score = 1_000_000;
+
+/// The ordering score of a capture that does not lose material, before what
+/// sets such captures apart; less twice this for one that does.
+const CAPTURE_ORDER: Score = 100_000;
+
+/// The moves of a node, picked one after the other in the order to search
+/// them: the table's move first, then the captures that do not lose material,
+/// by victim and attacker, then queen promotions, then the killer moves, then
+/// the other quiet moves by their histories, then the captures that lose
+/// material.
+struct Picker<'a> {
+    moves: &'a mut MoveList,
+    /// For each place in the list, the ordering score of its move times 256,
+    /// plus 255 less the place. The largest key then belongs to the best move
+    /// left, and of equal ones to the first, and finding it takes nothing but
+    /// a maximum, which compiles to vector instructions.
+    keys: [i32; 256],
 }
 
-/// Moves the best-scored of the moves from `i` on to place `i` and returns
-/// it: a selection sort that stops as soon as a cutoff makes the rest
-/// unnecessary. Of equal scores the first wins. The best score so far is
-/// kept in a register, so that each comparison need not wait for the load
-/// of the last one's winner.
-fn pick(moves: &mut MoveList, scores: &mut [Score; 256], i: usize) -> Move {
-    let mut best = i;
-    let mut best_score = scores[i];
-    for (j, &score) in scores[..moves.len()].iter().enumerate().skip(i + 1) {
-        if score > best_score {
-            best = j;
-            best_score = score;
+impl<'a> Picker<'a> {
+    /// `quiet_score` gives a quiet move's score.
+    fn new(
+        position: &Position,
+        moves: &'a mut MoveList,
+        table_move: Option<Move>,
+        killers: [Option<Move>; 2],
+        quiet_score: impl Fn(Move) -> Score,
+    ) -> Picker<'a> {
+        let mut keys = [0; 256];
+        for ((key, &mv), place) in keys.iter_mut().zip(moves.iter()).zip(0..) {
+            let score = if Some(mv) == table_move {
+                TABLE_MOVE_ORDER
+            } else if mv.is_capture() {
+                let victim = if mv.is_en_passant() {
+                    PieceKind::Pawn
+                } else {
+                    position
+                        .piece_at(mv.to())
+                        .map_or(PieceKind::Pawn, |piece| piece.kind())
+                };
+                let attacker = position
+                    .piece_at(mv.from())
+                    .map_or(PieceKind::Pawn, |piece| piece.kind());
+                CAPTURE_ORDER + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
+            } else if mv.promotion() == Some(PieceKind::Queen) {
+                90_000
+            } else if Some(mv) == killers[0] {
+                80_000
+            } else if Some(mv) == killers[1] {
+                70_000
+            } else {
+                quiet_score(mv)
+            };
+            *key = score * 256 + (255 - place);
+        }
+        Picker { moves, keys }
+    }
+
+    /// Moves the best of the moves from place `i` on to that place, and
+    /// returns it with its score: a selection sort that stops as soon as a
+    /// cutoff makes the rest unnecessary. A capture stands among those that
+    /// lose nothing until its turn comes. Only then is its exchange
+    /// evaluated, and if it loses material, it goes back among the others
+    /// that do.
+    fn pick(&mut self, position: &Position, i: usize) -> (Move, Score) {
+        let count = self.moves.len();
+        loop {
+            let key = self.keys[i..count]
+                .iter()
+                .fold(Score::MIN, |best, &key| best.max(key));
+            let best = 255 - (key & 255) as usize;
+            let score = key >> 8;
+            let mv = self.moves[best];
+            if mv.is_capture()
+                && score > 0
+                && score < TABLE_MOVE_ORDER
+                && !see::reaches(position, mv, 0)
+            {
+                self.keys[best] -= 2 * CAPTURE_ORDER * 256;
+                continue;
+            }
+            // The move that stood in place `i` takes the picked one's.
+            self.moves.swap(i, best);
+            self.keys[best] = self.keys[i] - (best - i) as i32;
+            return (mv, score);
         }
     }
-    moves.swap(i, best);
-    scores.swap(i, best);
-    moves[i]
 }
 
 #[cfg(test)]

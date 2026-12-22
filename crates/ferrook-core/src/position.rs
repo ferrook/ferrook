@@ -253,6 +253,45 @@ impl Position {
         (self.attackers_to(square, occupied) & self.by_color(by)).any()
     }
 
+    /// Whether `mv`, which must be one of [`legal_moves`](Self::legal_moves),
+    /// gives check: what [`in_check`](Self::in_check) says once it is played,
+    /// without playing it.
+    pub fn gives_check(&self, mv: Move) -> bool {
+        let from = mv.from();
+        let to = mv.to();
+        if mv.is_castling() || mv.is_en_passant() || mv.promotion().is_some() {
+            // More than one piece changes, which is rare.
+            let mut child = self.clone();
+            child.play(mv);
+            return child.in_check();
+        }
+        let us = self.side_to_move;
+        let king = self.king(!us);
+        let kind = self.board[from.index()].map_or(PieceKind::Pawn, |piece| piece.kind());
+        // The piece itself, unless it slides.
+        if kind == PieceKind::Pawn && attacks::pawn_attacks(us, to).contains(king)
+            || kind == PieceKind::Knight && attacks::knight_attacks(to).contains(king)
+        {
+            return true;
+        }
+        // A sliding piece, the one that moved or one that its leaving uncovers.
+        let occupied = (self.occupied() ^ from.bitboard()) | to.bitboard();
+        let queens = self.by_kind(PieceKind::Queen);
+        let sliders = |kinds: Bitboard| {
+            let moved = if kinds.contains(from) {
+                to.bitboard()
+            } else {
+                Bitboard::EMPTY
+            };
+            (kinds & self.by_color(us) & !from.bitboard()) | moved
+        };
+        let diagonal = sliders(self.by_kind(PieceKind::Bishop) | queens);
+        let straight = sliders(self.by_kind(PieceKind::Rook) | queens);
+        ((attacks::bishop_attacks(king, occupied) & diagonal)
+            | (attacks::rook_attacks(king, occupied) & straight))
+            .any()
+    }
+
     /// Plays `mv`, which must be one of [`legal_moves`](Self::legal_moves).
     ///
     /// Anything else may leave the position inconsistent, or panic.

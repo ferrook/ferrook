@@ -112,6 +112,11 @@ fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<Stri
     let their_fen = Fen::from_position(theirs, EnPassantMode::Legal).to_string();
     assert_eq!(fen, their_fen, "the FEN differs");
     assert_eq!(ours.check_invariants(), Ok(()), "in {fen}");
+    for &mv in &legal {
+        let mut child = ours.clone();
+        child.play(mv);
+        assert_eq!(ours.gives_check(mv), child.in_check(), "{mv} in {fen}");
+    }
     assert_eq!(
         Position::from_fen(&fen).as_ref(),
         Ok(ours),

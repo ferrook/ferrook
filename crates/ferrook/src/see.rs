@@ -12,7 +12,11 @@
 //! whenever going on would cost it. A king recaptures only if nothing would
 //! attack it on the square. Pins are ignored; en passant and promotions are
 //! counted. The values are plain material, apart from the evaluation's.
+//!
+//! The search only ever asks whether an exchange reaches some value, which
+//! [`reaches`] answers without playing out more of it than that needs.
 
+use ferrook_core::attacks::{bishop_attacks, rook_attacks};
 use ferrook_core::{Bitboard, Move, PieceKind, Position, Square};
 
 use crate::eval::Score;
@@ -21,8 +25,101 @@ use crate::eval::Score;
 /// in one, so its value does not matter.
 pub const SEE_VALUE: [Score; 6] = [100, 300, 300, 500, 900, 0];
 
+/// What a pawn gains by becoming a queen.
+const PROMOTION: Score = SEE_VALUE[PieceKind::Queen.index()] - SEE_VALUE[PieceKind::Pawn.index()];
+
+/// Whether the exchange that `mv` starts on its destination square wins at
+/// least `goal` for the side making it (or, if `goal` is negative, loses no
+/// more than that).
+///
+/// `balance` is what the side that captured last has to spare above what it
+/// needs, should the exchange stop there. The other side takes back only if
+/// that brings it, in turn, more than the balance; as soon as even the piece
+/// it would win is not enough, the answer is known.
+pub fn reaches(position: &Position, mv: Move, goal: Score) -> bool {
+    if mv.is_castling() {
+        return goal <= 0;
+    }
+    let from = mv.from();
+    let to = mv.to();
+    let mover = position
+        .piece_at(from)
+        .expect("a move starts on an occupied square");
+    let mut occupied = position.occupied() ^ from.bitboard();
+    let mut won = if mv.is_en_passant() {
+        // The captured pawn stands on the destination's file, on the rank
+        // the capturing pawn left.
+        occupied ^= Bitboard::file(to.file()) & Bitboard::rank(from.rank());
+        SEE_VALUE[PieceKind::Pawn.index()]
+    } else {
+        position
+            .piece_at(to)
+            .map_or(0, |piece| SEE_VALUE[piece.kind().index()])
+    };
+    // The value of the piece that now stands on the square.
+    let mut standing = SEE_VALUE[mover.kind().index()];
+    if let Some(kind) = mv.promotion() {
+        won += SEE_VALUE[kind.index()] - SEE_VALUE[PieceKind::Pawn.index()];
+        standing = SEE_VALUE[kind.index()];
+    }
+    let mut balance = won - goal;
+    if balance < 0 {
+        return false;
+    }
+    // What a recapture can win besides the piece: on the last ranks, a pawn
+    // that takes back becomes a queen.
+    let bonus = if to.rank() == 0 || to.rank() == 7 {
+        PROMOTION
+    } else {
+        0
+    };
+    if balance >= standing + bonus {
+        return true;
+    }
+
+    let queens = position.by_kind(PieceKind::Queen);
+    let diagonal = position.by_kind(PieceKind::Bishop) | queens;
+    let straight = position.by_kind(PieceKind::Rook) | queens;
+    let mut attackers = position.attackers_to(to, occupied) & occupied;
+    let mut side = !mover.color();
+    let mut reached = true;
+    while let Some((kind, square)) = least_valuable(position, attackers & position.by_color(side)) {
+        occupied ^= square.bitboard();
+        // The pieces behind the one that takes join in.
+        if kind != PieceKind::Knight && kind != PieceKind::Rook {
+            attackers |= bishop_attacks(to, occupied) & diagonal;
+        }
+        if matches!(kind, PieceKind::Rook | PieceKind::Queen | PieceKind::King) {
+            attackers |= rook_attacks(to, occupied) & straight;
+        }
+        attackers &= occupied;
+        if kind == PieceKind::King && (attackers & position.by_color(!side)).any() {
+            // Recapturing would put the king in check.
+            break;
+        }
+        won = standing;
+        standing = SEE_VALUE[kind.index()];
+        if kind == PieceKind::Pawn && bonus > 0 {
+            won += bonus;
+            standing = SEE_VALUE[PieceKind::Queen.index()];
+        }
+        balance = won - balance - 1;
+        if balance < 0 {
+            break;
+        }
+        reached = !reached;
+        if balance >= standing + bonus {
+            break;
+        }
+        side = !side;
+    }
+    reached
+}
+
 /// The material that `mv` wins (or, if negative, loses) once the exchange it
-/// starts on its destination square is over, for the side making it.
+/// starts on its destination square is over, for the side making it: the
+/// whole exchange played out, to check [`reaches`] against.
+#[cfg(test)]
 pub fn see(position: &Position, mv: Move) -> Score {
     if mv.is_castling() {
         return 0;
@@ -107,6 +204,49 @@ mod tests {
         let position = Position::from_fen(fen).unwrap();
         let mv = position.parse_move(uci).unwrap();
         see(&position, mv)
+    }
+
+    #[test]
+    fn reaching_a_goal_agrees_with_the_whole_exchange() {
+        // Every legal move of every position of random games from positions
+        // with many exchanges and with pawns close to promotion, against
+        // goals around the exchange's value and at the usual margins.
+        let games = if cfg!(debug_assertions) { 4 } else { 200 };
+        let mut rng = ferrook_core::rng::SplitMix64::new(20_261_222);
+        let (mut asked, mut reached) = (0, 0);
+        for fen in [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1",
+            "8/PPPk4/8/8/8/8/4Kppp/8 w - - 0 1",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+            "3rr1k1/2q2ppp/3b4/3pn3/3P4/2N1B3/1Q3PPP/3RR1K1 w - - 0 1",
+        ] {
+            for _ in 0..games {
+                let mut position = Position::from_fen(fen).unwrap();
+                for _ in 0..120 {
+                    let moves = position.legal_moves();
+                    if moves.is_empty() || position.halfmove_clock() >= 100 {
+                        break;
+                    }
+                    for &mv in &moves {
+                        let value = see(&position, mv);
+                        for goal in [value - 1, value, value + 1, 0, 1, -100, -350, 200] {
+                            assert_eq!(
+                                reaches(&position, mv, goal),
+                                value >= goal,
+                                "{mv} wins {value} in {}, goal {goal}",
+                                position.to_fen()
+                            );
+                            asked += 1;
+                            reached += i32::from(value >= goal);
+                        }
+                    }
+                    position.play(moves[rng.below(moves.len() as u64) as usize]);
+                }
+            }
+        }
+        assert!(reached > 0 && reached < asked);
     }
 
     #[test]
