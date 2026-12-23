@@ -21,13 +21,27 @@ use ferrook_core::attacks::{between, bishop_attacks, line, rook_attacks};
 use ferrook_core::{Bitboard, Color, Move, PieceKind, Position, Square};
 
 use crate::eval::Score;
+use crate::tune;
 
 /// The value of each kind of piece in an exchange. A king is never captured
 /// in one, so its value does not matter.
-pub const SEE_VALUE: [Score; 6] = [100, 300, 300, 500, 900, 0];
+#[inline(always)]
+pub fn value(kind: PieceKind) -> Score {
+    match kind {
+        PieceKind::Pawn => 100,
+        PieceKind::Knight => tune::see_knight(),
+        PieceKind::Bishop => tune::see_bishop(),
+        PieceKind::Rook => tune::see_rook(),
+        PieceKind::Queen => tune::see_queen(),
+        PieceKind::King => 0,
+    }
+}
 
 /// What a pawn gains by becoming a queen.
-const PROMOTION: Score = SEE_VALUE[PieceKind::Queen.index()] - SEE_VALUE[PieceKind::Pawn.index()];
+#[inline(always)]
+fn promotion() -> Score {
+    value(PieceKind::Queen) - value(PieceKind::Pawn)
+}
 
 /// Whether the exchange that `mv` starts on its destination square wins at
 /// least `goal` for the side making it (or, if `goal` is negative, loses no
@@ -51,17 +65,15 @@ pub fn reaches(position: &Position, mv: Move, goal: Score) -> bool {
         // The captured pawn stands on the destination's file, on the rank
         // the capturing pawn left.
         occupied ^= Bitboard::file(to.file()) & Bitboard::rank(from.rank());
-        SEE_VALUE[PieceKind::Pawn.index()]
+        value(PieceKind::Pawn)
     } else {
-        position
-            .piece_at(to)
-            .map_or(0, |piece| SEE_VALUE[piece.kind().index()])
+        position.piece_at(to).map_or(0, |piece| value(piece.kind()))
     };
     // The value of the piece that now stands on the square.
-    let mut standing = SEE_VALUE[mover.kind().index()];
+    let mut standing = value(mover.kind());
     if let Some(kind) = mv.promotion() {
-        won += SEE_VALUE[kind.index()] - SEE_VALUE[PieceKind::Pawn.index()];
-        standing = SEE_VALUE[kind.index()];
+        won += value(kind) - value(PieceKind::Pawn);
+        standing = value(kind);
     }
     let mut balance = won - goal;
     if balance < 0 {
@@ -70,7 +82,7 @@ pub fn reaches(position: &Position, mv: Move, goal: Score) -> bool {
     // What a recapture can win besides the piece: on the last ranks, a pawn
     // that takes back becomes a queen.
     let bonus = if to.rank() == 0 || to.rank() == 7 {
-        PROMOTION
+        promotion()
     } else {
         0
     };
@@ -106,10 +118,10 @@ pub fn reaches(position: &Position, mv: Move, goal: Score) -> bool {
             break;
         }
         won = standing;
-        standing = SEE_VALUE[kind.index()];
+        standing = value(kind);
         if kind == PieceKind::Pawn && bonus > 0 {
             won += bonus;
-            standing = SEE_VALUE[PieceKind::Queen.index()];
+            standing = value(PieceKind::Queen);
         }
         balance = won - balance - 1;
         if balance < 0 {
@@ -142,11 +154,9 @@ pub fn see(position: &Position, mv: Move) -> Score {
         // The captured pawn stands on the destination's file, on the rank
         // the capturing pawn left.
         occupied ^= Bitboard::file(to.file()) & Bitboard::rank(from.rank());
-        SEE_VALUE[PieceKind::Pawn.index()]
+        value(PieceKind::Pawn)
     } else {
-        position
-            .piece_at(to)
-            .map_or(0, |piece| SEE_VALUE[piece.kind().index()])
+        position.piece_at(to).map_or(0, |piece| value(piece.kind()))
     };
 
     // `gains[i]` is what the side making capture `i` has won, counting the
@@ -154,10 +164,10 @@ pub fn see(position: &Position, mv: Move) -> Score {
     let mut gains = [0; 32];
     gains[0] = captured;
     // The value of the piece that now stands on the square.
-    let mut standing = SEE_VALUE[mover.kind().index()];
+    let mut standing = value(mover.kind());
     if let Some(kind) = mv.promotion() {
-        gains[0] += SEE_VALUE[kind.index()] - SEE_VALUE[PieceKind::Pawn.index()];
-        standing = SEE_VALUE[kind.index()];
+        gains[0] += value(kind) - value(PieceKind::Pawn);
+        standing = value(kind);
     }
     let mut side = !mover.color();
     let mut count = 1;
@@ -175,10 +185,10 @@ pub fn see(position: &Position, mv: Move) -> Score {
             break;
         }
         let mut gain = standing;
-        standing = SEE_VALUE[kind.index()];
+        standing = value(kind);
         if kind == PieceKind::Pawn && (to.rank() == 0 || to.rank() == 7) {
-            let queen = SEE_VALUE[PieceKind::Queen.index()];
-            gain += queen - SEE_VALUE[PieceKind::Pawn.index()];
+            let queen = value(PieceKind::Queen);
+            gain += queen - value(PieceKind::Pawn);
             standing = queen;
         }
         gains[count] = gain - gains[count - 1];

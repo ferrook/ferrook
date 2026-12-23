@@ -59,8 +59,9 @@ struct Entry {
     best_move: u16,
     score: i16,
     depth: u8,
-    /// The bound in the low two bits (0 marks an empty slot), the search
-    /// generation in the other six.
+    /// The bound in the low two bits (0 marks an empty slot), whether the
+    /// position has been on the principal variation in the third, the search
+    /// generation in the other five.
     flags: u8,
     /// The static evaluation, or [`NO_EVAL`].
     eval: i16,
@@ -113,6 +114,9 @@ pub struct Hit {
     /// The network's evaluation of the position, before any correction, or
     /// `None` if it is in check.
     pub eval: Option<i32>,
+    /// Whether the position is on the principal variation, or was in an earlier
+    /// search that the table remembers.
+    pub was_pv: bool,
 }
 
 impl Hit {
@@ -174,7 +178,7 @@ impl TranspositionTable {
     /// older ones. Call it once per search, before its threads start.
     pub fn new_search(&self) {
         self.generation
-            .store((self.generation.load(Relaxed) + 1) & 63, Relaxed);
+            .store((self.generation.load(Relaxed) + 1) & 31, Relaxed);
     }
 
     fn slot(&self, key: u64) -> &Slot {
@@ -209,6 +213,7 @@ impl TranspositionTable {
             depth: entry.depth,
             bound,
             eval: (entry.eval != NO_EVAL).then(|| i32::from(entry.eval)),
+            was_pv: entry.flags & 4 != 0,
         })
     }
 
@@ -220,7 +225,7 @@ impl TranspositionTable {
         let generation = self.generation.load(Relaxed);
         if old.flags & 3 != 0 && found.depth < old.depth {
             let same = old.key == key;
-            let current = old.flags >> 2 == generation;
+            let current = old.flags >> 3 == generation;
             let keeps = if found.depth == 0 {
                 same || current
             } else {
@@ -248,7 +253,7 @@ impl TranspositionTable {
             best_move,
             score: score_to_table(found.score, ply) as i16,
             depth: found.depth,
-            flags: bound_bits | generation << 2,
+            flags: bound_bits | u8::from(found.was_pv) << 2 | generation << 3,
             eval: found.eval.map_or(NO_EVAL, |eval| eval as i16),
         }
         .write(slot);
@@ -262,7 +267,7 @@ impl TranspositionTable {
         let current = sample
             .iter()
             .map(Entry::read)
-            .filter(|entry| entry.flags & 3 != 0 && entry.flags >> 2 == generation)
+            .filter(|entry| entry.flags & 3 != 0 && entry.flags >> 3 == generation)
             .count();
         current * 1000 / sample.len()
     }
@@ -309,6 +314,7 @@ mod tests {
             depth,
             bound,
             eval: None,
+            was_pv: false,
         }
     }
 
