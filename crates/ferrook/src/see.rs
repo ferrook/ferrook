@@ -10,14 +10,15 @@
 //! Each side recaptures with its least valuable piece, and a piece behind a
 //! recapturing one joins in once the line opens. Either side may stop
 //! whenever going on would cost it. A king recaptures only if nothing would
-//! attack it on the square. Pins are ignored; en passant and promotions are
-//! counted. The values are plain material, apart from the evaluation's.
+//! attack it on the square, and a piece pinned to its king only along the
+//! line of the pin. En passant and promotions are counted. The values are
+//! plain material, apart from the evaluation's.
 //!
 //! The search only ever asks whether an exchange reaches some value, which
 //! [`reaches`] answers without playing out more of it than that needs.
 
-use ferrook_core::attacks::{bishop_attacks, rook_attacks};
-use ferrook_core::{Bitboard, Move, PieceKind, Position, Square};
+use ferrook_core::attacks::{between, bishop_attacks, line, rook_attacks};
+use ferrook_core::{Bitboard, Color, Move, PieceKind, Position, Square};
 
 use crate::eval::Score;
 
@@ -83,7 +84,14 @@ pub fn reaches(position: &Position, mv: Move, goal: Score) -> bool {
     let mut attackers = position.attackers_to(to, occupied) & occupied;
     let mut side = !mover.color();
     let mut reached = true;
-    while let Some((kind, square)) = least_valuable(position, attackers & position.by_color(side)) {
+    loop {
+        let mut own = attackers & position.by_color(side);
+        if own.any() {
+            own ^= own & pinned(position, side, to, occupied);
+        }
+        let Some((kind, square)) = least_valuable(position, own) else {
+            break;
+        };
         occupied ^= square.bitboard();
         // The pieces behind the one that takes join in.
         if kind != PieceKind::Knight && kind != PieceKind::Rook {
@@ -154,9 +162,9 @@ pub fn see(position: &Position, mv: Move) -> Score {
     let mut side = !mover.color();
     let mut count = 1;
     while count < gains.len() {
-        let attackers = position.attackers_to(to, occupied) & occupied;
-        let Some((kind, square)) = least_valuable(position, attackers & position.by_color(side))
-        else {
+        let attackers = position.attackers_to(to, occupied) & occupied & position.by_color(side);
+        let free = attackers ^ (attackers & pinned(position, side, to, occupied));
+        let Some((kind, square)) = least_valuable(position, free) else {
             break;
         };
         let after = occupied ^ square.bitboard();
@@ -184,6 +192,26 @@ pub fn see(position: &Position, mv: Move) -> Score {
         gains[i - 1] = -(-gains[i - 1]).max(gains[i]);
     }
     gains[0]
+}
+
+/// The pieces of `side` that stay out of an exchange on `to`: those that a
+/// slider still among `occupied` pins to their king, unless `to` lies on the
+/// line of the pin.
+fn pinned(position: &Position, side: Color, to: Square, occupied: Bitboard) -> Bitboard {
+    let king = position.king(side);
+    let queens = position.by_kind(PieceKind::Queen);
+    let diagonal = position.by_kind(PieceKind::Bishop) | queens;
+    let straight = position.by_kind(PieceKind::Rook) | queens;
+    let aligned = (bishop_attacks(king, Bitboard::EMPTY) & diagonal)
+        | (rook_attacks(king, Bitboard::EMPTY) & straight);
+    let mut pinned = Bitboard::EMPTY;
+    for slider in aligned & occupied & position.by_color(!side) {
+        let between = between(king, slider) & occupied;
+        if between.any() && !between.more_than_one() && !line(king, slider).contains(to) {
+            pinned |= between;
+        }
+    }
+    pinned
 }
 
 /// The least valuable of `pieces`, with its square.
@@ -273,6 +301,22 @@ mod tests {
         // exd5 opens the bishop's diagonal, so cxd5 Bxd5 would cost Black a
         // second pawn: Black does better not to recapture.
         assert_eq!(see_of("4k3/8/2p5/3n4/4P3/8/6B1/4K3 w - - 0 1", "e4d5"), 300);
+    }
+
+    #[test]
+    fn a_pinned_piece_recaptures_only_along_its_pin() {
+        // The rook pins the knight, which cannot take the bishop back.
+        assert_eq!(see_of("4k3/8/4n3/2p5/5B2/8/8/4RK2 w - - 0 1", "f4c7"), 0);
+        assert_eq!(see_of("4k3/8/4n3/2b5/3B4/8/8/4RK2 w - - 0 1", "d4c5"), 300);
+        // Without the rook it can, and with the pinning rook gone too.
+        assert_eq!(see_of("4k3/8/4n3/2b5/3B4/8/8/5K2 w - - 0 1", "d4c5"), 0);
+        // The bishop is pinned on the diagonal it takes back on.
+        assert_eq!(
+            see_of("k7/1b6/8/3p4/4N3/5B2/8/3RK3 w - - 0 1", "d1d5"),
+            -400
+        );
+        // A second piece on the line: no pin.
+        assert_eq!(see_of("4k3/4p3/4n3/2b5/3B4/8/8/4RK2 w - - 0 1", "d4c5"), 0);
     }
 
     #[test]
