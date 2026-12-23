@@ -76,6 +76,7 @@
 //! "Null Move Pruning"). Each technique is added on its own, and kept only
 //! if it passes an SPRT test.
 
+use std::cell::OnceCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -932,19 +933,9 @@ impl<'a> Search<'a> {
                         captures.push(mv);
                     }
                 }
-                let count = captures.len();
-                let mut keys = List::new();
-                let history = &self.histories.capture;
-                let mut picker = Picker::new(
-                    position,
-                    &mut captures,
-                    &mut keys,
-                    table_move,
-                    history,
-                    |_| 0,
-                );
-                for i in 0..count {
-                    let (mv, _) = picker.pick(position, i);
+                let first = table_move.filter(|mv| captures.contains(mv));
+                let mut picker = Picker::new(Some(&captures), first);
+                while let Some((mv, _)) = picker.pick(position, &self.histories.capture, || None) {
                     let mut child = position.clone();
                     child.play(mv);
                     self.table.prefetch(child.key());
@@ -992,7 +983,12 @@ impl<'a> Search<'a> {
             depth -= 1;
         }
 
-        let mut moves = generated.unwrap_or_else(|| position.legal_moves());
+        // The table's move, unless it is one of another position with the same
+        // key.
+        let table_move_here = table_move.filter(|&mv| match &generated {
+            Some(moves) => moves.contains(&mv),
+            None => position.is_legal(mv),
+        });
 
         // Singular extension: when the table's move scored at least so much
         // from nearly this depth, the node is searched again without it, at
@@ -1009,7 +1005,7 @@ impl<'a> Search<'a> {
         // depth.
         let mut extension = 0;
         if let Some(hit) = hit
-            && let Some(table_move) = table_move
+            && let Some(table_move) = table_move_here
             && !root
             && excluded.is_none()
             && depth >= SE_MIN_DEPTH
@@ -1017,7 +1013,6 @@ impl<'a> Search<'a> {
             && hit.bound != Bound::Upper
             && i32::from(hit.depth) >= depth - 3
             && hit.score.abs() < MATE_BOUND
-            && moves.contains(&table_move)
         {
             let singular_beta = hit.score - tune::se_margin() * depth / 16;
             self.excluded[ply] = Some(table_move);
@@ -1050,19 +1045,11 @@ impl<'a> Search<'a> {
         }
 
         // The squares the opponent attacks: moving away from one, or onto
-        // one, a quiet move is a different move for its history.
-        let attacked = position.attacked(!position.side_to_move());
-        let count = moves.len();
-        let mut keys = List::new();
-        let captured = &self.histories.capture;
-        let mut picker = Picker::new(
-            position,
-            &mut moves,
-            &mut keys,
-            table_move,
-            captured,
-            |mv| self.quiet_score(position, &attacked, mv, ply),
-        );
+        // one, a quiet move is a different move for its history. Found when
+        // the first quiet move needs them.
+        let attacked = OnceCell::new();
+        let attacked = || attacked.get_or_init(|| position.attacked(!position.side_to_move()));
+        let mut picker = Picker::new(generated.as_ref(), table_move_here);
         let mut quiets_tried = MoveList::new();
         let mut captures_tried = MoveList::new();
         let original_alpha = alpha;
@@ -1073,8 +1060,13 @@ impl<'a> Search<'a> {
         let table_capture = table_move.is_some_and(|mv| mv.is_capture());
         let after_capture =
             ply > 0 && self.played[ply - 1].is_some() && self.quiet_played[ply - 1].is_none();
-        for i in 0..count {
-            let (mv, order) = picker.pick(position, i);
+        // How many moves the order has before the next one.
+        let mut next = 0;
+        while let Some((mv, order)) = picker.pick(position, &self.histories.capture, || {
+            Some(self.quiet_order(position, attacked(), ply))
+        }) {
+            let i = next;
+            next += 1;
             if Some(mv) == excluded {
                 continue;
             }
@@ -1114,7 +1106,7 @@ impl<'a> Search<'a> {
                 - tune::lmr_passed() * i32::from(is_quiet(mv) && passes(position, mv))
                 - tune::lmr_escape()
                     * if is_quiet(mv) {
-                        escape(position, &attacked, mv).signum()
+                        escape(position, &threats(attacked()), mv).signum()
                     } else {
                         0
                     }
@@ -1132,7 +1124,8 @@ impl<'a> Search<'a> {
             // The depth a quiet move is then searched to, plus one.
             let quiet_depth = (depth - (reduction >> 10)).clamp(1, depth);
             // Late-move pruning: near the horizon and out of check, once
-            // enough quiet moves have failed, the remaining ones are skipped.
+            // enough quiet moves have failed, all the remaining ones are
+            // skipped, though they still count in the order.
             // Not at the root, and only after a move that does not lose to
             // mate, so that a way out is never cut.
             if !root
@@ -1142,6 +1135,7 @@ impl<'a> Search<'a> {
                 && is_quiet(mv)
                 && quiets_tried.len() >= late_move_count(depth, improving)
             {
+                next += picker.skip_quiets();
                 continue;
             }
             // History pruning: near the horizon and out of check, a quiet
@@ -1195,7 +1189,7 @@ impl<'a> Search<'a> {
             self.record_change(ply + 1, Change::of(position, mv));
             self.played[ply] = Some(piece_and_destination(position, mv));
             self.quiet_played[ply] =
-                is_quiet(mv).then(|| quiet_index(position.side_to_move(), attacked.by_any, mv));
+                is_quiet(mv).then(|| quiet_index(position.side_to_move(), attacked().by_any, mv));
             self.keys.push(child.key());
             let nodes_before = self.nodes;
             // Principal variation search: after the first move, a move only
@@ -1294,11 +1288,11 @@ impl<'a> Search<'a> {
                             if depth > 3 || !quiets_tried.is_empty() {
                                 let tried = quiets_tried.len() + captures_tried.len();
                                 let harder = bonus * (16 + tried.min(16) as Score) / 16;
-                                self.update_quiet(position, attacked.by_any, mv, ply, harder);
+                                self.update_quiet(position, attacked().by_any, mv, ply, harder);
                             }
                             let malus = history_malus(depth);
                             for &tried in &quiets_tried {
-                                self.update_quiet(position, attacked.by_any, tried, ply, -malus);
+                                self.update_quiet(position, attacked().by_any, tried, ply, -malus);
                             }
                         } else if mv.is_capture() {
                             self.update_capture(position, mv, capture_bonus(depth));
@@ -1474,7 +1468,7 @@ impl<'a> Search<'a> {
         // In check every evasion; otherwise only the captures and the pushes
         // to a queen, generated alone, and whether there is any other move
         // only when there are none of those (a stalemate).
-        let mut moves = if in_check {
+        let moves = if in_check {
             position.legal_moves()
         } else {
             position.legal_captures()
@@ -1486,14 +1480,12 @@ impl<'a> Search<'a> {
             // In check, and not mated.
             return DRAW;
         }
-        let table_move = hit.and_then(|hit| hit.best_move);
-        let count = moves.len();
-        let mut keys = List::new();
-        let history = &self.histories.capture;
-        let mut picker = Picker::new(position, &mut moves, &mut keys, table_move, history, |_| 0);
+        let table_move = hit
+            .and_then(|hit| hit.best_move)
+            .filter(|mv| moves.contains(mv));
+        let mut picker = Picker::new(Some(&moves), table_move);
         let mut best_move = None;
-        for i in 0..count {
-            let (mv, order) = picker.pick(position, i);
+        while let Some((mv, order)) = picker.pick(position, &self.histories.capture, || None) {
             // Out of check, only captures and queen promotions are here, and
             // the order gives negative scores to the captures that lose
             // material, and puts them last. Such a capture is unlikely to
@@ -1702,23 +1694,28 @@ impl<'a> Search<'a> {
         one.into_iter().chain(two)
     }
 
-    /// The ordering score of the quiet move `mv` at `ply`, where the opponent
-    /// attacks the squares `attacked`: its history plus its continuation
-    /// histories after the last two moves, and what it does about a threat to
-    /// its piece.
-    fn quiet_score(&self, position: &Position, attacked: &Attacked, mv: Move, ply: usize) -> Score {
-        let (piece, to) = piece_and_destination(position, mv);
-        let index = quiet_index(position.side_to_move(), attacked.by_any, mv);
+    /// What scores the quiet moves of `position` at `ply`, where the opponent
+    /// attacks the squares `attacked`.
+    fn quiet_order(&self, position: &Position, attacked: &Attacked, ply: usize) -> QuietOrder<'_> {
+        let own = QUIET_SCORES * position.side_to_move().index();
         let after = |back: usize| {
             ply.checked_sub(back)
                 .and_then(|earlier| self.played[earlier])
-                .map(|earlier| continuation_index(earlier, piece, to))
-                .map_or(0, |index| Score::from(self.histories.continuation[index]))
+                .map_or(&NO_CONTINUATION[..], |earlier| {
+                    &self.histories.continuation[continuation_index(earlier, 0, 0)..]
+                })
+                .first_chunk()
+                .expect("a move's continuations end with the table")
         };
-        let history = tune::order_quiet() * Score::from(self.histories.quiet[index])
-            + tune::order_last() * after(1)
-            + tune::order_second() * after(2);
-        history / 64 + escape(position, attacked, mv) * tune::threat_order_weight() / 64
+        QuietOrder {
+            history: self.histories.quiet[own..]
+                .first_chunk()
+                .expect("a side's scores end with the table"),
+            after_last: after(1),
+            after_second: after(2),
+            attacked: attacked.by_any,
+            threats: threats(attacked),
+        }
     }
 
     /// Adds `bonus` (a malus if negative) to the history and continuation
@@ -2195,6 +2192,59 @@ fn piece_and_destination(position: &Position, mv: Move) -> (usize, usize) {
     (piece, mv.to().index())
 }
 
+/// How many scores the quiet history holds for a side: one for each pair of
+/// squares, four times (see [`quiet_index`]).
+const QUIET_SCORES: usize = 4 * 64 * 64;
+
+/// How many scores the continuation history holds after a move: one for each
+/// piece and destination.
+const CONTINUATIONS: usize = 12 * 64;
+
+/// The continuation history where there is no earlier move.
+const NO_CONTINUATION: [i16; CONTINUATIONS] = [0; CONTINUATIONS];
+
+/// For each kind of piece, the squares where a lesser one attacks it, and what
+/// that is worth to a quiet move (see [`escape`]).
+type Threats = [(Bitboard, Score); 6];
+
+fn threats(attacked: &Attacked) -> Threats {
+    let minor = (attacked.by_pawns, tune::escape_minor());
+    let mut threats = [(Bitboard::EMPTY, 0); 6];
+    threats[PieceKind::Knight.index()] = minor;
+    threats[PieceKind::Bishop.index()] = minor;
+    threats[PieceKind::Rook.index()] = (attacked.by_minors, tune::escape_rook());
+    threats[PieceKind::Queen.index()] = (attacked.by_rooks, tune::escape_queen());
+    threats
+}
+
+/// Scores a node's quiet moves for their order: with what is the same for all
+/// of them, looked up once.
+struct QuietOrder<'a> {
+    /// The quiet history of the side to move.
+    history: &'a [i16; QUIET_SCORES],
+    /// The continuation history after the last move, and after the one before.
+    after_last: &'a [i16; CONTINUATIONS],
+    after_second: &'a [i16; CONTINUATIONS],
+    /// The squares the opponent attacks.
+    attacked: Bitboard,
+    threats: Threats,
+}
+
+impl QuietOrder<'_> {
+    /// The ordering score of the quiet move `mv`: its history plus its
+    /// continuation histories after the last two moves, and what it does about
+    /// a threat to its piece.
+    fn score(&self, position: &Position, mv: Move) -> Score {
+        let (piece, to) = piece_and_destination(position, mv);
+        let continuation = piece * 64 + to;
+        let own = quiet_index(Color::White, self.attacked, mv);
+        let history = tune::order_quiet() * Score::from(self.history[own])
+            + tune::order_last() * Score::from(self.after_last[continuation])
+            + tune::order_second() * Score::from(self.after_second[continuation]);
+        history / 64 + escape(position, &self.threats, mv) * tune::threat_order_weight() / 64
+    }
+}
+
 /// The place in the quiet history of `side`'s move `mv`, where the opponent
 /// attacks the squares `attacked`: a piece leaving an attacked square, or
 /// entering one, has a history of its own (the M4 clean-room report found this
@@ -2243,16 +2293,13 @@ fn update_history(entry: &mut i16, bonus: Score) {
 }
 
 /// What the quiet move `mv` gains in the ordering by taking its piece off a
-/// square where a lesser one attacks it, or loses by putting it on one, where
-/// the opponent attacks the squares `attacked` (the second clean-room report
-/// of M7 found this in Stockfish, Viridithas, Reckless, Integral and Caissa).
-fn escape(position: &Position, attacked: &Attacked, mv: Move) -> Score {
-    let (by_lesser, worth) = match position.piece_at(mv.from()).map(|piece| piece.kind()) {
-        Some(PieceKind::Knight | PieceKind::Bishop) => (attacked.by_pawns, tune::escape_minor()),
-        Some(PieceKind::Rook) => (attacked.by_minors, tune::escape_rook()),
-        Some(PieceKind::Queen) => (attacked.by_rooks, tune::escape_queen()),
-        _ => return 0,
-    };
+/// square where a lesser one attacks it, or loses by putting it on one (the
+/// second clean-room report of M7 found this in Stockfish, Viridithas,
+/// Reckless, Integral and Caissa).
+fn escape(position: &Position, threats: &Threats, mv: Move) -> Score {
+    let (by_lesser, worth) = position
+        .piece_at(mv.from())
+        .map_or((Bitboard::EMPTY, 0), |piece| threats[piece.kind().index()]);
     let threatened = |square| Score::from(by_lesser.contains(square));
     worth * (threatened(mv.from()) - threatened(mv.to()))
 }
@@ -2276,85 +2323,218 @@ const TABLE_MOVE_ORDER: Score = 1_000_000;
 /// sets such captures apart; less twice this for one that does.
 const CAPTURE_ORDER: Score = 100_000;
 
+/// The ordering score of a push that promotes to a queen: behind the captures
+/// that lose no material.
+const QUEEN_ORDER: Score = 90_000;
+
+/// Moves and their ordering scores, taken best first.
+struct Ranking {
+    moves: MoveList,
+    /// For each move, its score times 256, plus 255 less its place in the
+    /// list, or [`TAKEN`]. The largest key belongs to the best move left, and
+    /// of equal ones to the first, and finding it takes nothing but a maximum,
+    /// which compiles to vector instructions: for their sake, the keys are
+    /// filled up to a multiple of eight.
+    keys: List<i32, 256>,
+}
+
+/// The key of a move that is not to be taken, or no longer.
+const TAKEN: i32 = i32::MIN;
+
+impl Ranking {
+    const fn new() -> Ranking {
+        Ranking {
+            moves: List::new(),
+            keys: List::new(),
+        }
+    }
+
+    /// Gives the moves, but for `without`, their scores.
+    fn rank(&mut self, without: Option<Move>, score: impl Fn(Move) -> Score) {
+        for (&mv, place) in self.moves.iter().zip(0..) {
+            self.keys.push(if Some(mv) == without {
+                TAKEN
+            } else {
+                score(mv) * 256 + (255 - place)
+            });
+        }
+        while !self.keys.len().is_multiple_of(8) {
+            self.keys.push(TAKEN);
+        }
+    }
+
+    /// The best move left, with its place and its score.
+    fn best(&self) -> Option<(usize, Move, Score)> {
+        let (eights, _) = self.keys.as_chunks::<8>();
+        let mut best = [TAKEN; 8];
+        for eight in eights {
+            for (best, &key) in best.iter_mut().zip(eight) {
+                *best = key.max(*best);
+            }
+        }
+        let key = best.into_iter().fold(TAKEN, i32::max);
+        (key != TAKEN).then(|| {
+            let place = 255 - (key & 255) as usize;
+            (place, self.moves[place], key >> 8)
+        })
+    }
+
+    /// Takes the best move left, with its score.
+    fn take_best(&mut self) -> Option<(Move, Score)> {
+        let (place, mv, score) = self.best()?;
+        self.keys[place] = TAKEN;
+        Some((mv, score))
+    }
+}
+
+/// What a [`Picker`] turns to next.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    TableMove,
+    Generation,
+    Captures,
+    Quiets,
+    LosingCaptures,
+}
+
 /// The moves of a node, picked one after the other in the order to search
 /// them: the table's move first, then the captures that do not lose material,
 /// by victim, attacker and history, then queen promotions, then the quiet
-/// moves by their histories, then the captures that lose material.
+/// moves by their histories, then the captures that lose material. Captures
+/// and quiet moves are generated and scored only when their turn comes, as
+/// many nodes cut off before (CPW, "Move Generation", section "Staged Move
+/// Generation").
 struct Picker<'a> {
-    moves: &'a mut MoveList,
-    /// For each place in the list, the ordering score of its move times 256,
-    /// plus 255 less the place. The largest key then belongs to the best move
-    /// left, and of equal ones to the first, and finding it takes nothing but
-    /// a maximum, which compiles to vector instructions.
-    keys: &'a mut List<i32, 256>,
+    stage: Stage,
+    /// The table's move, if it is one of the moves.
+    table_move: Option<Move>,
+    /// The moves, where they were generated before.
+    known: Option<&'a MoveList>,
+    /// The captures and queen promotions.
+    captures: Ranking,
+    /// The other moves: quiet ones, and promotions to lesser pieces.
+    quiets: Ranking,
 }
 
 impl<'a> Picker<'a> {
-    /// `capture_history` is the one of [`Histories`], and `quiet_score` gives a
-    /// quiet move's score.
-    fn new(
-        position: &Position,
-        moves: &'a mut MoveList,
-        keys: &'a mut List<i32, 256>,
-        table_move: Option<Move>,
-        capture_history: &[i16],
-        quiet_score: impl Fn(Move) -> Score,
-    ) -> Picker<'a> {
-        debug_assert!(keys.is_empty());
-        for (&mv, place) in moves.iter().zip(0..) {
-            let score = if Some(mv) == table_move {
-                TABLE_MOVE_ORDER
-            } else if mv.is_capture() {
-                let victim = victim(position, mv);
-                let attacker = position
-                    .piece_at(mv.from())
-                    .map_or(PieceKind::Pawn, |piece| piece.kind());
-                let history = Score::from(capture_history[capture_index(position, mv)]);
-                CAPTURE_ORDER + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
-                    + history * tune::capture_history_weight() / 1024
-            } else if mv.promotion() == Some(PieceKind::Queen) {
-                90_000
-            } else {
-                quiet_score(mv)
-            };
-            keys.push(score * 256 + (255 - place));
+    /// For the moves `known`, or for all legal moves. `table_move` must be one
+    /// of them.
+    #[inline]
+    fn new(known: Option<&'a MoveList>, table_move: Option<Move>) -> Picker<'a> {
+        Picker {
+            stage: Stage::TableMove,
+            table_move,
+            known,
+            captures: Ranking::new(),
+            quiets: Ranking::new(),
         }
-        Picker { moves, keys }
     }
 
-    /// Moves the best of the moves from place `i` on to that place, and
-    /// returns it with its score: a selection sort that stops as soon as a
-    /// cutoff makes the rest unnecessary. A capture stands among those that
-    /// lose nothing until its turn comes. Only then is its exchange
-    /// evaluated, and if it loses material, it goes back among the others
-    /// that do.
-    fn pick(&mut self, position: &Position, i: usize) -> (Move, Score) {
-        loop {
-            let key = self.keys[i..]
-                .iter()
-                .fold(Score::MIN, |best, &key| best.max(key));
-            let best = 255 - (key & 255) as usize;
-            let score = key >> 8;
-            let mv = self.moves[best];
-            if mv.is_capture()
-                && score > 0
-                && score < TABLE_MOVE_ORDER
-                && !see::reaches(position, mv, 0)
-            {
-                self.keys[best] -= 2 * CAPTURE_ORDER * 256;
-                continue;
+    /// Picks the next move of `position`, and gives its score too.
+    /// `capture_history` is the one of [`Histories`], and `quiet_order` makes
+    /// what scores the quiet moves, once their turn has come; without it, they
+    /// come in the order of their generation. A capture stands among those
+    /// that lose nothing until its own turn comes. Only then is its exchange
+    /// evaluated, and if it loses material, it goes among the others that do.
+    fn pick<'b>(
+        &mut self,
+        position: &Position,
+        capture_history: &[i16],
+        quiet_order: impl FnOnce() -> Option<QuietOrder<'b>>,
+    ) -> Option<(Move, Score)> {
+        if self.stage == Stage::TableMove {
+            self.stage = Stage::Generation;
+            if let Some(mv) = self.table_move {
+                return Some((mv, TABLE_MOVE_ORDER));
             }
-            // The move that stood in place `i` takes the picked one's.
-            self.moves.swap(i, best);
-            self.keys[best] = self.keys[i] - (best - i) as i32;
-            return (mv, score);
         }
+        if self.stage == Stage::Generation {
+            self.stage = Stage::Captures;
+            let moves = &mut self.captures.moves;
+            match self.known {
+                Some(known) => moves.extend(known.iter().copied().filter(|&mv| is_noisy(mv))),
+                None => position.add_legal_captures(moves),
+            }
+            self.captures.rank(self.table_move, |mv| {
+                capture_score(position, capture_history, mv)
+            });
+        }
+        if self.stage == Stage::Captures {
+            while let Some((place, mv, score)) = self.captures.best()
+                && score > 0
+            {
+                if !mv.is_capture() || see::reaches(position, mv, 0) {
+                    self.captures.keys[place] = TAKEN;
+                    return Some((mv, score));
+                }
+                self.captures.keys[place] -= 2 * CAPTURE_ORDER * 256;
+            }
+            self.stage = Stage::Quiets;
+            let moves = &mut self.quiets.moves;
+            match self.known {
+                Some(known) => moves.extend(known.iter().copied().filter(|&mv| !is_noisy(mv))),
+                None => position.add_legal_quiets(moves),
+            }
+            let order = quiet_order();
+            self.quiets.rank(self.table_move, |mv| {
+                order.as_ref().map_or(0, |order| order.score(position, mv))
+            });
+        }
+        if self.stage == Stage::Quiets {
+            if let Some(best) = self.quiets.take_best() {
+                return Some(best);
+            }
+            self.stage = Stage::LosingCaptures;
+        }
+        self.captures.take_best()
     }
+
+    /// Leaves out all the quiet moves left, and returns how many there are. It
+    /// does nothing, and returns 0, before their turn has come, and where a
+    /// promotion to a lesser piece than a queen is among them.
+    fn skip_quiets(&mut self) -> usize {
+        if self.stage != Stage::Quiets {
+            return 0;
+        }
+        let mut left = 0;
+        for (mv, &key) in self.quiets.moves.iter().zip(&self.quiets.keys) {
+            if key != TAKEN {
+                if mv.promotion().is_some() {
+                    return 0;
+                }
+                left += 1;
+            }
+        }
+        self.stage = Stage::LosingCaptures;
+        left
+    }
+}
+
+/// Whether `mv` is one of those that [`Position::legal_captures`] gives: a
+/// capture, or a promotion to a queen.
+fn is_noisy(mv: Move) -> bool {
+    mv.is_capture() || mv.promotion() == Some(PieceKind::Queen)
+}
+
+/// The ordering score of a capture, as one that loses no material, or of a push
+/// that promotes to a queen.
+fn capture_score(position: &Position, capture_history: &[i16], mv: Move) -> Score {
+    if !mv.is_capture() {
+        return QUEEN_ORDER;
+    }
+    let victim = victim(position, mv);
+    let attacker = position
+        .piece_at(mv.from())
+        .map_or(PieceKind::Pawn, |piece| piece.kind());
+    let history = Score::from(capture_history[capture_index(position, mv)]);
+    CAPTURE_ORDER + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
+        + history * tune::capture_history_weight() / 1024
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrook_core::rng::SplitMix64;
 
     fn search(fen: &str, depth: u32) -> Outcome {
         search_with(fen, depth, &[])
@@ -2920,5 +3100,116 @@ mod tests {
         assert_eq!(first.nodes, second.nodes);
         assert_eq!(first.best_move, second.best_move);
         assert_eq!(first.score, second.score);
+    }
+
+    /// Positions of random games from a few starts, among them ones with
+    /// promotions, castling, en passant and checks.
+    fn random_positions(seed: u64) -> Vec<Position> {
+        let mut rng = SplitMix64::new(seed);
+        let mut positions = Vec::new();
+        for fen in [
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1",
+            "n1n5/PPPk4/8/8/8/8/4Kppp/5N1N b - - 0 1",
+        ] {
+            for _ in 0..if cfg!(debug_assertions) { 3 } else { 40 } {
+                let mut position = Position::from_fen(fen).unwrap();
+                for _ in 0..40 {
+                    let moves = position.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    positions.push(position.clone());
+                    position.play(moves[rng.below(moves.len() as u64) as usize]);
+                }
+            }
+        }
+        positions
+    }
+
+    #[test]
+    fn moves_are_picked_in_their_order() {
+        // Against sorting all legal moves by the scores they should have,
+        // equal ones in the order of their generation, whether the moves are
+        // generated in stages or known before.
+        let mut rng = SplitMix64::new(5);
+        let mut histories = Histories::new();
+        for table in [
+            &mut histories.quiet,
+            &mut histories.continuation,
+            &mut histories.capture,
+        ] {
+            for entry in table.iter_mut() {
+                *entry = (rng.below(64) as i16 - 32) * 512;
+            }
+        }
+        let (mut skipped, mut losing) = (0, 0);
+        for position in random_positions(3) {
+            let moves = position.legal_moves();
+            let attacked = position.attacked(!position.side_to_move());
+            let after = |start: usize| histories.continuation[start..].first_chunk().unwrap();
+            let start = CONTINUATIONS * rng.below(12 * 64) as usize;
+            let order = || QuietOrder {
+                history: histories.quiet.first_chunk().unwrap(),
+                after_last: after(start),
+                after_second: after(0),
+                attacked: attacked.by_any,
+                threats: threats(&attacked),
+            };
+            let table_move =
+                (rng.below(2) == 0).then(|| moves[rng.below(moves.len() as u64) as usize]);
+            let mut expected: Vec<(Move, Score)> = moves
+                .iter()
+                .map(|&mv| {
+                    let score = if Some(mv) == table_move {
+                        TABLE_MOVE_ORDER
+                    } else if is_noisy(mv) {
+                        let loses = mv.is_capture() && !see::reaches(&position, mv, 0);
+                        capture_score(&position, &histories.capture, mv)
+                            - 2 * CAPTURE_ORDER * i32::from(loses)
+                    } else {
+                        order().score(&position, mv)
+                    };
+                    (mv, score)
+                })
+                .collect();
+            expected.sort_by_key(|&(_, score)| -score);
+            for known in [None, Some(&moves)] {
+                let mut picker = Picker::new(known, table_move);
+                let mut picked = Vec::new();
+                while let Some(next) = picker.pick(&position, &histories.capture, || Some(order()))
+                {
+                    picked.push(next);
+                }
+                assert_eq!(picked, expected, "{}", position.to_fen());
+
+                // The same, but skipping the quiet moves after the third pick
+                // that is one: then the others come in the same places.
+                let mut picker = Picker::new(known, table_move);
+                let (mut quiets, mut place) = (0, 0);
+                while let Some(next) = picker.pick(&position, &histories.capture, || Some(order()))
+                {
+                    assert_eq!(next, expected[place], "{}", position.to_fen());
+                    place += 1;
+                    quiets += i32::from(is_quiet(next.0));
+                    if quiets >= 3 && is_quiet(next.0) {
+                        let left = picker.skip_quiets();
+                        assert!(
+                            expected[place..place + left]
+                                .iter()
+                                .all(|(mv, _)| is_quiet(*mv))
+                        );
+                        place += left;
+                        skipped += left;
+                    }
+                }
+                assert_eq!(place, expected.len(), "{}", position.to_fen());
+            }
+            losing += usize::from(expected.last().is_some_and(|(mv, _)| mv.is_capture()));
+        }
+        assert!(
+            skipped > 1000 && losing > 50,
+            "{skipped} skipped, {losing} with a losing capture"
+        );
     }
 }

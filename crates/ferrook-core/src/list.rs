@@ -39,6 +39,16 @@ impl<T: Copy, const N: usize> List<T, N> {
     }
 }
 
+/// Adds values at the end, one after the other. Panics if the list is full.
+impl<T: Copy, const N: usize> Extend<T> for List<T, N> {
+    #[inline]
+    fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {
+        for value in values {
+            self.push(value);
+        }
+    }
+}
+
 impl<T: Copy, const N: usize> Default for List<T, N> {
     fn default() -> List<T, N> {
         List::new()

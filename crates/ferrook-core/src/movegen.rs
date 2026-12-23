@@ -31,7 +31,7 @@ impl Position {
     #[inline]
     pub fn legal_moves(&self) -> MoveList {
         let mut moves = MoveList::new();
-        self.generate::<false>(&mut moves);
+        self.generate::<true, true>(&mut moves, Bitboard::FULL);
         moves
     }
 
@@ -42,8 +42,32 @@ impl Position {
     #[inline]
     pub fn legal_captures(&self) -> MoveList {
         let mut moves = MoveList::new();
-        self.generate::<true>(&mut moves);
+        self.add_legal_captures(&mut moves);
         moves
+    }
+
+    /// Adds the moves of [`Position::legal_captures`] to a list.
+    #[inline]
+    pub fn add_legal_captures(&self, moves: &mut MoveList) {
+        self.generate::<true, false>(moves, Bitboard::FULL);
+    }
+
+    /// Adds the moves of [`Position::legal_moves`] that
+    /// [`Position::legal_captures`] leaves out to a list, in the same order:
+    /// the quiet moves, and the pushes that promote to another piece than a
+    /// queen.
+    #[inline]
+    pub fn add_legal_quiets(&self, moves: &mut MoveList) {
+        self.generate::<false, true>(moves, Bitboard::FULL);
+    }
+
+    /// Whether `mv`, which may be any move at all, is one of
+    /// [`Position::legal_moves`]. Only the moves of the piece on its square
+    /// are generated.
+    pub fn is_legal(&self, mv: Move) -> bool {
+        let mut moves = MoveList::new();
+        self.generate::<true, true>(&mut moves, Bitboard::EMPTY.with(mv.from()));
+        moves.contains(&mv)
     }
 
     /// Whether the side to move has a legal move, as `!legal_moves().is_empty()`
@@ -126,25 +150,36 @@ impl Position {
         !castling.is_empty()
     }
 
-    /// The legal moves, or with `CAPTURES` only those of
-    /// [`Position::legal_captures`], in one order: the king's, then the
-    /// knights', bishops' and queens' diagonal, rooks' and queens' straight,
-    /// the pawns', en passant, castling.
-    fn generate<const CAPTURES: bool>(&self, moves: &mut MoveList) {
+    /// The legal moves of the pieces on the squares `movers`: with `CAPTURES`
+    /// those of [`Position::legal_captures`], with `QUIETS` those of
+    /// [`Position::add_legal_quiets`]. They come in one order: the king's, then
+    /// the knights', bishops' and queens' diagonal, rooks' and queens'
+    /// straight, the pawns', en passant, castling.
+    fn generate<const CAPTURES: bool, const QUIETS: bool>(
+        &self,
+        moves: &mut MoveList,
+        movers: Bitboard,
+    ) {
         let us = self.side_to_move();
         let them = !us;
         let own = self.by_color(us);
         let enemy = self.by_color(them);
         let occupied = own | enemy;
         let king = self.king(us);
-        // Where captures may land: only on enemy pieces when they alone
-        // are wanted.
-        let landing = if CAPTURES { enemy } else { !own };
+        // Where a piece other than a pawn may land: on the enemy's pieces, on
+        // empty squares or on both.
+        let landing = match (CAPTURES, QUIETS) {
+            (true, false) => enemy,
+            (false, true) => !occupied,
+            _ => !own,
+        };
 
-        let king_lifted = occupied.without(king);
-        for to in attacks::king_attacks(king) & landing {
-            if !self.is_attacked(to, them, king_lifted) {
-                moves.push(Move::new(king, to, capture_flag(enemy, to)));
+        if movers.contains(king) {
+            let king_lifted = occupied.without(king);
+            for to in attacks::king_attacks(king) & landing {
+                if !self.is_attacked(to, them, king_lifted) {
+                    moves.push(Move::new(king, to, capture_flag(enemy, to)));
+                }
             }
         }
 
@@ -168,7 +203,7 @@ impl Position {
             }
         };
 
-        for from in self.pieces(us, PieceKind::Knight) & !pinned {
+        for from in self.pieces(us, PieceKind::Knight) & movers & !pinned {
             push_moves(
                 moves,
                 from,
@@ -177,22 +212,27 @@ impl Position {
             );
         }
         let queens = self.pieces(us, PieceKind::Queen);
-        for from in self.pieces(us, PieceKind::Bishop) | queens {
+        for from in (self.pieces(us, PieceKind::Bishop) | queens) & movers {
             let reach =
                 attacks::bishop_attacks(from, occupied) & targets & landing & pin_line(from);
             push_moves(moves, from, reach, enemy);
         }
-        for from in self.pieces(us, PieceKind::Rook) | queens {
+        for from in (self.pieces(us, PieceKind::Rook) | queens) & movers {
             let reach = attacks::rook_attacks(from, occupied) & targets & landing & pin_line(from);
             push_moves(moves, from, reach, enemy);
         }
-        // A pawn's push lands on an empty square, so pawns take the targets
-        // without `landing`; with CAPTURES only a push to a queen stays.
-        for from in self.pieces(us, PieceKind::Pawn) {
-            self.pawn_moves::<CAPTURES>(moves, from, targets & pin_line(from), occupied);
+        // A pawn's push to a queen counts with the captures, so pawns take the
+        // targets without `landing`.
+        for from in self.pieces(us, PieceKind::Pawn) & movers {
+            let allowed = targets & pin_line(from);
+            self.pawn_moves::<CAPTURES, QUIETS>(moves, from, allowed, occupied);
         }
-        self.en_passant_moves(moves);
-        if !CAPTURES && checkers.is_empty() {
+        if CAPTURES && let Some(target) = self.en_passant() {
+            for from in self.en_passant_capturers(target) & movers {
+                moves.push(Move::new(from, target, Move::EN_PASSANT));
+            }
+        }
+        if QUIETS && checkers.is_empty() && movers.contains(king) {
             self.castling_moves(moves, occupied);
         }
     }
@@ -229,9 +269,10 @@ impl Position {
         pinned
     }
 
-    /// The pushes and captures of the pawn on `from`, which may only land in
-    /// `allowed`; with `CAPTURES`, its captures and a push to a queen only.
-    fn pawn_moves<const CAPTURES: bool>(
+    /// The moves of the pawn on `from`, which may only land in `allowed`: with
+    /// `CAPTURES` its captures and a push to a queen, with `QUIETS` its other
+    /// pushes.
+    fn pawn_moves<const CAPTURES: bool, const QUIETS: bool>(
         &self,
         moves: &mut MoveList,
         from: Square,
@@ -242,29 +283,26 @@ impl Position {
         let one = step_forward(from, us);
         if !occupied.contains(one) {
             if allowed.contains(one) {
-                if !CAPTURES {
-                    push_pawn_move(moves, from, one, false);
-                } else if one.rank() == 0 || one.rank() == 7 {
-                    let flag = Move::promotion_flag(PieceKind::Queen, false);
-                    moves.push(Move::new(from, one, flag));
+                if one.rank() == 0 || one.rank() == 7 {
+                    push_promotions::<CAPTURES, QUIETS>(moves, from, one, false);
+                } else if QUIETS {
+                    moves.push(Move::new(from, one, Move::QUIET));
                 }
             }
-            if !CAPTURES && from.relative_to(us).rank() == 1 {
+            if QUIETS && from.relative_to(us).rank() == 1 {
                 let two = step_forward(one, us);
                 if !occupied.contains(two) && allowed.contains(two) {
                     moves.push(Move::new(from, two, Move::DOUBLE_PUSH));
                 }
             }
         }
-        for to in attacks::pawn_attacks(us, from) & self.by_color(!us) & allowed {
-            push_pawn_move(moves, from, to, true);
-        }
-    }
-
-    fn en_passant_moves(&self, moves: &mut MoveList) {
-        if let Some(target) = self.en_passant() {
-            for from in self.en_passant_capturers(target) {
-                moves.push(Move::new(from, target, Move::EN_PASSANT));
+        if CAPTURES {
+            for to in attacks::pawn_attacks(us, from) & self.by_color(!us) & allowed {
+                if to.rank() == 0 || to.rank() == 7 {
+                    push_promotions::<true, true>(moves, from, to, true);
+                } else {
+                    moves.push(Move::new(from, to, Move::CAPTURE));
+                }
             }
         }
     }
@@ -333,20 +371,28 @@ fn push_moves(moves: &mut MoveList, from: Square, targets: Bitboard, enemy: Bitb
     }
 }
 
-/// Adds a pawn move, as four promotions if it reaches the last rank.
-fn push_pawn_move(moves: &mut MoveList, from: Square, to: Square, capture: bool) {
-    if to.rank() == 0 || to.rank() == 7 {
-        for kind in [
-            PieceKind::Queen,
-            PieceKind::Rook,
-            PieceKind::Bishop,
-            PieceKind::Knight,
-        ] {
+/// Adds the promotions of a pawn that goes from `from` to `to`: with `QUEEN`
+/// the one to a queen, with `OTHERS` those to the other pieces.
+fn push_promotions<const QUEEN: bool, const OTHERS: bool>(
+    moves: &mut MoveList,
+    from: Square,
+    to: Square,
+    capture: bool,
+) {
+    for kind in [
+        PieceKind::Queen,
+        PieceKind::Rook,
+        PieceKind::Bishop,
+        PieceKind::Knight,
+    ] {
+        let wanted = if kind == PieceKind::Queen {
+            QUEEN
+        } else {
+            OTHERS
+        };
+        if wanted {
             moves.push(Move::new(from, to, Move::promotion_flag(kind, capture)));
         }
-    } else {
-        let flag = if capture { Move::CAPTURE } else { Move::QUIET };
-        moves.push(Move::new(from, to, flag));
     }
 }
 
@@ -428,6 +474,62 @@ mod tests {
             queen_pushes += expected.iter().filter(|mv| !mv.is_capture()).count();
         }
         assert!(queen_pushes > 0, "no push to a queen was seen");
+    }
+
+    #[test]
+    fn quiets_are_the_other_legal_moves_in_their_order() {
+        let (mut lesser, mut castling) = (0, 0);
+        for position in rich_positions() {
+            let mut expected = Vec::new();
+            for &mv in &position.legal_moves() {
+                if !mv.is_capture() && mv.promotion() != Some(PieceKind::Queen) {
+                    expected.push(mv);
+                }
+            }
+            let mut quiets = MoveList::new();
+            position.add_legal_quiets(&mut quiets);
+            assert_eq!(&quiets[..], expected, "{}", position.to_fen());
+            lesser += quiets.iter().filter(|mv| mv.promotion().is_some()).count();
+            castling += quiets.iter().filter(|mv| mv.is_castling()).count();
+        }
+        assert!(
+            lesser > 0 && castling > 0,
+            "{lesser} promotions to lesser pieces, {castling} castling moves"
+        );
+    }
+
+    #[test]
+    fn a_move_is_legal_if_it_is_among_the_legal_moves() {
+        // Every move that 16 bits can hold, as the transposition table may
+        // give back any of them for another position; under Miri the legal
+        // moves and some of the others.
+        let every = if cfg!(miri) || cfg!(debug_assertions) {
+            97
+        } else {
+            11
+        };
+        let mut legal = 0;
+        for position in rich_positions().iter().step_by(every) {
+            let moves = position.legal_moves();
+            let numbers: Vec<u16> = if cfg!(miri) {
+                let legal = moves.iter().map(|mv| mv.to_bits());
+                legal.chain((0..=u16::MAX).step_by(97)).collect()
+            } else {
+                (0..=u16::MAX).collect()
+            };
+            for bits in numbers {
+                let mv = Move::from_bits(bits);
+                let expected = moves.contains(&mv);
+                assert_eq!(
+                    position.is_legal(mv),
+                    expected,
+                    "{} {mv:?}",
+                    position.to_fen()
+                );
+                legal += usize::from(expected);
+            }
+        }
+        assert!(legal > 0, "no legal move was seen");
     }
 
     #[test]

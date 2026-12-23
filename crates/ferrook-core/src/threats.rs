@@ -1012,11 +1012,13 @@ mod tests {
             "4k3/b7/8/8/r1pP2N1/R5N1/5N2/4K3 b - d3 0 1",
             "6rk/6pp/2n1n3/1NQQQN2/2QqQ3/1NQQQN2/2N1N3/7K w - - 0 1",
         ];
+        // Less under Miri and in debug builds, as the other tests here.
+        let every = if cfg!(miri) { 12 } else { 1 };
         let mut list = ThreatList::new();
         let mut special = [0; 4];
         for start in starts {
             let position = Position::from_fen(start).unwrap();
-            for &mv in position.legal_moves().iter() {
+            for &mv in position.legal_moves().iter().step_by(every) {
                 follow(&mut position.clone(), mv, &mut list);
                 special[0] += usize::from(mv.is_castling());
                 special[1] += usize::from(mv.is_capture());
@@ -1024,8 +1026,10 @@ mod tests {
                 special[3] += usize::from(mv.promotion().is_some());
             }
         }
-        assert!(special.iter().all(|&seen| seen > 1), "{special:?}");
-        // Less under Miri and in debug builds, as the other tests here.
+        assert!(
+            cfg!(miri) || special.iter().all(|&seen| seen > 1),
+            "{special:?}"
+        );
         let (games, plies) = if cfg!(miri) {
             (1, 3)
         } else if cfg!(debug_assertions) {
