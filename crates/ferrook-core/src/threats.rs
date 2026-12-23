@@ -32,6 +32,11 @@
 //! ranks 2–7, as the side sees them): 96 ids, [`PAIRS`] = 96 × 95 / 2 index
 //! slots, of which only pairs on the same or neighbouring files are ever
 //! used.
+//!
+//! **Updates.** A move changes few of these inputs. [`Board::list_move`]
+//! lists what it breaks and what it makes once for both sides, and
+//! [`ThreatList::broken`] and [`ThreatList::made`] number the list for a side
+//! while its columns are being summed.
 
 use std::sync::LazyLock;
 
@@ -87,19 +92,6 @@ fn empty_reach(shape: usize, square: Square) -> Bitboard {
     }
 }
 
-/// What both sides make of a threat between two pieces, wherever they stand.
-#[derive(Clone, Copy)]
-struct Pair {
-    /// Each side's first input for it, White's then Black's, or
-    /// [`NO_INPUT`]: a king has none.
-    starts: [u32; 2],
-    /// The attacker's [`shape`] as each side sees it.
-    shapes: [u8; 2],
-    /// Whether the two are of one kind, so that only one of the threats
-    /// between them is an input.
-    alike: bool,
-}
-
 /// The index tables: for each attack shape, each square's empty-board reach
 /// and the count of reached squares before it; and each block's start.
 struct Tables {
@@ -109,8 +101,6 @@ struct Tables {
     /// (kinds pawn to queen): the block's first index, or `u32::MAX` when
     /// that threat is no input.
     start: [[[[u32; 5]; 2]; 5]; 2],
-    /// By attacker and victim (see [`Piece::index`]), for [`Numbering`].
-    pairs: [[Pair; 12]; 12],
 }
 
 static TABLES: LazyLock<Tables> = LazyLock::new(|| {
@@ -139,30 +129,10 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
         }
     }
     assert_eq!(next as usize, THREATS);
-    let pairs = Piece::ALL.map(|attacker| {
-        Piece::ALL.map(|victim| {
-            let (kind, victim_kind) = (attacker.kind(), victim.kind());
-            let king = kind == PieceKind::King || victim_kind == PieceKind::King;
-            let own = Color::ALL.map(|side| (attacker.color() == side, victim.color() == side));
-            Pair {
-                starts: own.map(|(own, victim_own)| {
-                    if king {
-                        NO_INPUT
-                    } else {
-                        start[usize::from(!own)][kind.index()][usize::from(!victim_own)]
-                            [victim_kind.index()]
-                    }
-                }),
-                shapes: own.map(|(own, _)| shape(own, kind) as u8),
-                alike: kind == victim_kind,
-            }
-        })
-    });
     Tables {
         reach,
         before,
         start,
-        pairs,
     }
 });
 
@@ -221,67 +191,158 @@ pub fn pair_input(side: Color, mirror: usize, a: (Piece, Square), b: (Piece, Squ
     pair_of(id(a), id(b))
 }
 
-/// What [`Numbering`] gives a side for a threat that is no input of its.
-pub const NO_INPUT: u32 = u32::MAX;
+/// The number a [`ThreatList`] gives a threat that is no input of a side's:
+/// the one after the last input's. A network keeps a column of zeros there,
+/// which costs an update less than asking each time.
+pub const NO_INPUT: usize = THREATS + PAIRS;
 
-/// Numbers inputs for both sides at once, as the updates of a move need them
-/// (see [`Board::threat_changes`]): White's number, then Black's, the ones
-/// [`threat_input`] and [`pair_input`] give each side alone.
-#[derive(Clone, Copy)]
-pub struct Numbering {
-    tables: &'static Tables,
-    /// What each side's view of a square is, by exclusive or with its index.
-    views: [usize; 2],
+/// The tables of `places` in [`ListTables`], each by the attacker's square
+/// and the victim's as the side sees them: first the six attack shapes (see
+/// [`shape`]); then the shapes 2 to 5 between two pieces of one kind, where
+/// only the threat from the lower square counts; then the pawn pairs, by
+/// whether each pawn is the opponent's; and a table without any input.
+const ALIKE: usize = 4;
+const PAWN_PAIRS: usize = 10;
+const NO_PLACES: usize = 14;
+
+/// What listing a move takes, computed once.
+struct ListTables {
+    /// By side, attacker and victim (see [`Piece::index`], four bits each):
+    /// the first input of their block, and above bit 28 which of the tables
+    /// in `places` is theirs.
+    blocks: [[u32; 256]; 2],
+    /// By table, attacker's square and victim's: the input's place in its
+    /// block, or `u16::MAX` where there is none.
+    places: Box<[u16; 1 << 16]>,
+    /// By piece and square: what it attacks on an empty board, a king
+    /// nothing.
+    reach: [[Bitboard; 64]; 12],
+    /// By kind.
+    partners: [Partners; 6],
+    /// By square: its file and the neighbouring ones, without the square.
+    near_files: [Bitboard; 64],
+    /// By square: the squares from there to the board's edge, first in the
+    /// four directions in which the squares' numbers rise (up a file, along
+    /// a rank, along the two diagonals), then in their opposites.
+    rays: [[Bitboard; 8]; 64],
 }
 
-impl Numbering {
-    /// For sides seeing the board with `mirrors`, White's then Black's (see
-    /// [`mirror_of`]).
-    pub fn new(mirrors: [usize; 2]) -> Numbering {
-        Numbering {
-            tables: &TABLES,
-            views: [mirrors[0], mirrors[1] ^ 56],
+/// Which pieces a kind has threats with that are inputs (see [`kept`]), as
+/// masks: every square, or none.
+#[derive(Clone, Copy)]
+struct Partners {
+    /// It attacks past other pieces, as pawns and knights do.
+    leaps: Bitboard,
+    /// Its threats on queens, and on pawns and bishops, are no inputs.
+    not_on_queens: Bitboard,
+    not_on_pawns_or_bishops: Bitboard,
+    /// Threats on it are inputs: any, by pawns, and by bishops and rooks.
+    attacked: Bitboard,
+    by_pawns: Bitboard,
+    by_bishops_and_rooks: Bitboard,
+    /// It makes pawn pairs.
+    pairs: Bitboard,
+}
+
+static LIST_TABLES: LazyLock<ListTables> = LazyLock::new(|| {
+    let tables = &*TABLES;
+    let mut places = Box::new([u16::MAX; 1 << 16]);
+    for from in Square::all() {
+        for to in Square::all() {
+            let at = |table: usize| table << 12 | from.index() << 6 | to.index();
+            for shape in 0..6 {
+                let reach = tables.reach[shape][from.index()];
+                if reach.contains(to) {
+                    let below = Bitboard(to.bitboard().0 - 1);
+                    let place = tables.before[shape][from.index()] + (reach & below).count();
+                    places[at(shape)] = place as u16;
+                    if shape >= 2 && from.index() < to.index() {
+                        places[at(shape + ALIKE)] = place as u16;
+                    }
+                }
+            }
+            let on_pawn_ranks = |square: Square| (8..56).contains(&square.index());
+            if from != to && on_pawn_ranks(from) && on_pawn_ranks(to) {
+                for owners in 0..4 {
+                    let from = (owners >> 1) * 48 + from.index() - 8;
+                    let to = (owners & 1) * 48 + to.index() - 8;
+                    places[at(PAWN_PAIRS + owners)] = pair_of(from, to) as u16;
+                }
+            }
         }
     }
-
-    /// Both sides' inputs for the threat of `attacker` on `from` against
-    /// `victim` on `to` (which `from` attacks), or [`NO_INPUT`]; none with a
-    /// king in it.
-    #[inline]
-    pub fn threat(self, attacker: Piece, from: Square, victim: Piece, to: Square) -> [u32; 2] {
-        let pair = &self.tables.pairs[attacker.index()][victim.index()];
-        [0, 1].map(|side| {
-            let start = pair.starts[side];
-            let shape = usize::from(pair.shapes[side]);
-            let from = (from.index() ^ self.views[side]) & 63;
-            let to = (to.index() ^ self.views[side]) & 63;
-            let below = Bitboard((1u64 << to) - 1);
-            let place =
-                self.tables.before[shape][from] + (self.tables.reach[shape][from] & below).count();
-            if start == NO_INPUT || (pair.alike && to < from) {
-                NO_INPUT
-            } else {
-                start + place
+    let mut blocks = [[0; 256]; 2];
+    for side in Color::ALL {
+        for attacker in Piece::ALL {
+            for victim in Piece::ALL {
+                let (kind, victim_kind) = (attacker.kind(), victim.kind());
+                let own = attacker.color() == side;
+                let victim_own = victim.color() == side;
+                let (start, table) = if kept(kind, victim_kind) {
+                    let start = tables.start[usize::from(!own)][kind.index()]
+                        [usize::from(!victim_own)][victim_kind.index()];
+                    let alike = if kind == victim_kind { ALIKE } else { 0 };
+                    (start, shape(own, kind) + alike)
+                } else if kind == PieceKind::Pawn && victim_kind == PieceKind::Pawn {
+                    let owners = 2 * usize::from(!own) + usize::from(!victim_own);
+                    (THREATS as u32, PAWN_PAIRS + owners)
+                } else {
+                    (0, NO_PLACES)
+                };
+                blocks[side.index()][attacker.index() << 4 | victim.index()] =
+                    start | (table as u32) << 28;
             }
-        })
+        }
     }
-
-    /// Both sides' inputs for the pawns `a` and `b` (on files at most one
-    /// apart).
-    #[inline]
-    pub fn pair(self, a: (Piece, Square), b: (Piece, Square)) -> [u32; 2] {
-        [0, 1].map(|side| {
-            let id = |(pawn, square): (Piece, Square)| {
-                let own = (pawn.color() == Color::White) == (side == 0);
-                usize::from(!own) * 48 + ((square.index() ^ self.views[side]) & 63) - 8
+    let squares: [Square; 64] = std::array::from_fn(|index| Square::from_index(index as u32));
+    let all_or_none = |all: bool| {
+        if all {
+            !Bitboard::EMPTY
+        } else {
+            Bitboard::EMPTY
+        }
+    };
+    ListTables {
+        blocks,
+        places,
+        reach: Piece::ALL.map(|piece| {
+            squares.map(|square| match piece.kind() {
+                PieceKind::King => Bitboard::EMPTY,
+                _ => reach(piece, square, Bitboard::EMPTY),
+            })
+        }),
+        partners: PieceKind::ALL.map(|kind| Partners {
+            leaps: all_or_none(matches!(kind, PieceKind::Pawn | PieceKind::Knight)),
+            not_on_queens: all_or_none(!kept(kind, PieceKind::Queen)),
+            not_on_pawns_or_bishops: all_or_none(!kept(kind, PieceKind::Bishop)),
+            attacked: all_or_none(kept(PieceKind::Queen, kind)),
+            by_pawns: all_or_none(kept(PieceKind::Pawn, kind)),
+            by_bishops_and_rooks: all_or_none(kept(PieceKind::Rook, kind)),
+            pairs: all_or_none(kind == PieceKind::Pawn),
+        }),
+        near_files: squares.map(|square| {
+            Square::all()
+                .filter(|other| *other != square && other.file().abs_diff(square.file()) <= 1)
+                .fold(Bitboard::EMPTY, Bitboard::with)
+        }),
+        rays: squares.map(|square| {
+            let ray = |(ranks, files): (i8, i8)| {
+                let mut ray = Bitboard::EMPTY;
+                let mut next = square.offset(files, ranks);
+                while let Some(square) = next {
+                    ray = ray.with(square);
+                    next = square.offset(files, ranks);
+                }
+                ray
             };
-            pair_of(id(a), id(b)) as u32
-        })
+            let rising = [(1, 0), (0, 1), (1, 1), (1, -1)];
+            let falling = rising.map(|(ranks, files)| (-ranks, -files));
+            std::array::from_fn(|i| ray(if i < 4 { rising[i] } else { falling[i - 4] }))
+        }),
     }
-}
+});
 
 /// The pair input of the pawns with ids `x` and `y` (see [`pair_input`]).
-#[inline]
 fn pair_of(x: usize, y: usize) -> usize {
     let (i, j) = (x.min(y), x.max(y));
     i * (2 * 96 - i - 1) / 2 + (j - i - 1)
@@ -375,24 +436,6 @@ impl Board {
         mirror_of(king)
     }
 
-    /// The bishops and queens, and the rooks and queens, of both colours.
-    fn sliders(&self) -> (Bitboard, Bitboard) {
-        let kind = |kind: PieceKind| self.by_kind[kind.index()];
-        let queens = kind(PieceKind::Queen);
-        (
-            kind(PieceKind::Bishop) | queens,
-            kind(PieceKind::Rook) | queens,
-        )
-    }
-
-    /// The pawns and knights that attack `square`.
-    fn leapers(&self, square: Square) -> Bitboard {
-        let [white, black] = self.by_color;
-        (attacks::pawn_attacks(Color::Black, square) & white & self.pawns())
-            | (attacks::pawn_attacks(Color::White, square) & black & self.pawns())
-            | (attacks::knight_attacks(square) & self.by_kind[PieceKind::Knight.index()])
-    }
-
     /// Calls `input` with the index of each threat input present for `side`.
     pub fn threats(&self, side: Color, mut input: impl FnMut(usize)) {
         let occupied = self.occupied();
@@ -422,93 +465,289 @@ impl Board {
         }
     }
 
-    /// Calls `change(attacker, from, victim, to, sign)` for each threat that
-    /// the piece on `square` takes part in, as attacker or victim, with
-    /// `sign`; and for each threat that it blocks, a slider's on the first
-    /// piece beyond it, with `-sign`. Call it with 1 just after putting the
-    /// piece on `square`, with −1 just before taking it off: the threats it
-    /// reports with their signs are then exactly those the step makes and
-    /// breaks. Threats with a king in them are left out (no input has one),
-    /// but a king blocks like any piece.
-    pub fn threat_changes(
-        &self,
-        square: Square,
-        sign: i32,
-        mut change: impl FnMut(Piece, Square, Piece, Square, i32),
+    /// Moves a piece on this board and adds to `list` the threats and pawn
+    /// pairs that this breaks and makes: `mover` leaves its square; what it
+    /// captures, if anything, disappears from the square it goes to or, en
+    /// passant, from the one beside that; and `piece` arrives, the mover or
+    /// what it promotes to. Castling is two such moves, the king's and the
+    /// rook's.
+    ///
+    /// A piece that leaves breaks its threats and those on it, and one that
+    /// arrives makes them. Besides, a slider reaches past a square that a
+    /// piece has left to the next piece on its line, and no longer reaches
+    /// past one where a piece has arrived. A threat may be listed both as
+    /// broken and as made; it then cancels out in the sums.
+    pub fn list_move(
+        &mut self,
+        (mover, from): (Piece, Square),
+        captured: Option<(Piece, Square)>,
+        (piece, to): (Piece, Square),
+        list: &mut ThreatList,
     ) {
-        let occupied = self.occupied();
-        let victims = occupied & !self.kings();
-        let piece = self.at(square);
-        // The square's diagonals and its rank and file, each up to the first
-        // piece either way: what a bishop and a rook on it attack, and so
-        // the sliders that attack it, which are also those it blocks.
-        let diagonals = attacks::bishop_attacks(square, occupied);
-        let straights = attacks::rook_attacks(square, occupied);
-        let (diagonal, straight) = self.sliders();
-        let sliders = (diagonals & diagonal) | (straights & straight);
-        let reached = match piece.kind() {
-            PieceKind::Pawn => attacks::pawn_attacks(piece.color(), square),
-            PieceKind::Knight => attacks::knight_attacks(square),
-            PieceKind::Bishop => diagonals,
-            PieceKind::Rook => straights,
-            PieceKind::Queen => diagonals | straights,
-            PieceKind::King => Bitboard::EMPTY,
-        };
-        for to in reached & victims {
-            change(piece, square, self.at(to), to, sign);
-        }
-        if piece.kind() != PieceKind::King {
-            for from in self.leapers(square) | sliders {
-                change(self.at(from), from, piece, square, sign);
+        let tables = list.tables;
+        let mut broken = Adder::to(&mut list.broken);
+        let mut made = Adder::to(&mut list.made);
+        let before = self.occupied();
+        let lines = self.lines(tables, from, before);
+        self.touching(tables, mover, from, lines, before, &mut broken);
+        self.blocked(from, lines, before, &mut made);
+        let without = before.without(from);
+        match captured {
+            // The capturing piece blocks what the captured one blocked.
+            Some((victim, square)) if square == to => {
+                let left = without.without(to);
+                let lines = self.lines(tables, to, left);
+                self.touching(tables, victim, to, lines, left, &mut broken);
+                self.touching(tables, piece, to, lines, left, &mut made);
+            }
+            Some((victim, square)) => {
+                let left = without.without(square);
+                let lines = self.lines(tables, square, left);
+                self.touching(tables, victim, square, lines, left, &mut broken);
+                self.blocked(square, lines, left, &mut made);
+                let lines = self.lines(tables, to, left);
+                self.touching(tables, piece, to, lines, left, &mut made);
+                self.blocked(to, lines, left, &mut broken);
+            }
+            None => {
+                let lines = self.lines(tables, to, without);
+                self.touching(tables, piece, to, lines, without, &mut made);
+                self.blocked(to, lines, without, &mut broken);
             }
         }
-        // Each slider attacking the square reaches, without the piece, the
-        // first piece beyond it on the same line, and only that one more.
-        for from in sliders {
-            // Squares are numbered monotonically along a line, so the piece
-            // past `square` is the lowest occupied square past it when the
-            // line runs up from the slider, the highest when it runs down.
-            let at = square.bitboard().0;
-            let upward = square.index() > from.index();
-            let past = if upward { !(at | (at - 1)) } else { at - 1 };
-            let ahead = attacks::line(from, square).0 & past & occupied.0;
-            if ahead == 0 {
-                continue;
-            }
-            let to = Square::from_index(if upward {
-                ahead.trailing_zeros()
-            } else {
-                63 - ahead.leading_zeros()
-            });
-            if victims.contains(to) {
-                change(self.at(from), from, self.at(to), to, -sign);
-            }
+        let (broken, made) = (broken.count, made.count);
+        debug_assert!(broken.max(made) + 3 <= LISTED);
+        list.broken.count = broken;
+        list.made.count = made;
+        self.take(from);
+        if let Some((_, square)) = captured {
+            self.take(square);
+        }
+        self.put(to, piece);
+    }
+
+    /// Which piece stands on `square`, by its index: a number of no piece on
+    /// an empty square.
+    #[inline(always)]
+    fn code(&self, square: u32) -> u32 {
+        self.squares[square as usize & 63].map_or(12, |piece| piece.index() as u32)
+    }
+
+    /// The pieces of `occupied` that `square`'s lines meet first, one for
+    /// each of the eight directions: found by the lowest or the highest bit
+    /// of a ray, as the attack tables would push the network's columns out
+    /// of the caches.
+    #[inline(always)]
+    fn lines(&self, tables: &ListTables, square: Square, occupied: Bitboard) -> Lines {
+        let [_, _, bishops, rooks, queens, _] = self.by_kind;
+        let rays = &tables.rays[square.index()];
+        let on = |direction: usize| (rays[direction] & occupied).0;
+        let rising = |direction: usize| Bitboard(on(direction).isolate_lowest_one());
+        let falling = |direction: usize| Bitboard(on(direction).isolate_highest_one());
+        let straights = rising(0) | rising(1) | falling(4) | falling(5);
+        let diagonals = rising(2) | rising(3) | falling(6) | falling(7);
+        Lines {
+            ends: straights | diagonals,
+            sliders: (straights & (rooks | queens)) | (diagonals & (bishops | queens)),
         }
     }
 
-    /// Calls `change(a, b, sign)` for each pawn pair the piece on `square`
-    /// makes, if it is a pawn: with every other pawn on its file or a
-    /// neighbouring one. Signs as for [`Board::threat_changes`].
-    pub fn pair_changes(
+    /// Adds the threats of `piece` on `square` and those on it, and its pawn
+    /// pairs, all with the pieces of `others`, whose first on its lines are
+    /// `lines`.
+    #[inline(always)]
+    fn touching(
         &self,
+        tables: &ListTables,
+        piece: Piece,
         square: Square,
-        sign: i32,
-        mut change: impl FnMut((Piece, Square), (Piece, Square), i32),
+        lines: Lines,
+        others: Bitboard,
+        adder: &mut Adder,
     ) {
-        let piece = self.at(square);
-        if piece.kind() != PieceKind::Pawn {
-            return;
+        let [pawns, knights, bishops, _, queens, kings] = self.by_kind;
+        let [white, black] = self.by_color;
+        let partners = &tables.partners[piece.kind().index()];
+        let left_out = kings
+            | (queens & partners.not_on_queens)
+            | ((pawns | bishops) & partners.not_on_pawns_or_bishops);
+        let victims = tables.reach[piece.index()][square.index()]
+            & (lines.ends | partners.leaps)
+            & others
+            & !left_out;
+        let attacking_pawns = ((attacks::pawn_attacks(Color::Black, square) & white)
+            | (attacks::pawn_attacks(Color::White, square) & black))
+            & pawns;
+        let attackers = ((attacking_pawns & partners.by_pawns & others)
+            | (attacks::knight_attacks(square) & knights & others)
+            | (lines.sliders & (queens | partners.by_bishops_and_rooks)))
+            & partners.attacked;
+        let pairs = tables.near_files[square.index()] & pawns & others & partners.pairs;
+        let (piece, square) = (piece.index() as u32, square.index() as u32);
+        let (attacker, victim) = (piece << 16 | square << 6, piece << 12 | square);
+        adder.add::<3>(victims, |to| attacker | self.code(to) << 12 | to);
+        adder.add::<2>(attackers, |from| self.code(from) << 16 | from << 6 | victim);
+        adder.add::<0>(pairs, |from| self.code(from) << 16 | from << 6 | victim);
+    }
+
+    /// Adds the threats that a piece on `square` blocks, or would block: each
+    /// slider's of `lines` on the piece at the other end of its line. Those
+    /// of a bishop or a rook on a queen are no inputs.
+    #[inline(always)]
+    fn blocked(&self, square: Square, lines: Lines, others: Bitboard, adder: &mut Adder) {
+        let [.., queens, kings] = self.by_kind;
+        let ends = lines.ends & others & !kings;
+        for slider in lines.sliders {
+            let victims = if queens.contains(slider) {
+                ends
+            } else {
+                ends & !queens
+            };
+            let beyond = victims & attacks::line(slider, square).without(slider);
+            let (from, to) = (slider.index() as u32, beyond.0.trailing_zeros() & 63);
+            adder.push(
+                self.code(from) << 16 | self.code(to) << 12 | from << 6 | to,
+                !beyond.is_empty(),
+            );
         }
-        let file = square.file();
-        let mut near = Bitboard::file(file);
-        if file > 0 {
-            near |= Bitboard::file(file - 1);
+    }
+}
+
+/// What a square's lines meet first (see [`Board::lines`]).
+#[derive(Clone, Copy)]
+struct Lines {
+    /// The first piece in every direction.
+    ends: Bitboard,
+    /// Those that attack the square along the line: what a piece there
+    /// blocks.
+    sliders: Bitboard,
+}
+
+/// The most threats and pawn pairs a list holds, a power of two, so that a
+/// masked index stays inside.
+///
+/// A piece on a square has at most 8 threats of its own, 20 on it (4 by
+/// pawns, 8 by knights, 8 by sliders) and 15 pawn pairs, and blocks at most
+/// 8 more. A move takes off two pieces and puts on one, or, castling, two
+/// each way, so a list ends below 3 × 51 = 153, and an [`Adder`] writes at
+/// most three places ahead.
+const LISTED: usize = 256;
+
+/// The threats and pawn pairs that moves break and make (see
+/// [`Board::list_move`]), for both sides. A search keeps one list and uses it
+/// for every move, so that no move pays for clearing it.
+pub struct ThreatList {
+    tables: &'static ListTables,
+    broken: Listed,
+    made: Listed,
+}
+
+/// Threats and pawn pairs, each in one number: from the top the attacker and
+/// the victim (four bits each, see [`Piece::index`]) and their squares (six
+/// bits each).
+struct Listed {
+    entries: [u32; LISTED],
+    count: usize,
+}
+
+impl ThreatList {
+    /// An empty list, on the heap, as it is two kilobytes long.
+    pub fn new() -> Box<ThreatList> {
+        let empty = || Listed {
+            entries: [0; LISTED],
+            count: 0,
+        };
+        Box::new(ThreatList {
+            tables: &LIST_TABLES,
+            broken: empty(),
+            made: empty(),
+        })
+    }
+
+    /// Empties the list for the next move.
+    pub fn clear(&mut self) {
+        self.broken.count = 0;
+        self.made.count = 0;
+    }
+
+    /// The inputs that the listed moves break for `side`, which sees the
+    /// board with `mirror` (see [`mirror_of`]) before and after them: threats
+    /// as [`threat_input`] numbers them, pawn pairs as [`pair_input`] does,
+    /// after the threats, and [`NO_INPUT`] for what is none.
+    #[inline(always)]
+    pub fn broken(&self, side: Color, mirror: usize) -> impl Iterator<Item = usize> + Clone {
+        self.numbers(&self.broken, side, mirror)
+    }
+
+    /// The inputs that the listed moves make for `side`, as
+    /// [`ThreatList::broken`] gives those they break.
+    #[inline(always)]
+    pub fn made(&self, side: Color, mirror: usize) -> impl Iterator<Item = usize> + Clone {
+        self.numbers(&self.made, side, mirror)
+    }
+
+    #[inline(always)]
+    fn numbers<'a>(
+        &'a self,
+        listed: &'a Listed,
+        side: Color,
+        mirror: usize,
+    ) -> impl Iterator<Item = usize> + Clone + use<'a> {
+        let blocks = &self.tables.blocks[side.index()];
+        let places = &*self.tables.places;
+        // How the side sees the first square, 0: exclusive or with it turns
+        // any square into how the side sees that one.
+        let view = view(side, mirror, Square::A1);
+        let views = (view << 6 | view) as u32;
+        listed.entries[..listed.count.min(LISTED)]
+            .iter()
+            .map(move |&entry| {
+                let block = blocks[(entry >> 12) as usize & 255];
+                let place = places[(block >> 16 & 0xf000 | (entry ^ views) & 0xfff) as usize];
+                ((block & 0xffff) as usize + usize::from(place)).min(NO_INPUT)
+            })
+    }
+}
+
+/// Adds to a list, its count held aside: in a register while a move is
+/// listed.
+struct Adder<'a> {
+    entries: &'a mut [u32; LISTED],
+    count: usize,
+}
+
+impl Adder<'_> {
+    fn to(listed: &mut Listed) -> Adder<'_> {
+        Adder {
+            entries: &mut listed.entries,
+            count: listed.count,
         }
-        if file < 7 {
-            near |= Bitboard::file(file + 1);
+    }
+
+    /// Writes `entry`, and keeps it if it `counts`.
+    #[inline(always)]
+    fn push(&mut self, entry: u32, counts: bool) {
+        self.entries[self.count & (LISTED - 1)] = entry;
+        self.count += usize::from(counts);
+    }
+
+    /// Adds `entry(square)` for each square of `set`. The first `USUAL` are
+    /// written whether there are that many or not: how many there are is
+    /// hard to predict, and a wrong guess costs more than a few writes.
+    #[inline(always)]
+    fn add<const USUAL: usize>(&mut self, set: Bitboard, entry: impl Fn(u32) -> u32) {
+        let mut left = set.0;
+        let mut at = self.count;
+        self.count += set.count() as usize;
+        for _ in 0..USUAL {
+            self.entries[at & (LISTED - 1)] = entry(left.trailing_zeros() & 63);
+            at += 1;
+            left &= left.wrapping_sub(1);
         }
-        for other in (self.pawns() & near).without(square) {
-            change((piece, square), (self.at(other), other), sign);
+        while left != 0 {
+            self.entries[at & (LISTED - 1)] = entry(left.trailing_zeros());
+            at += 1;
+            left &= left - 1;
         }
     }
 }
@@ -516,6 +755,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Move;
     use crate::rng::SplitMix64;
     use std::collections::{HashMap, HashSet};
 
@@ -684,14 +924,82 @@ mod tests {
         counts
     }
 
+    /// How often each input of `side` comes up on its way from the listed
+    /// moves' broken threats and pairs to their made ones, without those that
+    /// cancel out.
+    fn listed(list: &ThreatList, side: Color, mirror: usize) -> HashMap<usize, i32> {
+        let mut counts = HashMap::new();
+        for input in list.made(side, mirror) {
+            *counts.entry(input).or_insert(0) += 1;
+        }
+        for input in list.broken(side, mirror) {
+            *counts.entry(input).or_insert(0) -= 1;
+        }
+        counts.retain(|&input, count| input != NO_INPUT && *count != 0);
+        counts
+    }
+
+    /// Plays `mv` in `position` and on a board, whose listed changes must
+    /// lead from the inputs before the move to those after it, for each side
+    /// whose king keeps its view. Returns how many sides' did.
+    fn follow(position: &mut Position, mv: Move, list: &mut ThreatList) -> usize {
+        let before = Board::from_position(position);
+        let from_fen = position.to_fen();
+        position.play(mv);
+        let after = Board::from_position(position);
+        let (from, to) = (mv.from(), mv.to());
+        let mover = before.at(from);
+        let on = |file: u8| Square::from_coords(file, from.rank()).unwrap();
+        let mut board = before.clone();
+        list.clear();
+        if mv.is_castling() {
+            let rook = before.at(to);
+            let (king_file, rook_file) = if to.file() > from.file() {
+                (6, 5)
+            } else {
+                (2, 3)
+            };
+            board.list_move((mover, from), None, (mover, on(king_file)), list);
+            board.list_move((rook, to), None, (rook, on(rook_file)), list);
+        } else {
+            let square = if mv.is_en_passant() {
+                on(to.file())
+            } else {
+                to
+            };
+            let captured = before.squares[square.index()].map(|piece| (piece, square));
+            board.list_move((mover, from), captured, (after.at(to), to), list);
+        }
+        assert_eq!(board.squares, after.squares, "{mv} in {from_fen}");
+        assert_eq!(board.by_kind, after.by_kind, "{mv} in {from_fen}");
+        assert_eq!(board.by_color, after.by_color, "{mv} in {from_fen}");
+        let mut kept = 0;
+        for side in Color::ALL {
+            let mirror = after.mirror(side);
+            if before.mirror(side) != mirror {
+                continue;
+            }
+            let mut expected = counts(&after, side);
+            for (input, count) in counts(&before, side) {
+                *expected.entry(input).or_insert(0) -= count;
+            }
+            expected.retain(|_, count| *count != 0);
+            assert_eq!(
+                listed(list, side, mirror),
+                expected,
+                "{mv} in {from_fen}, {side:?}"
+            );
+            kept += 1;
+        }
+        kept
+    }
+
     #[test]
     fn changes_follow_the_board() {
-        // Random games: each move as steps, every piece it moves or captures
-        // taken off, then every piece it lands put on. For each side whose
-        // king keeps its view, the changes the steps report add up to the
-        // inputs after the move less those before. Kings that change view
-        // are counted, and castling, captures, en passant and promotions
-        // all occur.
+        // Positions with castling, captures, promotions and en passant, where
+        // the captured pawn opens a rank and a diagonal and the capturing one
+        // closes a rank, and one with a queen among eight queens and eight
+        // knights: every legal move, then random games.
         let starts = [
             FENS[0],
             FENS[1],
@@ -700,7 +1008,23 @@ mod tests {
             "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
             "r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1",
             "4k3/1P6/8/2pP4/8/8/6p1/4K3 w - c6 0 1",
+            "4k3/4n3/r5n1/R1pP2n1/8/B7/8/4K3 w - c6 0 1",
+            "4k3/b7/8/8/r1pP2N1/R5N1/5N2/4K3 b - d3 0 1",
+            "6rk/6pp/2n1n3/1NQQQN2/2QqQ3/1NQQQN2/2N1N3/7K w - - 0 1",
         ];
+        let mut list = ThreatList::new();
+        let mut special = [0; 4];
+        for start in starts {
+            let position = Position::from_fen(start).unwrap();
+            for &mv in position.legal_moves().iter() {
+                follow(&mut position.clone(), mv, &mut list);
+                special[0] += usize::from(mv.is_castling());
+                special[1] += usize::from(mv.is_capture());
+                special[2] += usize::from(mv.is_en_passant());
+                special[3] += usize::from(mv.promotion().is_some());
+            }
+        }
+        assert!(special.iter().all(|&seen| seen > 1), "{special:?}");
         // Less under Miri and in debug builds, as the other tests here.
         let (games, plies) = if cfg!(miri) {
             (1, 3)
@@ -710,7 +1034,7 @@ mod tests {
             (12, 150)
         };
         let mut rng = SplitMix64::new(11);
-        let (mut moves, mut views) = (0, 0);
+        let (mut moves, mut changed) = (0, 0);
         for start in starts {
             for _ in 0..games {
                 let mut position = Position::from_fen(start).unwrap();
@@ -720,150 +1044,78 @@ mod tests {
                         break;
                     }
                     let mv = legal[rng.below(legal.len() as u64) as usize];
-                    let before = Board::from_position(&position);
-                    position.play(mv);
-                    let after = Board::from_position(&position);
-                    let taken: Vec<Square> = Square::all()
-                        .filter(|s| {
-                            let was = before.squares[s.index()];
-                            was.is_some() && was != after.squares[s.index()]
-                        })
-                        .collect();
-                    let put: Vec<(Square, Piece)> = Square::all()
-                        .filter_map(|s| {
-                            let now = after.squares[s.index()]?;
-                            (before.squares[s.index()] != Some(now)).then_some((s, now))
-                        })
-                        .collect();
-                    let sides: Vec<Color> = Color::ALL
-                        .into_iter()
-                        .filter(|&side| before.mirror(side) == after.mirror(side))
-                        .collect();
-                    views += 2 - sides.len();
-                    let mut deltas = [HashMap::new(), HashMap::new()];
-                    let mut board = before.clone();
-                    let mut step = |board: &Board, square: Square, sign: i32| {
-                        board.threat_changes(square, sign, |attacker, from, victim, to, s| {
-                            for &side in &sides {
-                                let mirror = after.mirror(side);
-                                if let Some(i) =
-                                    threat_input(side, mirror, attacker, from, victim, to)
-                                {
-                                    *deltas[side.index()].entry(i).or_insert(0) += s;
-                                }
-                            }
-                        });
-                        board.pair_changes(square, sign, |a, b, s| {
-                            for &side in &sides {
-                                let i = THREATS + pair_input(side, after.mirror(side), a, b);
-                                *deltas[side.index()].entry(i).or_insert(0) += s;
-                            }
-                        });
-                    };
-                    for &square in &taken {
-                        step(&board, square, -1);
-                        board.take(square);
-                    }
-                    for &(square, piece) in &put {
-                        board.put(square, piece);
-                        step(&board, square, 1);
-                    }
-                    assert_eq!(board.squares, after.squares, "{mv}");
-                    for &side in &sides {
-                        let mut expected = counts(&after, side);
-                        for (i, n) in counts(&before, side) {
-                            *expected.entry(i).or_insert(0) -= n;
-                        }
-                        expected.retain(|_, n| *n != 0);
-                        let got = &mut deltas[side.index()];
-                        got.retain(|_, n| *n != 0);
-                        assert_eq!(*got, expected, "{mv} in {}, {side:?}", position.to_fen());
-                    }
+                    changed += 2 - follow(&mut position, mv, &mut list);
                     moves += 1;
                 }
             }
         }
         if !cfg!(miri) {
-            let least = 7 * games * plies / 4;
+            let least = starts.len() * games * plies / 4;
             assert!(
-                moves > least && views > games * 8,
-                "{moves} moves, {views} views changed"
+                moves > least && changed > games * 8,
+                "{moves} moves, {changed} views changed"
             );
         }
     }
 
     #[test]
-    fn numbering_both_sides_matches_numbering_each() {
-        // On random boards, every threat between two pieces other than kings
-        // and every pawn pair, numbered for both sides at once and for each
-        // side alone, for all four pairs of mirrors.
-        let mut rng = SplitMix64::new(76);
+    fn lists_number_inputs_as_the_definitions_do() {
+        // Every threat of one piece on another that an empty board allows and
+        // every pawn pair, as each side sees it with either mirror.
+        let mut list = ThreatList::new();
         let mut inputs = 0;
-        for _ in 0..200 {
-            let mut squares: Vec<Square> = Square::all().collect();
-            for i in (1..64).rev() {
-                squares.swap(i, rng.below(i as u64 + 1) as usize);
-            }
-            let mut pieces = vec![
-                (squares[0], Piece::new(Color::White, PieceKind::King)),
-                (squares[1], Piece::new(Color::Black, PieceKind::King)),
-            ];
-            for &square in &squares[2..2 + rng.below(29) as usize] {
-                let color = if rng.below(2) == 0 {
-                    Color::White
-                } else {
-                    Color::Black
-                };
-                let kind = if (1..=6).contains(&square.rank()) {
-                    KINDS[rng.below(5) as usize]
-                } else {
-                    KINDS[1 + rng.below(4) as usize]
-                };
-                pieces.push((square, Piece::new(color, kind)));
-            }
-            let board = Board::from_pieces(pieces);
-            let occupied = board.occupied();
-            let victims = occupied & !board.kings();
-            for mirrors in [[0, 0], [0, 7], [7, 0], [7, 7]] {
-                let numbering = Numbering::new(mirrors);
-                for from in victims {
-                    let attacker = board.at(from);
-                    for to in reach(attacker, from, occupied) & victims {
-                        let victim = board.at(to);
-                        let both = numbering.threat(attacker, from, victim, to);
-                        for side in Color::ALL {
-                            let alone = threat_input(
-                                side,
-                                mirrors[side.index()],
-                                attacker,
-                                from,
-                                victim,
-                                to,
-                            );
-                            assert_eq!(
-                                both[side.index()],
-                                alone.map_or(NO_INPUT, |input| input as u32)
-                            );
-                            inputs += usize::from(alone.is_some());
+        // Miri takes too long over all of them.
+        let step = if cfg!(miri) { 61 } else { 1 };
+        for attacker in Piece::ALL {
+            for victim in Piece::ALL {
+                let pair = [attacker, victim].map(Piece::kind) == [PieceKind::Pawn; 2];
+                for from in Square::all().step_by(step) {
+                    let reached = if pair {
+                        LIST_TABLES.near_files[from.index()]
+                    } else {
+                        reach(attacker, from, Bitboard::EMPTY)
+                    };
+                    for to in reached {
+                        // Pawns stand on ranks 2 to 7 alone.
+                        let stands = |square: Square| (1..=6).contains(&square.rank());
+                        if attacker.kind() == PieceKind::Pawn && !stands(from)
+                            || pair && !stands(to)
+                        {
+                            continue;
                         }
-                    }
-                }
-                let pawns = board.pawns();
-                for a in pawns {
-                    for b in pawns {
-                        if a != b && a.file().abs_diff(b.file()) <= 1 {
-                            let (x, y) = ((board.at(a), a), (board.at(b), b));
-                            let both = numbering.pair(x, y);
-                            for side in Color::ALL {
-                                let alone = pair_input(side, mirrors[side.index()], x, y);
-                                assert_eq!(both[side.index()] as usize, alone);
+                        let pieces = (attacker.index() << 16 | victim.index() << 12) as u32;
+                        let squares = (from.index() << 6 | to.index()) as u32;
+                        list.clear();
+                        Adder::to(&mut list.made).push(pieces | squares, true);
+                        list.made.count = 1;
+                        for side in Color::ALL {
+                            for mirror in [0, 7] {
+                                let expected = if pair {
+                                    let pair =
+                                        pair_input(side, mirror, (attacker, from), (victim, to));
+                                    THREATS + pair
+                                } else {
+                                    threat_input(side, mirror, attacker, from, victim, to)
+                                        .unwrap_or(NO_INPUT)
+                                };
+                                let got: Vec<usize> = list.made(side, mirror).collect();
+                                assert_eq!(got, [expected], "{attacker:?} {from} {victim:?} {to}");
+                                inputs += usize::from(expected != NO_INPUT);
                             }
                         }
                     }
                 }
             }
         }
-        assert!(inputs > 10_000, "{inputs} threat inputs compared");
+        if !cfg!(miri) {
+            // For each side and mirror: every threat, but of those between
+            // two pieces of one kind, with four pairs of owners, only half;
+            // and every pawn pair twice, from either pawn: 22 pairs of files,
+            // each with 6 × 6 of ranks, less the 48 of a square with itself.
+            let alike = 4 * (336 + 560 + 896 + 1_456) / 2;
+            let pairs = 4 * (22 * 36 - 48);
+            assert_eq!(inputs, 4 * (THREATS - alike + pairs));
+        }
     }
 
     #[test]

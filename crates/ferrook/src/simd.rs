@@ -145,7 +145,8 @@ fn fixed<const S: usize, const A: usize>(
 /// `from`, minus the columns of `columns` that `subtract` names, plus those
 /// `add` names, written to `out`: one side's threat sums after a move (see
 /// [`crate::nnue::ThreatSums::apply_from`]). One pass over the sums, held in
-/// registers while the int8 columns are widened onto them one after another.
+/// registers while the int8 columns are widened onto them one after another;
+/// it walks `subtract` and `add` once for every 128 sums.
 ///
 /// The arithmetic wraps at 16 bits, which changes nothing: the loader's
 /// bound keeps every threat sum within 16 bits.
@@ -154,8 +155,8 @@ pub fn accumulate(
     out: &mut [i16; THREAT_WIDTH],
     from: &[i16; THREAT_WIDTH],
     columns: &[Layer8],
-    subtract: &[u32],
-    add: &[u32],
+    subtract: impl Iterator<Item = usize> + Clone,
+    add: impl Iterator<Item = usize> + Clone,
 ) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
     {
@@ -392,17 +393,17 @@ pub mod portable {
         out: &mut [i16; THREAT_WIDTH],
         from: &[i16; THREAT_WIDTH],
         columns: &[Layer8],
-        subtract: &[u32],
-        add: &[u32],
+        subtract: impl Iterator<Item = usize> + Clone,
+        add: impl Iterator<Item = usize> + Clone,
     ) {
         *out = *from;
-        for &index in subtract {
-            for (sum, &weight) in out.iter_mut().zip(&columns[index as usize].0) {
+        for index in subtract {
+            for (sum, &weight) in out.iter_mut().zip(&columns[index].0) {
                 *sum = sum.wrapping_sub(i16::from(weight));
             }
         }
-        for &index in add {
-            for (sum, &weight) in out.iter_mut().zip(&columns[index as usize].0) {
+        for index in add {
+            for (sum, &weight) in out.iter_mut().zip(&columns[index].0) {
                 *sum = sum.wrapping_add(i16::from(weight));
             }
         }
@@ -512,8 +513,8 @@ mod avx512 {
         out: &mut [i16; THREAT_WIDTH],
         from: &[i16; THREAT_WIDTH],
         columns: &[Layer8],
-        subtract: &[u32],
-        add: &[u32],
+        subtract: impl Iterator<Item = usize> + Clone,
+        add: impl Iterator<Item = usize> + Clone,
     ) {
         /// The sums a pass holds in registers: 128 of them.
         const VECTORS: usize = 4;
@@ -529,15 +530,15 @@ mod avx512 {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = _mm512_loadu_si512(from.as_ptr().add(block + k * WIDTH).cast());
                 }
-                for &index in subtract {
-                    let column = columns[index as usize].0.as_ptr().add(block);
+                for index in subtract.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
                     for (k, sum) in sums.iter_mut().enumerate() {
                         let weights = _mm256_loadu_si256(column.add(k * WIDTH).cast());
                         *sum = _mm512_sub_epi16(*sum, _mm512_cvtepi8_epi16(weights));
                     }
                 }
-                for &index in add {
-                    let column = columns[index as usize].0.as_ptr().add(block);
+                for index in add.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
                     for (k, sum) in sums.iter_mut().enumerate() {
                         let weights = _mm256_loadu_si256(column.add(k * WIDTH).cast());
                         *sum = _mm512_add_epi16(*sum, _mm512_cvtepi8_epi16(weights));
@@ -553,11 +554,13 @@ mod avx512 {
     pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 16]; UNROLL];
         // SAFETY: as in `update`; VNNI's instruction is used only when the
-        // build enables AVX512VNNI too. `super::dot` checked that both slices
-        // have the same length, a multiple of DOT_STEP and so of
-        // UNROLL * WIDTH, so each load takes WIDTH values inside them; at most
-        // HIDDEN values keep the lanes' sums within 32 bits. Each final store
-        // writes 16 lanes of 32 bits into an array of exactly that.
+        // build enables AVX512VNNI too. `super::dispatch` checked that
+        // `values` and `weights` have the same length, a multiple of DOT_STEP
+        // and so of UNROLL * WIDTH, and `super::dot_shifted` that `shifts`,
+        // read only if SHIFTED, has it too, so each load takes WIDTH values
+        // inside them; at most HIDDEN values keep the lanes' sums within 32
+        // bits. Each final store writes 16 lanes of 32 bits into an array of
+        // exactly that.
         unsafe {
             let zero = _mm512_setzero_si512();
             let top = _mm512_set1_epi16(QA as i16);
@@ -812,8 +815,8 @@ mod avx2 {
         out: &mut [i16; THREAT_WIDTH],
         from: &[i16; THREAT_WIDTH],
         columns: &[Layer8],
-        subtract: &[u32],
-        add: &[u32],
+        subtract: impl Iterator<Item = usize> + Clone,
+        add: impl Iterator<Item = usize> + Clone,
     ) {
         /// The sums a pass holds in registers: 128 of them.
         const VECTORS: usize = 8;
@@ -829,15 +832,15 @@ mod avx2 {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = _mm256_loadu_si256(from.as_ptr().add(block + k * WIDTH).cast());
                 }
-                for &index in subtract {
-                    let column = columns[index as usize].0.as_ptr().add(block);
+                for index in subtract.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
                     for (k, sum) in sums.iter_mut().enumerate() {
                         let weights = _mm_loadu_si128(column.add(k * WIDTH).cast());
                         *sum = _mm256_sub_epi16(*sum, _mm256_cvtepi8_epi16(weights));
                     }
                 }
-                for &index in add {
-                    let column = columns[index as usize].0.as_ptr().add(block);
+                for index in add.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
                     for (k, sum) in sums.iter_mut().enumerate() {
                         let weights = _mm_loadu_si128(column.add(k * WIDTH).cast());
                         *sum = _mm256_add_epi16(*sum, _mm256_cvtepi8_epi16(weights));
@@ -853,11 +856,13 @@ mod avx2 {
     pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 8]; UNROLL];
         // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
-        // the build enables `avxvnni` too. `super::dispatch` checked that both
-        // slices have the same length, a multiple of DOT_STEP and so of
-        // UNROLL * WIDTH, so each load takes WIDTH values inside them; at most
-        // HIDDEN values keep the lanes' sums within 32 bits. Each final store
-        // writes 8 lanes of 32 bits into an array of exactly that.
+        // the build enables `avxvnni` too. `super::dispatch` checked that
+        // `values` and `weights` have the same length, a multiple of DOT_STEP
+        // and so of UNROLL * WIDTH, and `super::dot_shifted` that `shifts`,
+        // read only if SHIFTED, has it too, so each load takes WIDTH values
+        // inside them; at most HIDDEN values keep the lanes' sums within 32
+        // bits. Each final store writes 8 lanes of 32 bits into an array of
+        // exactly that.
         unsafe {
             let zero = _mm256_setzero_si256();
             let top = _mm256_set1_epi16(QA as i16);
@@ -1106,8 +1111,8 @@ mod neon {
         out: &mut [i16; THREAT_WIDTH],
         from: &[i16; THREAT_WIDTH],
         columns: &[Layer8],
-        subtract: &[u32],
-        add: &[u32],
+        subtract: impl Iterator<Item = usize> + Clone,
+        add: impl Iterator<Item = usize> + Clone,
     ) {
         /// The sums a pass holds in registers: 128 of them.
         const VECTORS: usize = 16;
@@ -1123,16 +1128,16 @@ mod neon {
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = vld1q_s16(from.as_ptr().add(block + k * WIDTH));
                 }
-                for &index in subtract {
-                    let column = columns[index as usize].0.as_ptr().add(block);
+                for index in subtract.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
                     for k in 0..VECTORS / 2 {
                         let weights = vld1q_s8(column.add(2 * k * WIDTH));
                         sums[2 * k] = vsubw_s8(sums[2 * k], vget_low_s8(weights));
                         sums[2 * k + 1] = vsubw_high_s8(sums[2 * k + 1], weights);
                     }
                 }
-                for &index in add {
-                    let column = columns[index as usize].0.as_ptr().add(block);
+                for index in add.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
                     for k in 0..VECTORS / 2 {
                         let weights = vld1q_s8(column.add(2 * k * WIDTH));
                         sums[2 * k] = vaddw_s8(sums[2 * k], vget_low_s8(weights));
@@ -1147,10 +1152,11 @@ mod neon {
     }
 
     pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
-        // SAFETY: as in `update`. `super::dot` checked that both slices have
-        // the same length, a multiple of DOT_STEP and so of UNROLL * WIDTH,
-        // so each load takes WIDTH values inside them; at most HIDDEN values
-        // keep the lanes' sums within 32 bits.
+        // SAFETY: as in `update`. `super::dispatch` checked that `values` and
+        // `weights` have the same length, a multiple of DOT_STEP and so of
+        // UNROLL * WIDTH, and `super::dot_shifted` that `shifts`, read only if
+        // SHIFTED, has it too, so each load takes WIDTH values inside them; at
+        // most HIDDEN values keep the lanes' sums within 32 bits.
         unsafe {
             let zero = vdupq_n_s16(0);
             let top = vdupq_n_s16(QA as i16);
@@ -1383,24 +1389,26 @@ mod tests {
             let from: [i16; THREAT_WIDTH] = std::array::from_fn(|_| any(&mut rng));
             // Lists of every length up to 20, now and then the same column
             // twice or on both sides, as a move can list it.
-            let mut list =
-                |length: usize| -> Vec<u32> { (0..length).map(|_| rng.below(40) as u32).collect() };
+            let mut list = |length: usize| -> Vec<usize> {
+                (0..length).map(|_| rng.below(40) as usize).collect()
+            };
             let (subtract, add) = (list(round % 21), list(round / 21 % 21));
             let expected: [i16; THREAT_WIDTH] = std::array::from_fn(|i| {
                 let mut sum = i64::from(from[i]);
                 for &index in &subtract {
-                    sum -= i64::from(columns[index as usize].0[i]);
+                    sum -= i64::from(columns[index].0[i]);
                 }
                 for &index in &add {
-                    sum += i64::from(columns[index as usize].0[i]);
+                    sum += i64::from(columns[index].0[i]);
                 }
                 sum as i16
             });
             let mut actual = [1; THREAT_WIDTH];
-            accumulate(&mut actual, &from, &columns, &subtract, &add);
+            let (off, on) = (subtract.iter().copied(), add.iter().copied());
+            accumulate(&mut actual, &from, &columns, off.clone(), on.clone());
             assert_eq!(actual, expected, "{} off, {} on", subtract.len(), add.len());
             let mut portable = [1; THREAT_WIDTH];
-            portable::accumulate(&mut portable, &from, &columns, &subtract, &add);
+            portable::accumulate(&mut portable, &from, &columns, off, on);
             assert_eq!(portable, expected);
         }
     }

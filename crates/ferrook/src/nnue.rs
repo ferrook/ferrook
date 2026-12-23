@@ -39,7 +39,7 @@
 
 use std::sync::{Arc, LazyLock, RwLock};
 
-use ferrook_core::threats;
+use ferrook_core::threats::{self, ThreatList};
 use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
@@ -172,7 +172,8 @@ pub struct Network {
     /// which then take the place of the output layers.
     stacks: Option<Stacks>,
     /// In a network with threat inputs, their int8 columns: the threats,
-    /// then the pawn pairs (`ferrook_core::threats`); none otherwise.
+    /// then the pawn pairs (`ferrook_core::threats`), then a column of zeros
+    /// for [`threats::NO_INPUT`]; none otherwise.
     threat_weights: Pages<Layer8>,
 }
 
@@ -374,11 +375,13 @@ impl Network {
         };
         let hidden_weights: Box<[Layer]> = (0..bucketed).map(|_| layer()).collect();
         let hidden_bias = layer();
+        let no_input = (!threat_block.is_empty()).then_some(Layer8([0; THREAT_WIDTH]));
         let threat_weights: Box<[Layer8]> = threat_block
             .as_chunks::<THREAT_WIDTH>()
             .0
             .iter()
             .map(|column| Layer8(column.map(|byte| byte as i8)))
+            .chain(no_input)
             .collect();
         let (output_weights, output_bias, stacks) = if format == FORMAT_STACKS {
             let mut rest = &weights[2 * (bucketed * HIDDEN + HIDDEN)..];
@@ -896,14 +899,13 @@ impl ThreatSums {
     }
 
     /// The sums after a move, from `parent`, those before it. `board`, the
-    /// board before the move, is played forward by `change`: each piece the
-    /// move removes taken off, then each it adds put on, every step giving
-    /// the inputs it makes and breaks (see
-    /// [`threats::Board::threat_changes`]). Both sides' numbers for them go
-    /// into `list`, then each side's columns onto the parent's sums in one
-    /// pass (see [`simd::accumulate`]). A side whose king crosses the middle
-    /// sees the board the other way round, every input changed: its sums are
-    /// taken afresh from the board after the move.
+    /// board before the move, is played forward by `change`, and what that
+    /// breaks and makes goes into `list` (see
+    /// [`threats::Board::list_move`]); then each side's columns go onto the
+    /// parent's sums in one pass (see [`simd::accumulate`]). A side whose
+    /// king crosses the middle sees the board the other way round, every
+    /// input changed: its sums are taken afresh from the board after the
+    /// move.
     pub fn apply_from(
         &mut self,
         parent: &ThreatSums,
@@ -919,16 +921,7 @@ impl ThreatSums {
             }
         }
         self.mirrors = mirrors;
-        let numbering = threats::Numbering::new(mirrors);
-        list.clear();
-        for &(_, square) in change.removed() {
-            list.step(board, numbering, square, -1);
-            board.take(square);
-        }
-        for &(piece, square) in change.added() {
-            board.put(square, piece);
-            list.step(board, numbering, square, 1);
-        }
+        change.play(board, list);
         for side in Color::ALL {
             let s = side.index();
             if mirrors[s] == parent.mirrors[s] {
@@ -936,94 +929,13 @@ impl ThreatSums {
                     &mut self.sides[s],
                     &parent.sides[s],
                     &network.threat_weights,
-                    list.broken(s),
-                    list.made(s),
+                    list.broken(side, mirrors[s]),
+                    list.made(side, mirrors[s]),
                 );
             } else {
                 self.sum(network, board, side);
             }
         }
-    }
-}
-
-/// The most columns one move adds to, or subtracts from, one side's threat
-/// sums. A step (a piece put on a square or taken off) reports at most 51
-/// inputs a side: 8 of the piece's own threats, 20 on it (4 pawns, 8
-/// knights, 8 sliders), 8 it blocks (a slider a direction) and 15 pawn
-/// pairs. A move takes at most three such steps (a capture: the moving
-/// piece off, the captured piece off, the moving piece on), castling's two
-/// king steps reporting only the threats the king blocks, 8 each: 153.
-const MOVE_COLUMNS: usize = 153;
-
-/// The inputs one move makes and breaks, for both sides (see
-/// [`ThreatSums::apply_from`]). A search keeps one list and uses it for
-/// every move, so that no move pays for clearing it.
-pub struct ThreatList {
-    /// The inputs' numbers in the network's threat block (the pawn pairs
-    /// after the threats): by whether the move breaks or makes them, then by
-    /// side. One place more than a move can list, as [`ThreatList::push`]
-    /// writes before it knows whether a number counts.
-    inputs: [[[u32; MOVE_COLUMNS + 1]; 2]; 2],
-    /// How many of them count, in the same order.
-    counts: [[usize; 2]; 2],
-}
-
-impl ThreatList {
-    /// An empty list, on the heap, as it is a few kilobytes long.
-    pub fn new() -> Box<ThreatList> {
-        Box::new(ThreatList {
-            inputs: [[[0; MOVE_COLUMNS + 1]; 2]; 2],
-            counts: [[0; 2]; 2],
-        })
-    }
-
-    fn clear(&mut self) {
-        self.counts = [[0; 2]; 2];
-    }
-
-    /// Lists what the piece on `square` makes, just put on `board` with
-    /// `sign` 1, or breaks, just before it is taken off, with `sign` −1.
-    #[inline]
-    fn step(
-        &mut self,
-        board: &threats::Board,
-        numbering: threats::Numbering,
-        square: Square,
-        sign: i32,
-    ) {
-        board.threat_changes(square, sign, |attacker, from, victim, to, sign| {
-            self.push(numbering.threat(attacker, from, victim, to), sign);
-        });
-        board.pair_changes(square, sign, |a, b, sign| {
-            let pairs = numbering
-                .pair(a, b)
-                .map(|pair| threats::THREATS as u32 + pair);
-            self.push(pairs, sign);
-        });
-    }
-
-    /// Lists White's and Black's numbers for one input, made with a positive
-    /// `sign` and broken otherwise. The number is written first and counted
-    /// only if it is one, so that a side for which the threat is no input
-    /// costs no branch.
-    #[inline]
-    fn push(&mut self, inputs: [u32; 2], sign: i32) {
-        let made = usize::from(sign > 0);
-        for (side, input) in inputs.into_iter().enumerate() {
-            let count = &mut self.counts[made][side];
-            self.inputs[made][side][*count] = input;
-            *count += usize::from(input != threats::NO_INPUT);
-        }
-    }
-
-    /// The inputs the move breaks for a side (0 White, 1 Black).
-    fn broken(&self, side: usize) -> &[u32] {
-        &self.inputs[0][side][..self.counts[0][side]]
-    }
-
-    /// The inputs the move makes for a side.
-    fn made(&self, side: usize) -> &[u32] {
-        &self.inputs[1][side][..self.counts[1][side]]
     }
 }
 
@@ -1089,18 +1001,25 @@ impl Cache {
 /// What a move changes on the board: at most two pieces removed and two
 /// added. Castling moves the king and the rook; a capture removes the
 /// captured piece; a promotion removes the pawn and adds the new piece.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Change {
-    removed: [Option<(Piece, Square)>; 2],
-    added: [Option<(Piece, Square)>; 2],
+    /// The moving piece, or the castling king, comes first.
+    removed: [(Piece, Square); 2],
+    added: [(Piece, Square); 2],
+    /// How many of the removed and of the added ones count.
+    counts: [u8; 2],
 }
 
 impl Change {
     /// No change: a null move.
     pub const NONE: Change = Change {
-        removed: [None; 2],
-        added: [None; 2],
+        removed: [Change::NOTHING; 2],
+        added: [Change::NOTHING; 2],
+        counts: [0; 2],
     };
+
+    /// What stands in a place that does not count.
+    const NOTHING: (Piece, Square) = (Piece::WhitePawn, Square::A1);
 
     /// What `mv`, legal in `position`, changes.
     pub fn of(position: &Position, mv: Move) -> Change {
@@ -1119,11 +1038,12 @@ impl Change {
             };
             let rook = Piece::new(us, PieceKind::Rook);
             return Change {
-                removed: [Some((moving, from)), Some((rook, to))],
+                removed: [(moving, from), (rook, to)],
                 added: [
-                    Some((moving, on_rank(king_file, from.rank()))),
-                    Some((rook, on_rank(rook_file, from.rank()))),
+                    (moving, on_rank(king_file, from.rank())),
+                    (rook, on_rank(rook_file, from.rank())),
                 ],
+                counts: [2, 2],
             };
         }
         let captured = if mv.is_en_passant() {
@@ -1142,17 +1062,34 @@ impl Change {
             None => moving,
         };
         Change {
-            removed: [Some((moving, from)), captured],
-            added: [Some((arriving, to)), None],
+            removed: [(moving, from), captured.unwrap_or(Change::NOTHING)],
+            added: [(arriving, to), Change::NOTHING],
+            counts: [1 + u8::from(captured.is_some()), 1],
         }
     }
 
-    fn removed(&self) -> impl Iterator<Item = &(Piece, Square)> {
-        self.removed.iter().flatten()
+    fn removed(&self) -> &[(Piece, Square)] {
+        &self.removed[..usize::from(self.counts[0]).min(2)]
     }
 
-    fn added(&self) -> impl Iterator<Item = &(Piece, Square)> {
-        self.added.iter().flatten()
+    fn added(&self) -> &[(Piece, Square)] {
+        &self.added[..usize::from(self.counts[1]).min(2)]
+    }
+
+    /// Makes the change on `board`, and leaves in `list` the threats and
+    /// pawn pairs that it breaks and makes.
+    fn play(&self, board: &mut threats::Board, list: &mut ThreatList) {
+        list.clear();
+        match (self.removed(), self.added()) {
+            (&[from], &[to]) => board.list_move(from, None, to, list),
+            (&[from, captured], &[to]) => board.list_move(from, Some(captured), to, list),
+            (&[king, rook], &[king_to, rook_to]) => {
+                board.list_move(king, None, king_to, list);
+                board.list_move(rook, None, rook_to, list);
+            }
+            // A null move.
+            _ => {}
+        }
     }
 
     /// Takes the change back on `board`: the board before the move, from
@@ -1855,17 +1792,12 @@ mod tests {
         for _ in 0..rounds {
             for (board, change, sums) in &moves {
                 let mut board = board.clone();
-                let numbering = threats::Numbering::new(sums.mirrors);
-                list.clear();
-                for &(_, square) in change.removed() {
-                    list.step(&board, numbering, square, -1);
-                    board.take(square);
+                change.play(&mut board, &mut list);
+                for side in Color::ALL {
+                    let mirror = sums.mirrors[side.index()];
+                    std::hint::black_box(list.broken(side, mirror).sum::<usize>());
+                    std::hint::black_box(list.made(side, mirror).sum::<usize>());
                 }
-                for &(piece, square) in change.added() {
-                    board.put(square, piece);
-                    list.step(&board, numbering, square, 1);
-                }
-                std::hint::black_box(&list.counts);
             }
         }
         let bookkeeping = start.elapsed().as_nanos() as f64 / (rounds * moves.len()) as f64;

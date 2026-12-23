@@ -85,7 +85,7 @@ use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, P
 use ferrook_core::{cycles, threats};
 
 use crate::eval::{Score, is_insufficient_material};
-use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatSums};
+use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
 use crate::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits, Signs};
@@ -175,7 +175,7 @@ pub struct Search<'a> {
     /// [`ThreatSums`]); empty for any other network.
     threat_sums: Box<[ThreatSums]>,
     /// Room for the threat inputs one move changes, used for every move.
-    threat_list: Box<ThreatList>,
+    threat_list: Box<threats::ThreatList>,
     changes: Box<[Change; MAX_PLY + 1]>,
     computed: [bool; MAX_PLY + 1],
     /// The sums kept for each king bucket, for this thread's refreshes.
@@ -383,7 +383,7 @@ impl<'a> Search<'a> {
             quiet_played: [None; MAX_PLY],
             accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
             threat_sums: threat_sums(&network, root),
-            threat_list: ThreatList::new(),
+            threat_list: threats::ThreatList::new(),
             changes: Box::new([Change::NONE; MAX_PLY + 1]),
             computed: std::array::from_fn(|ply| ply == 0),
             cache: Cache::new(&network),
