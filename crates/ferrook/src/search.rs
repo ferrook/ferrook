@@ -27,8 +27,10 @@
 //! search (CPW, "Repetitions"): a position that repeats one reached after
 //! the root scores as a draw at once, since either side could repeat it
 //! again, while a position from the game before the root needs its third
-//! occurrence. These rules, the fifty-move rule (checkmate takes
-//! precedence) and insufficient material apply everywhere, quiescence
+//! occurrence. A side that can bring such a draw about with its next move
+//! has at least a draw, and the search sees that before it searches the
+//! node: see [`can_repeat`]. These rules, the fifty-move rule (checkmate
+//! takes precedence) and insufficient material apply everywhere, quiescence
 //! search included: its evasions of check can repeat positions too.
 //!
 //! Quiet moves late in the order are searched less deep at first, and at
@@ -79,8 +81,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
-use ferrook_core::threats;
 use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, Position};
+use ferrook_core::{cycles, threats};
 
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatSums};
@@ -635,6 +637,17 @@ impl<'a> Search<'a> {
         // How many moves of the line that led here were extended by two plies.
         let doubles = ply.checked_sub(1).map_or(0, |parent| self.doubles[parent]);
         self.doubles[ply] = doubles;
+        // What the node's score cannot fall below, where that is known. If the
+        // side to move can repeat a position with its next move, it gets at
+        // least a draw.
+        let mut floor = None;
+        if !root && excluded.is_none() && alpha < DRAW && self.can_repeat(position) {
+            if beta <= DRAW {
+                return DRAW;
+            }
+            alpha = DRAW;
+            floor = Some(DRAW);
+        }
         // A search of only some of the root's moves does not tell what the
         // position is worth: it has a table entry of its own, and corrects no
         // evaluation.
@@ -664,7 +677,6 @@ impl<'a> Search<'a> {
         // and a loss an upper one, since a mate may be nearer. A bound that
         // does not cut off still holds: a win becomes the floor of the
         // node's result, a loss its ceiling.
-        let mut tablebase_floor = None;
         let mut tablebase_ceiling = None;
         if !root
             && !self.root_in_tablebases
@@ -700,7 +712,7 @@ impl<'a> Search<'a> {
             }
             match bound {
                 Bound::Lower => {
-                    tablebase_floor = Some(score);
+                    floor = Some(score);
                     alpha = alpha.max(score);
                 }
                 Bound::Upper => tablebase_ceiling = Some(score),
@@ -1010,7 +1022,7 @@ impl<'a> Search<'a> {
         let mut quiets_tried = MoveList::new();
         let mut captures_tried = MoveList::new();
         let original_alpha = alpha;
-        let mut best_score = tablebase_floor.unwrap_or(-INFINITY);
+        let mut best_score = floor.unwrap_or(-INFINITY);
         let mut best_move = None;
         for i in 0..count {
             let (mv, order) = picker.pick(position, i);
@@ -1324,6 +1336,15 @@ impl<'a> Search<'a> {
         }
         let in_check = position.in_check();
         let fifty_moves = position.halfmove_clock() >= 100;
+        // As in the main search, a repetition within reach is worth a draw.
+        let mut best_score = -INFINITY;
+        if alpha < DRAW && !fifty_moves && self.can_repeat(position) {
+            if beta <= DRAW {
+                return DRAW;
+            }
+            alpha = DRAW;
+            best_score = DRAW;
+        }
         let key = position.key();
         let hit = self.table.probe(key, ply);
         if let Some(hit) = hit
@@ -1334,7 +1355,6 @@ impl<'a> Search<'a> {
             return hit.score;
         }
         let original_alpha = alpha;
-        let mut best_score = -INFINITY;
         let mut network_eval = None;
         if !in_check {
             if fifty_moves {
@@ -1369,7 +1389,7 @@ impl<'a> Search<'a> {
                 return stand_pat;
             }
             alpha = alpha.max(stand_pat);
-            best_score = stand_pat;
+            best_score = best_score.max(stand_pat);
         }
         // In check every evasion; otherwise only the captures and the pushes
         // to a queen, generated alone, and whether there is any other move
@@ -1679,6 +1699,12 @@ impl<'a> Search<'a> {
         )
     }
 
+    /// Whether the side to move can draw by repetition with its next move; see
+    /// [`can_repeat`].
+    fn can_repeat(&self, position: &Position) -> bool {
+        can_repeat(position, &self.keys, self.root_index, self.null_barrier)
+    }
+
     /// Checks the stop flag, the node limit and, every 1,024 nodes, the
     /// clock. The clock cannot stop the first iteration, so that there is
     /// always a searched move to play.
@@ -1824,6 +1850,23 @@ fn is_repetition(keys: &[u64], root: usize, barrier: usize, halfmove_clock: u16)
         }
     }
     false
+}
+
+/// Whether some move in `position`, the last of the line with the given keys,
+/// draws by repetition, by the rules of [`is_repetition`].
+fn can_repeat(position: &Position, keys: &[u64], root: usize, barrier: usize) -> bool {
+    let last = keys.len() - 1;
+    let reach = usize::from(position.halfmove_clock()).min(last - barrier);
+    cycles::can_repeat(position, keys, reach, |index| {
+        // Once is enough for a position after the root; an earlier one must
+        // have occurred before.
+        index > root
+            || (last - reach..index)
+                .rev()
+                .skip(1)
+                .step_by(2)
+                .any(|earlier| keys[earlier] == keys[index])
+    })
 }
 
 /// A score as UCI writes it: `cp` in centipawns, or `mate` in moves,
@@ -2246,6 +2289,60 @@ mod tests {
             .run(&position);
             assert!(outcome.best_move.is_some(), "{fen}");
         }
+    }
+
+    #[test]
+    fn a_repetition_one_move_away_is_one_the_next_move_makes() {
+        // Random games of a few pieces, with random roots and null moves
+        // behind them: `can_repeat` must say just what trying every move
+        // does.
+        let mut rng = ferrook_core::rng::SplitMix64::new(22);
+        let games = if cfg!(debug_assertions) { 40 } else { 2_000 };
+        let mut seen = [0; 2];
+        for fen in [
+            "4k3/8/8/8/8/8/8/4K2R w K - 0 1",
+            "3qk3/8/8/8/8/8/8/3QK3 w - - 0 1",
+            "1n2kb2/7p/8/8/8/8/P7/1N2KB2 w - - 0 1",
+        ] {
+            for _ in 0..games {
+                let mut position = Position::from_fen(fen).unwrap();
+                let mut keys = vec![position.key()];
+                for _ in 0..40 {
+                    let moves = position.legal_moves();
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let root = rng.below(keys.len() as u64) as usize;
+                    let barrier = rng.below(root as u64 + 1) as usize;
+                    let expected = moves.iter().any(|&mv| {
+                        let mut child = position.clone();
+                        child.play(mv);
+                        keys.push(child.key());
+                        let repeats = is_repetition(&keys, root, barrier, child.halfmove_clock());
+                        keys.pop();
+                        repeats
+                    });
+                    assert_eq!(
+                        can_repeat(&position, &keys, root, barrier),
+                        expected,
+                        "in {} with root {root} and barrier {barrier}",
+                        position.to_fen()
+                    );
+                    seen[usize::from(expected)] += 1;
+                    let back = moves.iter().copied().find(|&mv| {
+                        let mut child = position.clone();
+                        child.play(mv);
+                        keys.contains(&child.key())
+                    });
+                    position.play(match back {
+                        Some(mv) if rng.below(3) == 0 => mv,
+                        _ => moves[rng.below(moves.len() as u64) as usize],
+                    });
+                    keys.push(position.key());
+                }
+            }
+        }
+        assert!(seen[0] > 100 && seen[1] > 100, "{seen:?}");
     }
 
     #[test]

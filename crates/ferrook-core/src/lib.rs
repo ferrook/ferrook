@@ -28,6 +28,7 @@
 
 pub mod attacks;
 mod bitboard;
+pub mod cycles;
 mod fen;
 pub mod hq;
 mod list;
