@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use ferrook_core::Move;
 
 use crate::memory::Pages;
-use crate::search::{MATE_BOUND, MAX_PLY};
+use crate::search::{MATE, MATE_BOUND, MAX_PLY};
 use crate::tune;
 
 /// What a stored score says about the true value.
@@ -120,6 +120,12 @@ pub struct Hit {
 }
 
 impl Hit {
+    /// Whether a search has given the entry a score, or it holds only the
+    /// network's evaluation ([`TranspositionTable::store_eval`]).
+    pub fn has_score(&self) -> bool {
+        self.score <= MATE
+    }
+
     /// Whether the score settles a search with the window from `alpha` to
     /// `beta`: it fails high or low there. An exact score inside the window
     /// does not count: it would put the node on the principal variation, and
@@ -217,6 +223,22 @@ impl TranspositionTable {
         })
     }
 
+    /// Stores the network's evaluation of the position with `key`, of which
+    /// the table holds nothing, before anything is known about its score: as
+    /// an upper bound above every score, which no window fails on and no
+    /// evaluation is refined by (see [`Hit::has_score`]).
+    pub fn store_eval(&self, key: u64, eval: i32, was_pv: bool) {
+        let found = Hit {
+            best_move: None,
+            score: i32::from(i16::MAX),
+            depth: 0,
+            bound: Bound::Upper,
+            eval: Some(eval),
+            was_pv,
+        };
+        self.store(key, 0, found);
+    }
+
     /// Stores what a search `ply` plies from the root found for the position
     /// with `key`.
     pub fn store(&self, key: u64, ply: usize, found: Hit) {
@@ -304,7 +326,6 @@ const _: () = assert!(MAX_PLY < 256);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::MATE;
     use ferrook_core::Position;
 
     fn found(best_move: Option<Move>, score: i32, depth: u8, bound: Bound) -> Hit {
@@ -338,6 +359,39 @@ mod tests {
         assert!(table.probe(position.key() ^ 1, 0).is_none());
         table.clear();
         assert!(table.probe(position.key(), 0).is_none());
+    }
+
+    #[test]
+    fn a_stored_evaluation_says_nothing_about_the_score() {
+        let table = TranspositionTable::new(1);
+        table.new_search();
+        table.store_eval(7, -35, true);
+        for ply in [0, MAX_PLY - 1] {
+            let hit = table.probe(7, ply).unwrap();
+            assert_eq!((hit.eval, hit.best_move), (Some(-35), None));
+            assert!(hit.was_pv && !hit.has_score());
+            for alpha in [-MATE - 1, -36, 0, MATE] {
+                assert!(!hit.fails(alpha, alpha + 1), "{alpha}");
+            }
+            for eval in [-31_000, -35, 0, 31_000] {
+                assert_eq!(hit.refine(eval), eval);
+            }
+        }
+        // Any search of the position takes its place, a quiescence search
+        // too; a result of another position in this search does not make way.
+        table.store(7, 0, found(None, 12, 0, Bound::Lower));
+        let hit = table.probe(7, 0).unwrap();
+        assert!(hit.has_score() && hit.fails(11, 12));
+        table.store(8, 0, found(None, 50, 1, Bound::Exact));
+        let same_slot =
+            (0..).find(|key| std::ptr::eq(table.slot(*key), table.slot(8)) && *key != 8);
+        table.store_eval(same_slot.unwrap(), 3, false);
+        assert_eq!(table.probe(8, 0).unwrap().score, 50);
+        // Every score a search can store counts as one.
+        for score in [-MATE, -1, 0, MATE] {
+            table.store(9, 0, found(None, score, 3, Bound::Exact));
+            assert!(table.probe(9, 0).unwrap().has_score(), "{score}");
+        }
     }
 
     #[test]

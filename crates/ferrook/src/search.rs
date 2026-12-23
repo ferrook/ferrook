@@ -787,6 +787,14 @@ impl<'a> Search<'a> {
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
         let network_eval = (!in_check).then(|| self.network_eval(position, ply, hit));
+        // The network's evaluation goes into the table at once, as the pruning
+        // below returns from many nodes without a result to store.
+        if hit.is_none()
+            && excluded.is_none()
+            && let Some(eval) = network_eval
+        {
+            self.table.store_eval(key, eval, was_pv);
+        }
         let correction = if in_check {
             0
         } else {
@@ -1447,7 +1455,7 @@ impl<'a> Search<'a> {
                 stand_pat = hit.score;
             }
             if stand_pat >= beta {
-                if hit.is_none() {
+                if hit.is_none_or(|hit| !hit.has_score()) {
                     let found = Hit {
                         best_move: None,
                         score: stand_pat,
