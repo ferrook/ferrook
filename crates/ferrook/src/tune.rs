@@ -88,6 +88,8 @@ tunables! {
     lmr_window = "LmrWindow": 1024 in 0..=3072;
     /// The same for a move that gives check.
     lmr_gives_check = "LmrGivesCheck": 1024 in 0..=3072;
+    /// The same for one that answers a check.
+    lmr_in_check = "LmrInCheck": 1024 in 0..=3072;
     /// The same for a capture that does not lose material.
     lmr_good_capture = "LmrGoodCapture": 1024 in 0..=3072;
     /// The history score that changes a late capture's reduction by one ply.
@@ -101,6 +103,12 @@ tunables! {
     /// How much less a late move is reduced per centipawn of the evaluation's
     /// correction, in 1/1024 ply.
     lmr_correction = "LmrCorrection": 16 in 0..=64;
+    /// How much more a late move is reduced off the principal variation where
+    /// the static evaluation lies ten pawns below alpha, in 1/1024 ply.
+    lmr_far = "LmrFar": 1024 in 0..=3072;
+    /// How much more a late quiet move is reduced where it lies about a pawn
+    /// below alpha, and how much less where it lies as far above.
+    lmr_near = "LmrNear": 512 in 0..=3072;
     /// A late move that beats the best score by less than this is searched
     /// again one ply shallower, in centipawns.
     lmr_shallower_margin = "LmrShallowerMargin": 8 in 0..=40;
@@ -119,7 +127,7 @@ tunables! {
     lmp_base = "LmpBase": 5 in 0..=12;
     /// A quiet move may lose this many centipawns per ply of depth by static
     /// exchange evaluation before SEE pruning skips it.
-    see_quiet_margin = "SeeQuietMargin": 51 in 10..=150;
+    see_quiet_margin = "SeeQuietMargin": 76 in 10..=200;
     /// A capture may lose this many centipawns per ply of depth squared by
     /// static exchange evaluation before SEE pruning skips it.
     see_capture_margin = "SeeCaptureMargin": 22 in 5..=100;

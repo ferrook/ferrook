@@ -682,8 +682,13 @@ impl<'a> Search<'a> {
             && i32::from(hit.depth) >= depth
         {
             // An exact score inside the window does not cut off, so that the
-            // principal variation stays whole.
-            if hit.fails(alpha, beta) {
+            // principal variation stays whole. Nor, off it, does a fail-high
+            // where none is expected: the reductions that led here went by
+            // that expectation, so a search is worth more than the entry.
+            // (The second clean-room report of M7 found this in Hobbes and
+            // Berserk.)
+            let unexpected = beta - alpha == 1 && !cut_node && hit.score >= beta;
+            if hit.fails(alpha, beta) && !unexpected {
                 return hit.score;
             }
         }
@@ -1050,15 +1055,17 @@ impl<'a> Search<'a> {
             let extension = if Some(mv) == table_move { extension } else { 0 };
             let mut new_depth = depth - 1 + extension;
             self.doubles[ply] = doubles + i32::from(extension == 2);
-            // The reduction a late move gets, in 1/1024 ply, but for
-            // what a check it gives takes off: less on the principal
-            // variation, and there less still the more of the root's window
-            // is left, more when the side to move is not improving and at
-            // an expected cut node, less the more the evaluation has had to
-            // be corrected, as it says less there, and less or more as a
-            // move's history is good or bad, a quiet one's being its ordering
-            // score, and less for a capture that does not lose material.
-            // Rounded only once summed, small parts of it count together.
+            // The reduction a late move gets, in 1/1024 ply, but for what a
+            // check it gives takes off: less on the principal variation, and
+            // there less still the more of the root's window is left; less in
+            // check, where every move answers the same threat; more when the
+            // side to move is not improving and at an expected cut node; less
+            // the more the evaluation has had to be corrected, as it says
+            // less there; more the further it lies below alpha (see
+            // [`reduction_by_eval`]); less or more as a move's history is
+            // good or bad, a quiet one's being its ordering score; and less
+            // for a capture that does not lose material. Rounded only once
+            // summed, small parts of it count together.
             let on_pv = if pv_node {
                 tune::lmr_pv() + tune::lmr_window() * (beta - alpha) / self.root_width
             } else {
@@ -1067,7 +1074,11 @@ impl<'a> Search<'a> {
             let reduction = late_move_reduction(depth, i) - on_pv
                 + tune::lmr_not_improving() * i32::from(!improving)
                 + tune::lmr_cut_node() * i32::from(cut_node)
+                - tune::lmr_in_check() * i32::from(in_check)
                 - tune::lmr_correction() * correction.abs()
+                + eval_here.map_or(0, |eval| {
+                    reduction_by_eval(alpha - eval, pv_node, is_quiet(mv))
+                })
                 - if is_quiet(mv) {
                     order * 1024 / tune::lmr_history_divisor()
                 } else {
@@ -1153,10 +1164,9 @@ impl<'a> Search<'a> {
             let mut score = if i == 0 {
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
-                // Late-move reductions, out of check: less for a move that
-                // gives check, and half as much for a capture as for a quiet
-                // move.
-                let reduction = if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX && !in_check {
+                // Late-move reductions: less for a move that gives check, and
+                // half as much for a capture as for a quiet move.
+                let reduction = if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX {
                     let reduction =
                         reduction - tune::lmr_gives_check() * i32::from(child.in_check());
                     let reduction = if is_quiet(mv) {
@@ -1931,6 +1941,25 @@ fn late_move_reduction(depth: i32, index: usize) -> i32 {
     tune::lmr_base() + ((depth * number * 100 / tune::lmr_divisor()) >> 10)
 }
 
+/// How much more a late move is reduced, in 1/1024 ply, where the static
+/// evaluation lies `gap` centipawns below alpha: off the principal variation,
+/// the more the wider the gap, up to ten pawns, as no move is then likely to
+/// close it; and for a quiet move, more for a gap and less for a lead of up to
+/// about a pawn, as near alpha the evaluation says most about the outcome.
+fn reduction_by_eval(gap: Score, pv_node: bool, quiet: bool) -> Score {
+    let far = if pv_node {
+        0
+    } else {
+        tune::lmr_far() * gap.clamp(0, 1024) / 1024
+    };
+    let near = if quiet {
+        tune::lmr_near() * gap.clamp(-128, 128) / 128
+    } else {
+        0
+    };
+    far + near
+}
+
 /// The greatest depth at which history pruning applies, for the depth a move
 /// would be searched to, plus one.
 const HISTORY_PRUNING_MAX_DEPTH: i32 = 4;
@@ -2045,7 +2074,7 @@ fn minor_index(position: &Position) -> usize {
 }
 
 /// The least depth at which ProbCut is tried.
-const PROBCUT_MIN_DEPTH: i32 = 5;
+const PROBCUT_MIN_DEPTH: i32 = 4;
 /// How many plies shallower than a normal child ProbCut's confirming search
 /// is.
 const PROBCUT_REDUCTION: i32 = 3;
