@@ -88,7 +88,7 @@ use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatList, ThreatSums};
 use crate::see;
 use crate::tablebase;
-use crate::time::{self, Budget, Limits};
+use crate::time::{self, Budget, Limits, Signs};
 use crate::tt::{Bound, Hit, TranspositionTable};
 use crate::tune;
 
@@ -141,6 +141,8 @@ pub struct Search<'a> {
     /// on the search path, or 0: positions before it cannot repeat.
     null_barrier: usize,
     root_moves: Vec<Move>,
+    /// How many of this thread's nodes went into each of them.
+    root_nodes: Vec<u64>,
     /// The last root move that raised alpha in the current iteration, with its
     /// score, for an iteration that is cut short.
     root_best: Option<(Move, Score)>,
@@ -363,6 +365,7 @@ impl<'a> Search<'a> {
             keys,
             root_index: history.len(),
             null_barrier: 0,
+            root_nodes: vec![0; root_moves.len()],
             root_moves,
             root_best: None,
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
@@ -508,7 +511,12 @@ impl<'a> Search<'a> {
                 stable = 0;
             }
             if depth >= time::TIME_SCALE_MIN_DEPTH {
-                scale = time::time_scale(stable, drop);
+                scale = time::time_scale(Signs {
+                    stable,
+                    drop,
+                    doubt: self.evals[0].map(|eval| score - eval),
+                    effort: self.effort(self.pv[0][0]),
+                });
             }
             self.completed_depth = depth;
             outcome = Outcome {
@@ -553,6 +561,16 @@ impl<'a> Search<'a> {
             println!("info nodes {nodes} nps {nps} time {millis}");
         }
         outcome
+    }
+
+    /// The share of this thread's nodes that went into the root move `best`.
+    fn effort(&self, best: Move) -> f64 {
+        let nodes = self
+            .root_moves
+            .iter()
+            .position(|&mv| mv == best)
+            .map_or(0, |index| self.root_nodes[index]);
+        nodes as f64 / self.root_nodes.iter().sum::<u64>().max(1) as f64
     }
 
     /// Searches the root to `depth` in a window around `guess`, the previous
@@ -1125,6 +1143,7 @@ impl<'a> Search<'a> {
             self.quiet_played[ply] =
                 is_quiet(mv).then(|| quiet_index(position.side_to_move(), attacked.by_any, mv));
             self.keys.push(child.key());
+            let nodes_before = self.nodes;
             // Principal variation search: after the first move, a move only
             // has to be shown no better than alpha, which a null window
             // proves more cheaply. One that beats alpha at a node of the
@@ -1188,6 +1207,9 @@ impl<'a> Search<'a> {
                 score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, false);
             }
             self.keys.pop();
+            if root && let Some(index) = self.root_moves.iter().position(|&m| m == mv) {
+                self.root_nodes[index] += self.nodes - nodes_before;
+            }
             if self.aborted {
                 return 0;
             }

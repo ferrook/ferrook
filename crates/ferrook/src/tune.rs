@@ -157,6 +157,35 @@ tunables! {
     se_double_margin = "SeDoubleMargin": 20 in 0..=100;
     /// How far above beta ProbCut's raised beta lies, in centipawns.
     probcut_margin = "ProbcutMargin": 206 in 50..=500;
+    /// How many moves the clock is planned to last, if the GUI does not say.
+    time_horizon = "TimeHorizon": 24 in 12..=60;
+    /// The hard limit, in hundredths of the soft one.
+    time_hard = "TimeHard": 400 in 150..=800;
+    /// An iteration starts only if it should end within this many hundredths
+    /// of the scaled soft limit.
+    time_most = "TimeMost": 300 in 100..=600;
+    /// How much of the soft limit a best move that has just changed gets, in
+    /// hundredths.
+    time_changed = "TimeChanged": 150 in 80..=300;
+    /// The same for one kept once.
+    time_kept_once = "TimeKeptOnce": 120 in 60..=250;
+    /// The same for one kept twice.
+    time_kept_twice = "TimeKeptTwice": 100 in 50..=200;
+    /// The same for one kept three times.
+    time_kept_thrice = "TimeKeptThrice": 85 in 40..=180;
+    /// The same for one kept longer.
+    time_settled = "TimeSettled": 70 in 30..=150;
+    /// How much each centipawn that the score fell adds to the time, in
+    /// 1/15,000.
+    time_drop = "TimeDrop": 100 in 0..=400;
+    /// How strongly the best move's share of the nodes changes the time, in
+    /// hundredths.
+    time_effort = "TimeEffort": 150 in 0..=400;
+    /// The share at which it does not, in hundredths.
+    time_usual_effort = "TimeUsualEffort": 70 in 30..=100;
+    /// How much a score two pawns away from the root's evaluation adds to the
+    /// time against one that agrees with it, in hundredths.
+    time_doubt = "TimeDoubt": 25 in 0..=150;
 }
 
 /// Sets the parameter whose UCI name is `name` (any case) to `value`, kept
@@ -188,6 +217,6 @@ mod tests {
             assert_eq!(VALUES[index].load(Ordering::Relaxed), default, "{name}");
         }
         assert_eq!(table_keep(), OPTIONS[0].1);
-        assert_eq!(probcut_margin(), OPTIONS[OPTIONS.len() - 1].1);
+        assert_eq!(time_doubt(), OPTIONS[OPTIONS.len() - 1].1);
     }
 }
