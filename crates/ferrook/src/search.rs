@@ -48,9 +48,10 @@
 //!
 //! The static evaluation that pruning uses, and that the quiescence search
 //! stands pat on, is corrected by the average error the search has found in
-//! it for the same side to move and pawn structure, and for the same
-//! arrangement of each side's other pieces (CPW, "Static Evaluation
-//! Correction History").
+//! it for the same side to move and pawn structure, for the same arrangement
+//! of each side's other pieces and of both sides' knights and bishops, and
+//! after the same last two moves (CPW, "Static Evaluation Correction
+//! History").
 //!
 //! The histories, quiet, continuation and correction, carry over from one
 //! search to the next in the same game, those of moves losing a quarter of
@@ -206,11 +207,17 @@ pub struct Histories {
     continuation: Box<[i16]>,
     /// Per side to move and pawn structure, the static evaluation's
     /// average error as the search has found it, in 1/256 centipawn: see
-    /// [`Search::corrected`].
+    /// [`Search::correction`].
     correction: Box<[[Score; CORRECTION_SIZE]]>,
     /// The same per owner, side to move and arrangement of that owner's
     /// pieces other than pawns: see [`nonpawn_index`].
     nonpawn_correction: Box<[[[Score; CORRECTION_SIZE]; 2]]>,
+    /// The same per side to move and arrangement of both sides' knights,
+    /// bishops and kings: see [`minor_index`].
+    minor_correction: Box<[[Score; CORRECTION_SIZE]]>,
+    /// The same per last two moves, each by its piece and destination: see
+    /// [`Search::move_correction_index`].
+    move_correction: Box<[i16]>,
 }
 
 impl Histories {
@@ -221,6 +228,8 @@ impl Histories {
             continuation: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
             correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
             nonpawn_correction: vec![[[0; CORRECTION_SIZE]; 2]; 2].into_boxed_slice(),
+            minor_correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
+            move_correction: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
         }
     }
 
@@ -254,6 +263,12 @@ impl Histories {
                 .flatten()
                 .flatten()
                 .all(|&score| score == 0)
+            && self
+                .minor_correction
+                .iter()
+                .flatten()
+                .all(|&score| score == 0)
+            && self.move_correction.iter().all(|&score| score == 0)
     }
 }
 
@@ -713,7 +728,12 @@ impl<'a> Search<'a> {
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
         let network_eval = (!in_check).then(|| self.network_eval(position, ply, hit));
-        let eval_here = network_eval.map(|eval| self.corrected(eval, position));
+        let correction = if in_check {
+            0
+        } else {
+            self.correction(position, ply)
+        };
+        let eval_here = network_eval.map(|eval| corrected(eval, correction));
         if excluded.is_none() {
             self.evals[ply] = eval_here;
         }
@@ -975,12 +995,14 @@ impl<'a> Search<'a> {
             // The reduction a late quiet move gets, in 1/1024 ply, but for
             // what a check it gives takes off: less on the principal
             // variation, more when the side to move is not improving and at
-            // an expected cut node, and less or more as the move's history,
-            // its ordering score, is good or bad. Rounded only once summed,
-            // small parts of it count together.
+            // an expected cut node, less the more the evaluation has had to
+            // be corrected, as it says less there, and less or more as the
+            // move's history, its ordering score, is good or bad. Rounded
+            // only once summed, small parts of it count together.
             let reduction = late_move_reduction(depth, i) - tune::lmr_pv() * i32::from(pv_node)
                 + tune::lmr_not_improving() * i32::from(!improving)
                 + tune::lmr_cut_node() * i32::from(cut_node)
+                - tune::lmr_correction() * correction.abs()
                 - order * 1024 / tune::lmr_history_divisor();
             // The depth a quiet move is then searched to, plus one.
             let quiet_depth = (depth - (reduction >> 10)).clamp(1, depth);
@@ -1187,7 +1209,7 @@ impl<'a> Search<'a> {
                 Bound::Upper => best_score < eval,
             }
         {
-            self.update_correction(position, best_score - eval, depth);
+            self.update_correction(position, ply, best_score - eval, depth);
         }
         let found = Hit {
             best_move,
@@ -1247,7 +1269,7 @@ impl<'a> Search<'a> {
             }
             let eval = self.network_eval(position, ply, hit);
             network_eval = Some(eval);
-            let mut stand_pat = self.corrected(eval, position);
+            let mut stand_pat = corrected(eval, self.correction(position, ply));
             // A search's score tells more than the evaluation where its bound
             // puts the true value beyond it.
             if let Some(hit) = hit
@@ -1309,6 +1331,7 @@ impl<'a> Search<'a> {
             child.play(mv);
             self.table.prefetch(child.key());
             self.record_change(ply + 1, Change::of(position, mv));
+            self.played[ply] = Some(piece_and_destination(position, mv));
             self.keys.push(child.key());
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
             self.keys.pop();
@@ -1352,30 +1375,43 @@ impl<'a> Search<'a> {
             .unwrap_or_else(|| self.evaluate(position, ply))
     }
 
-    /// The network's evaluation `eval` of `position` plus the correction
-    /// learnt for its side to move, its pawn structure and each side's other
-    /// pieces (CPW, "Static Evaluation Correction History"; keys for the
-    /// pieces other than pawns, one per colour, as the M4 clean-room report
-    /// found them in Weiss, Stockfish, Reckless and Viridithas).
-    fn corrected(&self, eval: Score, position: &Position) -> Score {
-        (eval + self.correction(position)).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
-    }
-
-    /// The correction learnt for `position`, in centipawns: the average of
-    /// the three tables' entries for its side to move, its pawn structure
-    /// and each side's pieces other than pawns. Each table learns the whole
-    /// error, so the average, not the sum, corrects it.
-    fn correction(&self, position: &Position) -> Score {
+    /// The correction learnt for `position` at `ply`, in centipawns: the
+    /// weighted sum of what the tables hold for its side to move and its pawn
+    /// structure, each side's other pieces, both sides' knights and bishops,
+    /// and the last two moves (CPW, "Static Evaluation Correction History";
+    /// the M4 clean-room report found keys for the pieces other than pawns,
+    /// one per colour, and for the last moves in Weiss, Stockfish, Reckless
+    /// and Viridithas, and for the minor pieces in Weiss, Stockfish and
+    /// Viridithas). Each table learns from the error left after the
+    /// correction, so together they settle where it is right, whatever their
+    /// weights.
+    fn correction(&self, position: &Position, ply: usize) -> Score {
         let side = position.side_to_move().index();
-        let pawns = self.histories.correction[side][pawn_index(position)];
+        let histories = &*self.histories;
+        let pawns = histories.correction[side][pawn_index(position)];
         let pieces: Score = Color::ALL
             .iter()
             .map(|&owner| {
-                self.histories.nonpawn_correction[owner.index()][side]
-                    [nonpawn_index(position, owner)]
+                histories.nonpawn_correction[owner.index()][side][nonpawn_index(position, owner)]
             })
             .sum();
-        (pawns + pieces) / (3 * CORRECTION_GRAIN)
+        let minor = histories.minor_correction[side][minor_index(position)];
+        let moves = self
+            .move_correction_index(ply)
+            .map_or(0, |index| Score::from(histories.move_correction[index]));
+        let sum = tune::correction_pawns() * pawns
+            + tune::correction_pieces() * pieces
+            + tune::correction_minor() * minor
+            + tune::correction_moves() * moves;
+        sum / (64 * CORRECTION_GRAIN)
+    }
+
+    /// The place in the correction history of the last two moves before
+    /// `ply`, if both were moves and not passes.
+    fn move_correction_index(&self, ply: usize) -> Option<usize> {
+        let earlier = |back: usize| ply.checked_sub(back).and_then(|ply| self.played[ply]);
+        let (piece, to) = earlier(1)?;
+        Some(continuation_index(earlier(2)?, piece, to))
     }
 
     /// The network's evaluation of `position`, the position at `ply` of the
@@ -1452,21 +1488,32 @@ impl<'a> Search<'a> {
         self.computed[ply] = false;
     }
 
-    /// Moves the corrections for `position`'s side to move, pawn structure and
-    /// each side's other pieces towards the error a search to `depth` found in
-    /// its corrected static evaluation: `error` is the search's score minus
-    /// that evaluation. Each entry becomes a moving average of the static
-    /// evaluation's error, in which deeper searches weigh more.
-    fn update_correction(&mut self, position: &Position, error: Score, depth: i32) {
+    /// Moves the corrections for `position` at `ply` towards the error that a
+    /// search to `depth` found in its corrected static evaluation: `error` is
+    /// the search's score minus that evaluation. Each table's entry becomes a
+    /// moving average of the static evaluation's error, in which deeper
+    /// searches weigh more.
+    fn update_correction(&mut self, position: &Position, ply: usize, error: Score, depth: i32) {
         let side = position.side_to_move().index();
         let weight = (depth + 1).min(tune::correction_weight_max());
         let step = error.clamp(-CORRECTION_ERROR_LIMIT, CORRECTION_ERROR_LIMIT) * weight;
-        let entry = &mut self.histories.correction[side][pawn_index(position)];
-        *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
-        for owner in Color::ALL {
-            let entry = &mut self.histories.nonpawn_correction[owner.index()][side]
-                [nonpawn_index(position, owner)];
+        let moves = self.move_correction_index(ply);
+        let histories = &mut *self.histories;
+        let [white, black] = &mut *histories.nonpawn_correction else {
+            unreachable!("a table per colour");
+        };
+        for entry in [
+            &mut histories.correction[side][pawn_index(position)],
+            &mut white[side][nonpawn_index(position, Color::White)],
+            &mut black[side][nonpawn_index(position, Color::Black)],
+            &mut histories.minor_correction[side][minor_index(position)],
+        ] {
             *entry = (*entry + step).clamp(-CORRECTION_LIMIT, CORRECTION_LIMIT);
+        }
+        if let Some(index) = moves {
+            let entry = &mut histories.move_correction[index];
+            let limit = Score::from(i16::MAX);
+            *entry = (Score::from(*entry) + step).clamp(-limit, limit) as i16;
         }
     }
 
@@ -1796,6 +1843,12 @@ const CORRECTION_ERROR_LIMIT: Score = 256;
 const CORRECTION_LIMIT: Score = 128 * CORRECTION_GRAIN;
 const _: () = assert!(CORRECTION_SIZE.is_power_of_two());
 
+/// The network's evaluation `eval` plus the `correction` learnt for its
+/// position (see [`Search::correction`]), short of a mate.
+fn corrected(eval: Score, correction: Score) -> Score {
+    (eval + correction).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+}
+
 /// The slot of `position`'s pawn structure in the correction history: the
 /// top bits of a multiplicative hash of both sides' pawns.
 fn pawn_index(position: &Position) -> usize {
@@ -1821,6 +1874,26 @@ fn nonpawn_index(position: &Position, owner: Color) -> usize {
     let hash = KINDS.iter().fold(0u64, |hash, &(kind, multiplier)| {
         hash.wrapping_add(position.pieces(owner, kind).0.wrapping_mul(multiplier))
     });
+    (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
+}
+
+/// The slot of both sides' knights and bishops, kings included, in their
+/// correction history: the top bits of a multiplicative hash of their
+/// bitboards.
+fn minor_index(position: &Position) -> usize {
+    const PIECES: [(Color, PieceKind, u64); 6] = [
+        (Color::White, PieceKind::Knight, 0x9E37_79B9_7F4A_7C15),
+        (Color::White, PieceKind::Bishop, 0xBF58_476D_1CE4_E5B9),
+        (Color::White, PieceKind::King, 0x94D0_49BB_1331_11EB),
+        (Color::Black, PieceKind::Knight, 0xD6E8_FEB8_6659_FD93),
+        (Color::Black, PieceKind::Bishop, 0xA076_1D64_78BD_642F),
+        (Color::Black, PieceKind::King, 0xE703_7ED1_A0B4_28DB),
+    ];
+    let hash = PIECES
+        .iter()
+        .fold(0u64, |hash, &(color, kind, multiplier)| {
+            hash.wrapping_add(position.pieces(color, kind).0.wrapping_mul(multiplier))
+        });
     (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
 }
 
@@ -2385,7 +2458,7 @@ mod tests {
 
     fn corrected_eval(search: &mut Search, position: &Position) -> Score {
         let eval = search.evaluate(position, 0);
-        search.corrected(eval, position)
+        corrected(eval, search.correction(position, 0))
     }
 
     #[test]
@@ -2411,25 +2484,29 @@ mod tests {
         // its evaluation move the correction there.
         for _ in 0..200 {
             let eval = corrected_eval(&mut search, &start);
-            search.update_correction(&start, raw + 50 - eval, 15);
+            search.update_correction(&start, 0, raw + 50 - eval, 15);
         }
         assert_eq!(corrected_eval(&mut search, &start), raw + 50);
-        // Other pieces with the same pawns share the pawn table's third of
-        // it (12,800 / 768 is 16 with the remainder dropped); the other side
-        // to move has its own.
+        // Knights moved out, with the same pawns, share what the pawn table
+        // learnt, a quarter of it; the other side to move has its own.
         let knights_out =
             Position::from_fen("r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
                 .unwrap();
-        assert_eq!(search.correction(&knights_out), 16);
+        assert_eq!(search.correction(&knights_out, 0), 12);
         let black =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
-        assert_eq!(search.correction(&black), 0);
-        // Corrections stop at 128 centipawns.
+        assert_eq!(search.correction(&black, 0), 0);
+        // Each table's entry stops at 128 centipawns.
         for _ in 0..200 {
             let eval = corrected_eval(&mut search, &start);
-            search.update_correction(&start, raw + 1_000 - eval, 15);
+            search.update_correction(&start, 0, raw + 1_000 - eval, 15);
         }
-        assert_eq!(corrected_eval(&mut search, &start), raw + 128);
+        let weights =
+            tune::correction_pawns() + 2 * tune::correction_pieces() + tune::correction_minor();
+        assert_eq!(
+            corrected_eval(&mut search, &start),
+            raw + 128 * weights / 64
+        );
     }
 
     #[test]

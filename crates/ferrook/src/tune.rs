@@ -91,6 +91,9 @@ tunables! {
     /// How much more a late move is reduced at an expected cut node, in
     /// 1/1024 ply.
     lmr_cut_node = "LmrCutNode": 1024 in 0..=3072;
+    /// How much less a late move is reduced per centipawn of the evaluation's
+    /// correction, in 1/1024 ply.
+    lmr_correction = "LmrCorrection": 16 in 0..=64;
     /// The weight of threats by lesser pieces in a quiet move's ordering
     /// score, in 1/64.
     threat_order_weight = "ThreatOrderWeight": 64 in 0..=256;
@@ -120,6 +123,14 @@ tunables! {
     /// The largest weight, in 1/256, with which a search's result moves the
     /// correction history.
     correction_weight_max = "CorrectionWeightMax": 17 in 2..=64;
+    /// The weight of each table of the correction history, in 1/64: pawns.
+    correction_pawns = "CorrectionPawns": 21 in 0..=128;
+    /// See `correction_pawns`: each side's pieces.
+    correction_pieces = "CorrectionPieces": 21 in 0..=128;
+    /// See `correction_pawns`: both sides' knights and bishops.
+    correction_minor = "CorrectionMinor": 21 in 0..=128;
+    /// See `correction_pawns`: the last two moves.
+    correction_moves = "CorrectionMoves": 21 in 0..=128;
     /// How far below the table's score, per ply of depth, the singular
     /// extension's window lies, in 1/16 centipawn.
     se_margin = "SeMargin": 16 in 0..=160;
