@@ -11,8 +11,9 @@
 //!
 //! Moves are tried in this order: the transposition table's move, then
 //! captures that do not lose material by static exchange evaluation, by most
-//! valuable victim and least valuable attacker (CPW, "MVV-LVA"), then queen
-//! promotions, then the quiet moves by how often their from and to squares
+//! valuable victim and least valuable attacker (CPW, "MVV-LVA") and by how
+//! often the same capture cut off elsewhere (CPW, "History Heuristic", section
+//! "Capture History"), then queen promotions, then the quiet moves by how often their from and to squares
 //! cut off elsewhere in the search, where the opponent attacked the same ones
 //! of the two, and how often their piece and destination did right after each
 //! of the last two moves (CPW, "History Heuristic", sections "History
@@ -53,7 +54,7 @@
 //! after the same last two moves (CPW, "Static Evaluation Correction
 //! History").
 //!
-//! The histories, quiet, continuation and correction, carry over from one
+//! The histories, quiet, capture, continuation and correction, carry over from one
 //! search to the next in the same game, those of moves losing a quarter of
 //! their weight, and start empty in a new one: see [`Histories`].
 //!
@@ -127,6 +128,8 @@ pub struct Search<'a> {
     completed_depth: u32,
     /// The depth of the iteration under way.
     root_depth: i32,
+    /// The width of the window at the root in the search under way.
+    root_width: Score,
     aborted: bool,
     /// The keys of the game's positions, root and search path included.
     keys: Vec<u64>,
@@ -205,6 +208,9 @@ pub struct Histories {
     /// right after an earlier move, by that move's piece and destination:
     /// see [`continuation_index`].
     continuation: Box<[i16]>,
+    /// How well each capture, by its piece, its destination and the piece it
+    /// takes, has done: see [`capture_index`].
+    capture: Box<[i16]>,
     /// Per side to move and pawn structure, the static evaluation's
     /// average error as the search has found it, in 1/256 centipawn: see
     /// [`Search::correction`].
@@ -226,6 +232,7 @@ impl Histories {
         Histories {
             quiet: vec![0; 2 * 4 * 64 * 64].into_boxed_slice(),
             continuation: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
+            capture: vec![0; 12 * 64 * 6].into_boxed_slice(),
             correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
             nonpawn_correction: vec![[[0; CORRECTION_SIZE]; 2]; 2].into_boxed_slice(),
             minor_correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
@@ -238,8 +245,10 @@ impl Histories {
     /// clean-room report of M7 found such ageing in Caissa and Stormphrax).
     /// What is learnt about evaluations stays.
     fn age(&mut self) {
-        for score in self.quiet.iter_mut().chain(self.continuation.iter_mut()) {
-            *score = (i32::from(*score) * 3 / 4) as i16;
+        for history in [&mut self.quiet, &mut self.continuation, &mut self.capture] {
+            for score in history.iter_mut() {
+                *score = (i32::from(*score) * 3 / 4) as i16;
+            }
         }
     }
 }
@@ -256,6 +265,7 @@ impl Histories {
     pub fn is_empty(&self) -> bool {
         self.quiet.iter().all(|&score| score == 0)
             && self.continuation.iter().all(|&score| score == 0)
+            && self.capture.iter().all(|&score| score == 0)
             && self.correction.iter().flatten().all(|&score| score == 0)
             && self
                 .nonpawn_correction
@@ -346,6 +356,7 @@ impl<'a> Search<'a> {
             seldepth: 0,
             completed_depth: 0,
             root_depth: 0,
+            root_width: 2 * INFINITY,
             aborted: false,
             keys,
             root_index: history.len(),
@@ -608,6 +619,9 @@ impl<'a> Search<'a> {
             return 0;
         }
         let root = ply == 0;
+        if root {
+            self.root_width = beta - alpha;
+        }
         if !root && (self.is_repetition(position) || is_insufficient_material(position)) {
             return DRAW;
         }
@@ -865,7 +879,15 @@ impl<'a> Search<'a> {
                 }
                 let count = captures.len();
                 let mut keys = List::new();
-                let mut picker = Picker::new(position, &mut captures, &mut keys, table_move, |_| 0);
+                let history = &self.histories.capture;
+                let mut picker = Picker::new(
+                    position,
+                    &mut captures,
+                    &mut keys,
+                    table_move,
+                    history,
+                    |_| 0,
+                );
                 for i in 0..count {
                     let (mv, _) = picker.pick(position, i);
                     let mut child = position.clone();
@@ -976,11 +998,17 @@ impl<'a> Search<'a> {
         let attacked = position.attacked(!position.side_to_move());
         let count = moves.len();
         let mut keys = List::new();
-        let mut picker = Picker::new(position, &mut moves, &mut keys, table_move, |mv| {
-            self.quiet_score(position, &attacked, mv, ply)
-        });
+        let captured = &self.histories.capture;
+        let mut picker = Picker::new(
+            position,
+            &mut moves,
+            &mut keys,
+            table_move,
+            captured,
+            |mv| self.quiet_score(position, &attacked, mv, ply),
+        );
         let mut quiets_tried = MoveList::new();
-        let mut captures_tried = 0;
+        let mut captures_tried = MoveList::new();
         let original_alpha = alpha;
         let mut best_score = tablebase_floor.unwrap_or(-INFINITY);
         let mut best_move = None;
@@ -990,20 +1018,33 @@ impl<'a> Search<'a> {
                 continue;
             }
             let extension = if Some(mv) == table_move { extension } else { 0 };
-            let new_depth = depth - 1 + extension;
+            let mut new_depth = depth - 1 + extension;
             self.doubles[ply] = doubles + i32::from(extension == 2);
-            // The reduction a late quiet move gets, in 1/1024 ply, but for
+            // The reduction a late move gets, in 1/1024 ply, but for
             // what a check it gives takes off: less on the principal
-            // variation, more when the side to move is not improving and at
+            // variation, and there less still the more of the root's window
+            // is left, more when the side to move is not improving and at
             // an expected cut node, less the more the evaluation has had to
-            // be corrected, as it says less there, and less or more as the
-            // move's history, its ordering score, is good or bad. Rounded
-            // only once summed, small parts of it count together.
-            let reduction = late_move_reduction(depth, i) - tune::lmr_pv() * i32::from(pv_node)
+            // be corrected, as it says less there, and less or more as a
+            // move's history is good or bad, a quiet one's being its ordering
+            // score, and less for a capture that does not lose material.
+            // Rounded only once summed, small parts of it count together.
+            let on_pv = if pv_node {
+                tune::lmr_pv() + tune::lmr_window() * (beta - alpha) / self.root_width
+            } else {
+                0
+            };
+            let reduction = late_move_reduction(depth, i) - on_pv
                 + tune::lmr_not_improving() * i32::from(!improving)
                 + tune::lmr_cut_node() * i32::from(cut_node)
                 - tune::lmr_correction() * correction.abs()
-                - order * 1024 / tune::lmr_history_divisor();
+                - if is_quiet(mv) {
+                    order * 1024 / tune::lmr_history_divisor()
+                } else {
+                    let history = self.histories.capture[capture_index(position, mv)];
+                    tune::lmr_good_capture() * i32::from(order > 0)
+                        + Score::from(history) * 1024 / tune::lmr_capture_divisor()
+                };
             // The depth a quiet move is then searched to, plus one.
             let quiet_depth = (depth - (reduction >> 10)).clamp(1, depth);
             // Late-move pruning: near the horizon and out of check, once
@@ -1081,16 +1122,21 @@ impl<'a> Search<'a> {
             let mut score = if i == 0 {
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
-                // Late-move reductions, for quiet moves out of check, less for
-                // one that gives check.
-                let reduction =
-                    if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX && is_quiet(mv) && !in_check {
-                        let reduction =
-                            reduction - tune::lmr_gives_check() * i32::from(child.in_check());
-                        (reduction >> 10).clamp(0, depth - 2)
+                // Late-move reductions, out of check: less for a move that
+                // gives check, and half as much for a capture as for a quiet
+                // move.
+                let reduction = if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX && !in_check {
+                    let reduction =
+                        reduction - tune::lmr_gives_check() * i32::from(child.in_check());
+                    let reduction = if is_quiet(mv) {
+                        reduction
                     } else {
-                        0
+                        reduction / 2
                     };
+                    (reduction >> 10).clamp(0, depth - 2)
+                } else {
+                    0
+                };
                 let mut score = -self.negamax(
                     &child,
                     new_depth - reduction,
@@ -1099,9 +1145,30 @@ impl<'a> Search<'a> {
                     -alpha,
                     reduction > 0 || !cut_node,
                 );
-                if reduction > 0 && score > alpha && !self.aborted {
-                    score =
-                        -self.negamax(&child, new_depth, ply + 1, -alpha - 1, -alpha, !cut_node);
+                // A move that beats alpha is searched again, but one ply less
+                // deep if it hardly beats the best score so far: with the
+                // null window if it was reduced, and below with the full one
+                // on the principal variation. (The clean-room reports found
+                // the first in Stockfish, Reckless, Viridithas and Ethereal,
+                // and the second, for a move that was not reduced, in
+                // Stockfish.)
+                if score > alpha && !self.aborted {
+                    let reduced = new_depth - reduction;
+                    if score < best_score + tune::lmr_shallower_margin()
+                        && (reduction > 0 || pv_node && new_depth > 1)
+                    {
+                        new_depth -= 1;
+                    }
+                    if reduction > 0 && new_depth > reduced {
+                        score = -self.negamax(
+                            &child,
+                            new_depth,
+                            ply + 1,
+                            -alpha - 1,
+                            -alpha,
+                            !cut_node,
+                        );
+                    }
                 }
                 score
             };
@@ -1137,7 +1204,7 @@ impl<'a> Search<'a> {
                             let surprise = eval_here.is_some_and(|eval| eval <= best_score);
                             let bonus = history_bonus(depth + i32::from(surprise));
                             if depth > 3 || !quiets_tried.is_empty() {
-                                let tried = quiets_tried.len() + captures_tried;
+                                let tried = quiets_tried.len() + captures_tried.len();
                                 let harder = bonus * (16 + tried.min(16) as Score) / 16;
                                 self.update_quiet(position, attacked.by_any, mv, ply, harder);
                             }
@@ -1145,6 +1212,12 @@ impl<'a> Search<'a> {
                             for &tried in &quiets_tried {
                                 self.update_quiet(position, attacked.by_any, tried, ply, -malus);
                             }
+                        } else if mv.is_capture() {
+                            self.update_capture(position, mv, capture_bonus(depth));
+                        }
+                        // The captures tried before it lose whatever cut off.
+                        for &tried in &captures_tried {
+                            self.update_capture(position, tried, -capture_bonus(depth));
                         }
                         break;
                     }
@@ -1152,8 +1225,8 @@ impl<'a> Search<'a> {
             }
             if is_quiet(mv) {
                 quiets_tried.push(mv);
-            } else {
-                captures_tried += usize::from(mv.is_capture());
+            } else if mv.is_capture() {
+                captures_tried.push(mv);
             }
         }
 
@@ -1316,7 +1389,8 @@ impl<'a> Search<'a> {
         let table_move = hit.and_then(|hit| hit.best_move);
         let count = moves.len();
         let mut keys = List::new();
-        let mut picker = Picker::new(position, &mut moves, &mut keys, table_move, |_| 0);
+        let history = &self.histories.capture;
+        let mut picker = Picker::new(position, &mut moves, &mut keys, table_move, history, |_| 0);
         let mut best_move = None;
         for i in 0..count {
             let (mv, order) = picker.pick(position, i);
@@ -1554,6 +1628,14 @@ impl<'a> Search<'a> {
         let index = quiet_index(position.side_to_move(), attacked, mv);
         update_history(&mut self.histories.quiet[index], bonus);
         self.update_continuations(piece_and_destination(position, mv), ply, bonus);
+    }
+
+    /// Adds `bonus` (a malus if negative) to the history of the capture `mv`.
+    fn update_capture(&mut self, position: &Position, mv: Move, bonus: Score) {
+        update_history(
+            &mut self.histories.capture[capture_index(position, mv)],
+            bonus,
+        );
     }
 
     /// Adds `bonus` to the same histories of the move that led to `ply`, if it
@@ -1929,6 +2011,21 @@ fn has_pieces(position: &Position) -> bool {
 /// The value of each kind of piece for move ordering.
 const ORDER_VALUE: [Score; 6] = [100, 300, 300, 500, 900, 10_000];
 
+/// The kind of the piece that the capture `mv` takes. Only en passant finds
+/// its destination empty, and takes a pawn.
+fn victim(position: &Position, mv: Move) -> PieceKind {
+    position
+        .piece_at(mv.to())
+        .map_or(PieceKind::Pawn, |piece| piece.kind())
+}
+
+/// The place in the capture history of the capture `mv` (CPW, "History
+/// Heuristic", section "Capture History").
+fn capture_index(position: &Position, mv: Move) -> usize {
+    let (piece, to) = piece_and_destination(position, mv);
+    (piece * 64 + to) * 6 + victim(position, mv).index()
+}
+
 /// Whether a move neither captures nor promotes.
 fn is_quiet(mv: Move) -> bool {
     !mv.is_capture() && mv.promotion().is_none()
@@ -1971,6 +2068,12 @@ fn history_bonus(depth: i32) -> Score {
     (tune::history_bonus_per_ply() * depth).min(tune::history_bonus_max())
 }
 
+/// What a capture gains by a cutoff at `depth`, and what one tried before it
+/// loses.
+fn capture_bonus(depth: i32) -> Score {
+    (tune::capture_bonus_per_ply() * depth).min(tune::capture_bonus_max())
+}
+
 /// Adds `bonus` (or a malus, if negative) to a history score, scaled down
 /// as the score nears [`HISTORY_MAX`] in the same direction, so that scores
 /// stay within it and recent results keep their weight.
@@ -2003,8 +2106,8 @@ const CAPTURE_ORDER: Score = 100_000;
 
 /// The moves of a node, picked one after the other in the order to search
 /// them: the table's move first, then the captures that do not lose material,
-/// by victim and attacker, then queen promotions, then the quiet moves by
-/// their histories, then the captures that lose material.
+/// by victim, attacker and history, then queen promotions, then the quiet
+/// moves by their histories, then the captures that lose material.
 struct Picker<'a> {
     moves: &'a mut MoveList,
     /// For each place in the list, the ordering score of its move times 256,
@@ -2015,12 +2118,14 @@ struct Picker<'a> {
 }
 
 impl<'a> Picker<'a> {
-    /// `quiet_score` gives a quiet move's score.
+    /// `capture_history` is the one of [`Histories`], and `quiet_score` gives a
+    /// quiet move's score.
     fn new(
         position: &Position,
         moves: &'a mut MoveList,
         keys: &'a mut List<i32, 256>,
         table_move: Option<Move>,
+        capture_history: &[i16],
         quiet_score: impl Fn(Move) -> Score,
     ) -> Picker<'a> {
         debug_assert!(keys.is_empty());
@@ -2028,17 +2133,13 @@ impl<'a> Picker<'a> {
             let score = if Some(mv) == table_move {
                 TABLE_MOVE_ORDER
             } else if mv.is_capture() {
-                let victim = if mv.is_en_passant() {
-                    PieceKind::Pawn
-                } else {
-                    position
-                        .piece_at(mv.to())
-                        .map_or(PieceKind::Pawn, |piece| piece.kind())
-                };
+                let victim = victim(position, mv);
                 let attacker = position
                     .piece_at(mv.from())
                     .map_or(PieceKind::Pawn, |piece| piece.kind());
+                let history = Score::from(capture_history[capture_index(position, mv)]);
                 CAPTURE_ORDER + 10 * ORDER_VALUE[victim.index()] - ORDER_VALUE[attacker.index()]
+                    + history * tune::capture_history_weight() / 1024
             } else if mv.promotion() == Some(PieceKind::Queen) {
                 90_000
             } else {

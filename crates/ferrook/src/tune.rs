@@ -83,8 +83,15 @@ tunables! {
     /// How much less a late move is reduced on the principal variation, in
     /// 1/1024 ply.
     lmr_pv = "LmrPv": 1024 in 0..=3072;
+    /// The same there again, in proportion to the part of the root's window
+    /// that is left.
+    lmr_window = "LmrWindow": 1024 in 0..=3072;
     /// The same for a move that gives check.
     lmr_gives_check = "LmrGivesCheck": 1024 in 0..=3072;
+    /// The same for a capture that does not lose material.
+    lmr_good_capture = "LmrGoodCapture": 1024 in 0..=3072;
+    /// The history score that changes a late capture's reduction by one ply.
+    lmr_capture_divisor = "LmrCaptureDivisor": 5345 in 1024..=32768;
     /// How much more a late move is reduced when the side to move is not
     /// improving, in 1/1024 ply.
     lmr_not_improving = "LmrNotImproving": 1024 in 0..=3072;
@@ -94,6 +101,9 @@ tunables! {
     /// How much less a late move is reduced per centipawn of the evaluation's
     /// correction, in 1/1024 ply.
     lmr_correction = "LmrCorrection": 16 in 0..=64;
+    /// A late move that beats the best score by less than this is searched
+    /// again one ply shallower, in centipawns.
+    lmr_shallower_margin = "LmrShallowerMargin": 8 in 0..=40;
     /// The weight of threats by lesser pieces in a quiet move's ordering
     /// score, in 1/64.
     threat_order_weight = "ThreatOrderWeight": 64 in 0..=256;
@@ -117,6 +127,13 @@ tunables! {
     history_bonus_per_ply = "HistoryBonusPerPly": 165 in 16..=640;
     /// The largest history bonus of a cutoff.
     history_bonus_max = "HistoryBonusMax": 1324 in 200..=4000;
+    /// What a capture gains by a cutoff, or loses by one after it, per ply of
+    /// depth.
+    capture_bonus_per_ply = "CaptureBonusPerPly": 165 in 16..=640;
+    /// The most it gains or loses.
+    capture_bonus_max = "CaptureBonusMax": 1324 in 200..=4000;
+    /// The weight of a capture's history in its ordering score, in 1/1024.
+    capture_history_weight = "CaptureHistoryWeight": 128 in 0..=1024;
     /// The bonus of the move that led to a node that failed low, in 1/64 of a
     /// cutoff's.
     prior_bonus = "PriorBonus": 64 in 0..=256;
