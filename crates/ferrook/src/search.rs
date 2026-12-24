@@ -240,6 +240,9 @@ pub struct Histories {
     /// The same per last two moves, each by its piece and destination: see
     /// [`Search::move_correction_index`].
     move_correction: Box<[i16]>,
+    /// The key of the position that the last search expected at the next one:
+    /// the root after its best move and the reply to it.
+    expected: Option<u64>,
 }
 
 impl Histories {
@@ -255,6 +258,7 @@ impl Histories {
             nonpawn_correction: vec![[[0; CORRECTION_SIZE]; 2]; 2].into_boxed_slice(),
             minor_correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
             move_correction: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
+            expected: None,
         }
     }
 
@@ -436,6 +440,7 @@ impl<'a> Search<'a> {
             self.table.new_search();
         }
         self.histories.age();
+        let predicted = self.histories.expected.take() == Some(root.key());
         let mut outcome = Outcome {
             best_move: self.root_moves.first().copied(),
             score: if self.root_moves.is_empty() && root.in_check() {
@@ -514,6 +519,7 @@ impl<'a> Search<'a> {
                     drop,
                     doubt: self.evals[0].map(|eval| score - eval),
                     effort: self.effort(self.pv[0][0]),
+                    predicted,
                 });
             }
             self.completed_depth = depth;
@@ -550,6 +556,12 @@ impl<'a> Search<'a> {
             }
         }
         outcome.nodes = self.nodes;
+        if let [best, reply, ..] = outcome.pv[..] {
+            let mut next = root.clone();
+            next.play(best);
+            next.play(reply);
+            self.histories.expected = Some(next.key());
+        }
         self.publish_nodes();
         if self.verbose {
             // The protocol asks for the final statistics before bestmove.
@@ -2960,6 +2972,32 @@ mod tests {
         };
         assert!(after(10) > 100);
         assert_eq!(after(98), DRAW);
+    }
+
+    #[test]
+    fn the_expected_reply_is_remembered() {
+        let table = TranspositionTable::new(1);
+        let mut histories = Histories::new();
+        let stop = AtomicBool::new(false);
+        let limits = Limits {
+            depth: Some(6),
+            ..Limits::default()
+        };
+        let mut position = Position::startpos();
+        let outcome = Search::new(
+            &table,
+            &mut histories,
+            &stop,
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        )
+        .run(&position);
+        position.play(outcome.pv[0]);
+        position.play(outcome.pv[1]);
+        assert_eq!(histories.expected, Some(position.key()));
     }
 
     #[test]

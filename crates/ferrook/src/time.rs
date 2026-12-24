@@ -5,14 +5,16 @@
 //! What `go` asks for, and how long to think.
 //!
 //! The time manager is deliberately simple. It splits the remaining time
-//! evenly over the moves still to play, about two dozen if the GUI does not
-//! say, adds some of the increment, takes off the Move Overhead option, the
-//! time each move loses in communication, and never plans to use more than
-//! four-fifths of the clock. The result is a soft limit, after which no
-//! new iteration starts, and a hard limit, several times as long, after
-//! which the search stops. The soft limit grows and shrinks with how settled
-//! the search is: see [`time_scale`]. The numbers are options of a tune
-//! build: see [`tune`].
+//! over the moves still to play (about two dozen if the GUI does not say;
+//! if it does, the next move gets more than those after it), adds some of
+//! the increment, takes off the Move Overhead option, the time each move
+//! loses in communication, and never plans to use more than four-fifths of
+//! the clock. The result is a soft limit, after which no new iteration
+//! starts, and a hard limit, several times as long, after which the search
+//! stops. The soft limit grows and shrinks with how settled the search is
+//! (see [`time_scale`]), and is longer for the side ahead on the clock than
+//! for the one behind. The numbers are options of a tune build: see
+//! [`tune`].
 //!
 //! The increment counts for three quarters while the clock holds at least
 //! 10 increments, then less and less, down to nothing at 2. Without that,
@@ -151,6 +153,10 @@ pub struct Signs {
     pub doubt: Option<i32>,
     /// The share of the nodes so far that went into the best move.
     pub effort: f64,
+    /// Whether the opponent played the reply that the last search expected,
+    /// so that much of what it found still counts (the second clean-room
+    /// report of M7 found this in Caissa).
+    pub predicted: bool,
 }
 
 /// How much of its soft limit the search should use, from how settled it is.
@@ -178,7 +184,12 @@ pub fn time_scale(signs: Signs) -> f64 {
     let doubtful = signs.doubt.map_or(1.0, |doubt| {
         1.0 + f64::from(tune::time_doubt() * (doubt.abs().min(200) - 40)) / 20_000.0
     });
-    f64::from(stability) / 100.0 * falling * contested.max(0.5) * doubtful
+    let expected = if signs.predicted {
+        f64::from(tune::time_predicted()) / 100.0
+    } else {
+        1.0
+    };
+    f64::from(stability) / 100.0 * falling * contested.max(0.5) * doubtful * expected
 }
 
 impl Limits {
@@ -203,9 +214,15 @@ impl Limits {
         };
         let available = time.saturating_sub(self.move_overhead).max(1);
         let most = available * 4 / 5;
+        // In hundredths of a move. With a number of moves to go, each move
+        // after the next counts for less than a whole one, so that the first
+        // ones get more of the time: they decide more, and the plan is made
+        // anew at every move.
         let moves = self
             .moves_to_go
-            .map_or(tune::time_horizon() as u64, |moves| moves.clamp(1, 50));
+            .map_or(100 * tune::time_horizon() as u64, |moves| {
+                100 + (moves.clamp(1, 50) - 1) * tune::time_to_go() as u64
+            });
         // Three quarters of the increment above 10 units on the clock, none
         // below 2, and in between in proportion; the part of the increment
         // beyond the unit counts in full, in the same proportion.
@@ -216,10 +233,25 @@ impl Limits {
         } else {
             3 * ramp / 32 + (increment - unit) * ramp / (8 * unit)
         };
-        let soft = (time / moves + planned_increment)
+        let soft = (100 * time / moves + planned_increment)
             .saturating_sub(self.move_overhead)
             .min(most)
             .max(1);
+        // Less for the side behind on the clock (the second clean-room report
+        // of M7 found this in Caissa and Stockfish), and more for the one
+        // ahead, by the size of the lead, up to a limit. Not for the last move
+        // before a time control, as in those two: the opponent's clock may
+        // show the time of the next period already.
+        let other = match side {
+            _ if self.moves_to_go == Some(1) => None,
+            Color::White => self.black_time,
+            Color::Black => self.white_time,
+        };
+        let (own, other) = (time as i64, other.unwrap_or(time) as i64);
+        let most_lead = i64::from(tune::time_lead_most());
+        let lead = i64::from(tune::time_lead()) * (own - other) / own.max(other).max(1);
+        let lead = lead.clamp(-most_lead, most_lead);
+        let soft = (soft * (100 + lead) as u64 / 100).min(most).max(1);
         let hard = (soft * tune::time_hard() as u64 / 100).min(most).max(1);
         Some(Budget {
             soft: Duration::from_millis(soft),
@@ -294,6 +326,50 @@ mod tests {
         assert_eq!(budget(600, 2_000), (476, 476));
         // Up to the unit, nothing changes.
         assert_eq!(budget(10_000, 100), planned(10_000, 75, MOVE_OVERHEAD));
+    }
+
+    #[test]
+    fn a_lead_on_the_clock_is_spent() {
+        let soft = |own: u64, other: u64| {
+            let limits = Limits {
+                black_time: Some(other),
+                ..clock(own, 0, None)
+            };
+            limits.budget(Color::White).unwrap().soft.as_millis()
+        };
+        let (even, own) = (soft(60_000, 60_000) as i64, 60_000);
+        for other in [1_000, 30_000, 50_000, 70_000, 90_000, 600_000] {
+            let share = i64::from(tune::time_lead()) * (own - other) / own.max(other);
+            let most = i64::from(tune::time_lead_most());
+            let now = soft(own as u64, other as u64) as i64;
+            assert_eq!(now, even * (100 + share.clamp(-most, most)) / 100);
+            assert!((now - even) * (own - other) >= 0);
+        }
+        // Before the last move to a time control the other clock counts for
+        // nothing.
+        let last = |other: u64| {
+            let limits = Limits {
+                black_time: Some(other),
+                ..clock(60_000, 0, Some(1))
+            };
+            millis(limits.budget(Color::White).unwrap())
+        };
+        assert_eq!(last(1_000), last(600_000));
+    }
+
+    #[test]
+    fn the_first_moves_to_a_time_control_get_more() {
+        // 40 moves in 15 s: more than a fortieth for the first, and as each
+        // move takes its share, the later ones get less and less.
+        let (mut left, mut shares) = (15_000, Vec::new());
+        for moves in (1..=40).rev() {
+            let budget = clock(left, 0, Some(moves)).budget(Color::White).unwrap();
+            shares.push(budget.soft.as_millis() as u64);
+            left -= shares[shares.len() - 1];
+        }
+        assert!(shares[0] > 15_000 * 5 / 4 / 40);
+        assert!(shares.is_sorted_by(|a, b| a >= b), "{shares:?}");
+        assert!(left < 1_000 && shares[39] > 50, "{left} left, {shares:?}");
     }
 
     #[test]
@@ -396,7 +472,18 @@ mod tests {
             drop: 0,
             doubt: Some(40),
             effort: f64::from(tune::time_usual_effort()) / 100.0,
+            predicted: false,
         }
+    }
+
+    #[test]
+    fn an_expected_reply_takes_less_time() {
+        let predicted = Signs {
+            predicted: true,
+            ..kept(4)
+        };
+        let share = f64::from(tune::time_predicted()) / 100.0;
+        assert!((time_scale(predicted) - share * time_scale(kept(4))).abs() < 1e-9);
     }
 
     #[test]

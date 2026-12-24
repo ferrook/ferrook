@@ -274,8 +274,16 @@ tunables! {
     probcut_margin = "ProbcutMargin": 197 in 50..=500;
     /// How many moves the clock is planned to last, if the GUI does not say.
     time_horizon = "TimeHorizon": 26 in 12..=60;
+    /// How much of a move each one after the next counts for in the plan, in
+    /// hundredths, with a number of moves to go.
+    time_to_go = "TimeToGo": 70 in 20..=200;
     /// The hard limit, in hundredths of the soft one.
     time_hard = "TimeHard": 776 in 150..=800;
+    /// How much more time a move gets for a lead on the clock, in per cent
+    /// for a lead of all of it.
+    time_lead = "TimeLead": 44 in 0..=150;
+    /// The most that a lead or a deficit on the clock changes, in per cent.
+    time_lead_most = "TimeLeadMost": 28 in 0..=60;
     /// An iteration starts only if it should end within this many hundredths
     /// of the scaled soft limit.
     time_most = "TimeMost": 456 in 100..=600;
@@ -290,6 +298,9 @@ tunables! {
     time_kept_thrice = "TimeKeptThrice": 117 in 40..=180;
     /// The same for one kept longer.
     time_settled = "TimeSettled": 77 in 30..=150;
+    /// The share of a move's time that it gets where the opponent played the
+    /// reply that the last search expected.
+    time_predicted = "TimePredicted": 88 in 40..=100;
     /// How much each centipawn that the score fell adds to the time, in
     /// 1/15,000.
     time_drop = "TimeDrop": 118 in 0..=400;
