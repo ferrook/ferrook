@@ -130,6 +130,9 @@ version = "0.4.2"
 name = "ferrook-trainer"
 version = "0.1.0"
 dependencies = [
+ "bullet-compiler",
+ "bullet-gpu",
+ "bullet-trainer",
  "bullet_lib",
  "bulletformat",
  "ferrook-core",

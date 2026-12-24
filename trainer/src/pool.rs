@@ -40,8 +40,8 @@
 //! Sandelius's ("A simple randomization procedure", J. R. Stat. Soc. B,
 //! 1962), who proved it uniform; P. Sanders ("Random permutations on
 //! distributed, external and hierarchical memory", Inf. Process. Lett.,
-//! 1998) applies it to data larger than memory, as M. Penschuck's survey
-//! describes (arXiv:2302.03317, section 2.2).
+//! 1998) applies it to data larger than memory, as M. Penschuck describes in a
+//! paper on shuffling in parallel and in place (arXiv:2302.03317, section 2.2).
 //!
 //! The output depends only on the inputs, their order and the options, not on
 //! the threads: each input has random streams of its own, and a bucket's

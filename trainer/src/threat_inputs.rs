@@ -2,123 +2,86 @@
 // Copyright (C) 2026 The Ferrook developers
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The inputs of `train --threats`: the king-bucketed piece-square inputs,
-//! then the threat and pawn-pair inputs of `ferrook_core::threats`. The
-//! graph gives the two parts weights of their own (see `train.rs`): the
-//! bucketed ones with the factoriser, the threat ones clipped to the int8
-//! range.
+//! The threat and pawn-pair inputs of `train --threats`, those of
+//! `ferrook_core::threats`. The network takes them beside its king-bucketed
+//! piece-square inputs, in a list of their own.
 //!
 //! bulletformat stores a position from the side to move's point of view (its
 //! pieces have colour 0), so the board built from it has White to move, and
 //! `ferrook_core::threats` gives the side to move's inputs as White's and the
 //! other side's as Black's. Each side has as many threat inputs as the other
 //! (every threat counts once a side), and pawn pairs likewise, so the two
-//! lists are paired one to one as bullet asks; which input pairs with which
-//! does not matter.
+//! sides' lists are equally long.
 
-use bullet_lib::game::inputs::{ChessBucketsMirrored, SparseInputType};
 use bulletformat::ChessBoard;
-use ferrook_core::threats::{Board, PAIRS, THREATS};
+use ferrook_core::threats::{Board, NO_INPUT, PAIRS, THREATS};
 use ferrook_core::{Color, Piece, PieceKind, Square};
 
-/// The most threat inputs a side may have in one position: at most 30
-/// pieces other than kings attack, each at most 8 others (a queen or a
-/// knight), so 240 at most.
-const MAX_THREATS: usize = 256;
-/// The most pawn pairs a side may have: 16 pawns, all within a file of each
-/// other, make 120.
-const MAX_PAIRS: usize = 128;
+/// The number of these inputs: the pawn pairs follow the threats.
+pub const INPUTS: usize = THREATS + PAIRS;
 
-#[derive(Clone, Copy)]
-pub struct Threats {
-    buckets: ChessBucketsMirrored,
-}
+/// The threat inputs a side has room for. Every position takes this much
+/// of each batch, used or not, on its way to the GPU, so the room is what
+/// positions of games need and not what is possible: of two million, none had
+/// more than 49, half of them 9 at most. What does not fit is left out.
+const MAX_THREATS: usize = 64;
+/// The same for the pawn pairs: at most 42 there, half of them 13 at most.
+const MAX_PAIRS: usize = 48;
+/// The room of a side's list.
+pub const ROOM: usize = MAX_THREATS + MAX_PAIRS;
 
-impl Threats {
-    pub fn new(buckets: ChessBucketsMirrored) -> Threats {
-        Threats { buckets }
-    }
-
-    /// The first threat input, after the bucketed ones; the pawn pairs
-    /// follow the threats.
-    pub fn first_threat(&self) -> usize {
-        self.buckets.num_inputs()
-    }
-}
-
-/// Both sides' inputs of one kind, paired one to one.
-fn paired<F: FnMut(usize, usize)>(
-    base: usize,
-    mut ours: impl FnMut(&mut dyn FnMut(usize)),
-    mut theirs: impl FnMut(&mut dyn FnMut(usize)),
-    f: &mut F,
-    max: usize,
-) {
-    let mut first = [0u32; MAX_THREATS];
-    let mut count = 0;
-    ours(&mut |i| {
-        if count < max {
-            first[count] = i as u32;
-            count += 1;
-        }
+/// Lists the inputs of `position`, the side to move's and the other side's
+/// in pairs; which pairs with which means nothing.
+pub fn list(position: &ChessBoard, mut add: impl FnMut(usize, usize)) {
+    let board = Board::from_pieces(position.into_iter().map(|(piece, square)| {
+        let color = if piece & 8 > 0 {
+            Color::Black
+        } else {
+            Color::White
+        };
+        let kind = PieceKind::ALL[usize::from(piece & 7)];
+        (
+            Square::new(square).expect("a square of the board"),
+            Piece::new(color, kind),
+        )
+    }));
+    let (mut ours, mut theirs) = (Side::new(), Side::new());
+    board.threats_of_both(|[our, their]| {
+        ours.push(our);
+        theirs.push(their);
     });
-    let mut used = 0;
-    theirs(&mut |i| {
-        if used < count {
-            f(base + first[used] as usize, base + i);
-            used += 1;
+    let count = ours.count.min(theirs.count);
+    for (&our, &their) in ours.inputs[..count].iter().zip(&theirs.inputs[..count]) {
+        add(our, their);
+    }
+    let mut pairs = 0;
+    board.pairs_of_both(|[our, their]| {
+        if pairs < MAX_PAIRS {
+            add(our, their);
+            pairs += 1;
         }
     });
 }
 
-impl SparseInputType for Threats {
-    type RequiredDataType = ChessBoard;
+/// The first threat inputs of a side, as many as fit.
+struct Side {
+    inputs: [usize; MAX_THREATS],
+    count: usize,
+}
 
-    fn num_inputs(&self) -> usize {
-        self.first_threat() + THREATS + PAIRS
+impl Side {
+    fn new() -> Side {
+        Side {
+            inputs: [0; MAX_THREATS],
+            count: 0,
+        }
     }
 
-    fn max_active(&self) -> usize {
-        32 + MAX_THREATS + MAX_PAIRS
-    }
-
-    fn map_features<F: FnMut(usize, usize)>(&self, pos: &Self::RequiredDataType, mut f: F) {
-        self.buckets.map_features(pos, &mut f);
-        let board = Board::from_pieces(pos.into_iter().map(|(piece, square)| {
-            let color = if piece & 8 > 0 {
-                Color::Black
-            } else {
-                Color::White
-            };
-            let kind = PieceKind::ALL[usize::from(piece & 7)];
-            (
-                Square::new(square).expect("a square of the board"),
-                Piece::new(color, kind),
-            )
-        }));
-        let base = self.first_threat();
-        paired(
-            base,
-            |input| board.threats(Color::White, input),
-            |input| board.threats(Color::Black, input),
-            &mut f,
-            MAX_THREATS,
-        );
-        paired(
-            base + THREATS,
-            |input| board.pairs(Color::White, input),
-            |input| board.pairs(Color::Black, input),
-            &mut f,
-            MAX_PAIRS,
-        );
-    }
-
-    fn shorthand(&self) -> String {
-        format!("{}+threats+pairs", self.buckets.shorthand())
-    }
-
-    fn description(&self) -> String {
-        "King-bucketed piece squares, threats and pawn pairs".to_string()
+    fn push(&mut self, input: usize) {
+        if input != NO_INPUT && self.count < MAX_THREATS {
+            self.inputs[self.count] = input;
+            self.count += 1;
+        }
     }
 }
 
@@ -127,26 +90,16 @@ mod tests {
     use super::*;
     use ferrook_core::Position;
 
-    const KB4: [usize; 32] = [
-        0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-        3, 3,
-    ];
-
-    /// The trainer's threat and pair inputs of `fen` for the side to move
-    /// and for the other side, less the first threat input, sorted.
-    fn threat_inputs(fen: &str) -> (Vec<usize>, Vec<usize>) {
+    /// The trainer's inputs of `fen` for the side to move and for the other
+    /// side, sorted.
+    fn inputs(fen: &str) -> (Vec<usize>, Vec<usize>) {
         let board: ChessBoard = format!("{fen} | 0 | 0.5").parse().unwrap();
-        let threats = Threats::new(ChessBucketsMirrored::new(KB4));
-        let first = threats.first_threat();
         let (mut stm, mut ntm) = (Vec::new(), Vec::new());
-        threats.map_features(&board, |s, n| {
-            if s >= first {
-                stm.push(s - first);
-            }
-            if n >= first {
-                ntm.push(n - first);
-            }
+        list(&board, |s, n| {
+            stm.push(s);
+            ntm.push(n);
         });
+        assert!(stm.len() <= ROOM && stm.iter().chain(&ntm).all(|&i| i < INPUTS));
         stm.sort_unstable();
         ntm.sort_unstable();
         (stm, ntm)
@@ -192,7 +145,7 @@ mod tests {
                 for _ in 0..120 {
                     let fen = position.to_fen();
                     let side = position.side_to_move();
-                    let (stm, ntm) = threat_inputs(&fen);
+                    let (stm, ntm) = inputs(&fen);
                     assert_eq!(stm, engine_inputs(&position, side), "{fen}, side to move");
                     assert_eq!(ntm, engine_inputs(&position, !side), "{fen}, other side");
                     checked += 1;
@@ -208,8 +161,9 @@ mod tests {
     }
 
     #[test]
-    fn a_board_of_queens_stays_within_the_bounds() {
+    fn inputs_without_room_are_left_out() {
         // 30 queens: as many threats as a position can hold, about.
+        let mut full = 0;
         for fen in [
             "kqqqqqqq/qqqqqqqq/8/8/8/8/QQQQQQQQ/KQQQQQQQ w - - 0 1",
             "kq1q1q1q/1q1q1q1q/q1q1q1q1/8/8/Q1Q1Q1Q1/1Q1Q1Q1Q/KQ1Q1Q1Q w - - 0 1",
@@ -217,40 +171,71 @@ mod tests {
         ] {
             let position = Position::from_fen(fen).unwrap();
             let side = position.side_to_move();
-            let threats = engine_inputs(&position, side).len();
-            assert!(threats <= MAX_THREATS, "{fen}: {threats}");
-            assert_eq!(
-                threat_inputs(fen).0,
-                engine_inputs(&position, side),
-                "{fen}"
+            let all = engine_inputs(&position, side);
+            let kept = inputs(fen).0;
+            full += usize::from(all.len() > MAX_THREATS);
+            assert_eq!(kept.len(), all.len().min(MAX_THREATS), "{fen}");
+            assert!(kept.iter().all(|input| all.contains(input)), "{fen}");
+        }
+        assert!(full > 0, "no position fills the room");
+    }
+
+    /// `cargo test --release --features metal -- --ignored --nocapture
+    /// mapping`, with a bulletformat file in FERROOK_SAMPLE: how many inputs
+    /// its positions have, and how long listing them takes.
+    #[test]
+    #[ignore = "a measurement"]
+    fn mapping_speed_and_counts() {
+        let mut boards = Vec::new();
+        bulletformat::DataLoader::<ChessBoard>::new(std::env::var("FERROOK_SAMPLE").unwrap(), 64)
+            .unwrap()
+            .map_positions(|board| boards.push(*board));
+        for _ in 0..3 {
+            let start = std::time::Instant::now();
+            let mut sum = 0;
+            for board in &boards {
+                list(board, |a, b| sum += a ^ b);
+            }
+            let each = start.elapsed().as_nanos() as f64 / boards.len() as f64;
+            println!("{} positions, {each:.0} ns each ({sum})", boards.len());
+        }
+        let (mut threat, mut pair) = (vec![0u64; 512], vec![0u64; 512]);
+        for board in &boards {
+            let (mut t, mut p) = (0, 0);
+            list(board, |a, _| {
+                t += usize::from(a < THREATS);
+                p += usize::from(a >= THREATS);
+            });
+            threat[t] += 1;
+            pair[p] += 1;
+        }
+        for (name, counts) in [("threats", threat), ("pairs", pair)] {
+            let all: u64 = counts.iter().sum();
+            let at = |part: f64| {
+                let mut below = 0;
+                counts.iter().position(|&n| {
+                    below += n;
+                    below as f64 >= part * all as f64
+                })
+            };
+            println!(
+                "{name}: median {:?}, 99% {:?}, 99.9% {:?}, 99.99% {:?}, 99.999% {:?}, most {:?}",
+                at(0.5),
+                at(0.99),
+                at(0.999),
+                at(0.9999),
+                at(0.99999),
+                at(1.0)
             );
         }
     }
 
-    /// Each side's inputs of `fen`, sorted.
-    fn inputs(fen: &str) -> (Vec<usize>, Vec<usize>) {
-        let board: ChessBoard = format!("{fen} | 0 | 0.5").parse().unwrap();
-        let threats = Threats::new(ChessBucketsMirrored::new([
-            0, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
-            3, 3, 3,
-        ]));
-        let (mut stm, mut ntm) = (Vec::new(), Vec::new());
-        threats.map_features(&board, |s, n| {
-            stm.push(s);
-            ntm.push(n);
-        });
-        assert!(stm.iter().chain(&ntm).all(|&i| i < threats.num_inputs()));
-        stm.sort_unstable();
-        ntm.sort_unstable();
-        (stm, ntm)
-    }
-
     #[test]
     fn the_start_has_the_counted_inputs() {
-        // 32 piece squares, 28 threats and 36 pawn pairs a side (counted in
+        // 28 threats and 36 pawn pairs a side (counted in
         // ferrook_core::threats's tests).
         let (stm, ntm) = inputs("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
-        assert_eq!(stm.len(), 32 + 28 + 36);
+        assert_eq!(stm.len(), 28 + 36);
         assert_eq!(ntm.len(), stm.len());
         // The start is the same from either side: the same inputs.
         assert_eq!(stm, ntm);

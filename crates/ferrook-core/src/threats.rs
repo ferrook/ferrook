@@ -465,6 +465,45 @@ impl Board {
         }
     }
 
+    /// Calls `input` with both sides' inputs for each threat on the board,
+    /// White's and Black's, or [`NO_INPUT`]: in one pass what
+    /// [`Board::threats`] lists for each side alone.
+    pub fn threats_of_both(&self, mut input: impl FnMut([usize; 2])) {
+        let numberings = self.numberings();
+        let occupied = self.occupied();
+        let victims = occupied & !self.kings();
+        for from in victims {
+            let attacker = self.at(from);
+            for to in reach(attacker, from, occupied) & victims {
+                let victim = self.at(to);
+                if kept(attacker.kind(), victim.kind()) {
+                    let entry = entry((attacker, from), (victim, to));
+                    input(numberings.map(|numbering| numbering.input(entry)));
+                }
+            }
+        }
+    }
+
+    /// The same for the pairs of pawns, of which both sides have an input
+    /// each, numbered after the threats.
+    pub fn pairs_of_both(&self, mut input: impl FnMut([usize; 2])) {
+        let numberings = self.numberings();
+        let pawns = self.pawns();
+        for a in pawns {
+            for b in LIST_TABLES.near_files[a.index()] & pawns {
+                if a.index() < b.index() {
+                    let entry = entry((self.at(a), a), (self.at(b), b));
+                    input(numberings.map(|numbering| numbering.input(entry)));
+                }
+            }
+        }
+    }
+
+    /// How each side numbers this board's threats and pawn pairs.
+    fn numberings(&self) -> [Numbering; 2] {
+        Color::ALL.map(|side| Numbering::new(&LIST_TABLES, side, self.mirror(side)))
+    }
+
     /// Moves a piece on this board and adds to `list` the threats and pawn
     /// pairs that this breaks and makes: `mover` leaves its square; what it
     /// captures, if anything, disappears from the square it goes to or, en
@@ -645,12 +684,52 @@ pub struct ThreatList {
     inputs: [[Listed; 2]; 2],
 }
 
+/// How a side numbers threats and pawn pairs.
+#[derive(Clone, Copy)]
+struct Numbering {
+    blocks: &'static [u32; 256],
+    places: &'static [u16; 1 << 16],
+    /// How the side sees an entry's two squares: by exclusive or.
+    views: u32,
+}
+
+impl Numbering {
+    /// For `side`, seeing the board with `mirror` (see [`mirror_of`]).
+    #[inline(always)]
+    fn new(tables: &'static ListTables, side: Color, mirror: usize) -> Numbering {
+        // How the side sees the first square, 0: exclusive or with it turns
+        // any square into how the side sees that one.
+        let view = view(side, mirror, Square::A1);
+        Numbering {
+            blocks: &tables.blocks[side.index()],
+            places: &tables.places,
+            views: (view << 6 | view) as u32,
+        }
+    }
+
+    /// The number of the side's input for `entry` (see [`Listed`]), or
+    /// [`NO_INPUT`].
+    #[inline(always)]
+    fn input(self, entry: u32) -> usize {
+        let block = self.blocks[(entry >> 12) as usize & 255];
+        let place = self.places[(block >> 16 & 0xf000 | (entry ^ self.views) & 0xfff) as usize];
+        ((block & 0xffff) as usize + usize::from(place)).min(NO_INPUT)
+    }
+}
+
 /// Threats and pawn pairs, each in one number: from the top the attacker and
 /// the victim (four bits each, see [`Piece::index`]) and their squares (six
 /// bits each); or the numbers of inputs.
 struct Listed {
     entries: [u32; LISTED],
     count: usize,
+}
+
+/// The entry of a [`Listed`] for the threat of the first piece on the second,
+/// or for two pawns.
+fn entry((attacker, from): (Piece, Square), (victim, to): (Piece, Square)) -> u32 {
+    let pieces = attacker.index() << 4 | victim.index();
+    (pieces << 12 | from.index() << 6 | to.index()) as u32
 }
 
 impl Listed {
@@ -693,19 +772,12 @@ impl ThreatList {
     /// weights fetched while the rest is numbered.
     #[inline(always)]
     pub fn number(&mut self, side: Color, mirror: usize, ahead: impl Fn(usize)) {
-        let blocks = &self.tables.blocks[side.index()];
-        let places = &*self.tables.places;
-        // How the side sees the first square, 0: exclusive or with it turns
-        // any square into how the side sees that one.
-        let view = view(side, mirror, Square::A1);
-        let views = (view << 6 | view) as u32;
+        let numbering = Numbering::new(self.tables, side, mirror);
         let [broken, made] = &mut self.inputs[side.index()];
         for (listed, inputs) in [(&self.broken, broken), (&self.made, made)] {
             let mut count = 0;
             for &entry in listed.as_slice() {
-                let block = blocks[(entry >> 12) as usize & 255];
-                let place = places[(block >> 16 & 0xf000 | (entry ^ views) & 0xfff) as usize];
-                let input = ((block & 0xffff) as usize + usize::from(place)).min(NO_INPUT);
+                let input = numbering.input(entry);
                 // Always written, but the next one takes its place if it is
                 // none: no branch that would be hard to foresee.
                 inputs.entries[count & (LISTED - 1)] = input as u32;
@@ -1081,6 +1153,44 @@ mod tests {
     }
 
     #[test]
+    fn one_pass_lists_what_each_side_has() {
+        let mut rng = SplitMix64::new(12);
+        let plies = if cfg!(miri) { 3 } else { 200 };
+        let mut listed = 0;
+        for start in FENS {
+            let mut position = Position::from_fen(start).unwrap();
+            for _ in 0..plies {
+                let board = Board::from_position(&position);
+                let mut both = [Vec::new(), Vec::new()];
+                let mut add = |inputs: [usize; 2]| {
+                    for (list, input) in both.iter_mut().zip(inputs) {
+                        if input != NO_INPUT {
+                            list.push(input);
+                        }
+                    }
+                };
+                board.threats_of_both(&mut add);
+                board.pairs_of_both(&mut add);
+                for (side, mut found) in Color::ALL.into_iter().zip(both) {
+                    let mut expected = Vec::new();
+                    board.threats(side, |input| expected.push(input));
+                    board.pairs(side, |input| expected.push(THREATS + input));
+                    found.sort_unstable();
+                    expected.sort_unstable();
+                    assert_eq!(found, expected, "{side:?} in {}", position.to_fen());
+                    listed += found.len();
+                }
+                let legal = position.legal_moves();
+                if legal.is_empty() {
+                    break;
+                }
+                position.play(legal[rng.below(legal.len() as u64) as usize]);
+            }
+        }
+        assert!(listed > 100, "only {listed} inputs");
+    }
+
+    #[test]
     fn lists_number_inputs_as_the_definitions_do() {
         // Every threat of one piece on another that an empty board allows and
         // every pawn pair, as each side sees it with either mirror.
@@ -1105,10 +1215,9 @@ mod tests {
                         {
                             continue;
                         }
-                        let pieces = (attacker.index() << 16 | victim.index() << 12) as u32;
-                        let squares = (from.index() << 6 | to.index()) as u32;
                         list.clear();
-                        Adder::to(&mut list.made).push(pieces | squares, true);
+                        let entry = entry((attacker, from), (victim, to));
+                        Adder::to(&mut list.made).push(entry, true);
                         list.made.count = 1;
                         for side in Color::ALL {
                             for mirror in [0, 7] {

@@ -18,10 +18,14 @@ ferrook-core = { path = "../crates/ferrook-core" }
 sfbinpack = "0.6.4"
 # bullet trains the networks (MIT licence). Pinned to the commit tested.
 bullet_lib = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016", optional = true }
+# Its lower layers, for the threat inputs, which are lists of their own.
+bullet-compiler = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016", optional = true }
+bullet-gpu = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016", optional = true }
+bullet-trainer = { git = "https://github.com/jw1912/bullet", rev = "d8a6bee2654fa47c2ac826a5562d72287d703016", optional = true }
 
 [features]
 # The `train` binary needs a GPU backend: `cuda` (NVIDIA) or `metal` (Apple).
-train = ["dep:bullet_lib"]
+train = ["dep:bullet_lib", "dep:bullet-compiler", "dep:bullet-gpu", "dep:bullet-trainer"]
 cuda = ["train", "bullet_lib/cuda"]
 metal = ["train", "bullet_lib/metal"]
 

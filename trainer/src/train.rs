@@ -6,9 +6,11 @@
 //!
 //! ```text
 //! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
-//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--shared-stacks] [--hidden 512]
-//!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>]
-//!       [--lr 0.001] [--lr-step 18] [--threads 4]
+//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--shared-stacks] [--sparsity 0] [--hidden 512]
+//!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>] [--power 2]
+//!       [--lr 0.001] [--lr-step 18 | --lr-end <x>] [--threads 4]
+//!       [--threats] [--threat-width <n>] [--threat-clip 127]
+//!       [--save-every 10] [--resume <checkpoint>]
 //! ```
 //!
 //! The network is a perspective network, `(768 -> hidden)x2 -> 1`, as
@@ -19,8 +21,9 @@
 //!
 //! `--buckets kb4` gives the inputs king buckets, as bullet's
 //! `ChessBucketsMirrored` defines them: each side's king square picks one
-//! of four sets of 768 inputs (see `netfile.rs` for the layout), and a side
-//! whose king stands on files e–h sees the board mirrored left to right.
+//! of four sets of 768 inputs (or of eight with `kb8`, twelve with `kb12`;
+//! see `netfile.rs` for the layouts), and a side whose king stands on files
+//! e–h sees the board mirrored left to right.
 //! As in bullet's `examples/progression/3_input_buckets.rs`, a factoriser,
 //! 768 columns shared by every bucket, trains alongside the buckets and is
 //! added into each when the network is saved, so that rare king squares
@@ -56,60 +59,97 @@
 //! (each layer is linear before its activation). The stacks of few pieces,
 //! whose positions are rare, then start from what the others learn.
 //!
+//! `--sparsity <x>` adds `x` times the mean of the products to the loss, as
+//! bullet's `examples/advanced` does with 0.005: more of them are zero then,
+//! and the engine skips the groups of four that are.
+//!
+//! `--threats`, with king buckets, adds the threat and pawn-pair inputs of
+//! `ferrook_core::threats`. They are an input of their own, with lists and
+//! weights beside the piece squares' (`threat_inputs.rs`), and feed the
+//! first `--threat-width` units of each side's hidden layer, all of them if
+//! that is not given. Listing them takes far longer than the piece squares,
+//! so `batches.rs` prepares whole batches side by side on `--threads`
+//! threads, where bullet's loader splits each batch among them.
+//!
 //! The network is trained on
 //! `wdl * result + (1 - wdl) * sigmoid(score / 400)`, with `wdl` 0.4
 //! unless `--wdl` says otherwise (in the clean lineage it beat 0.75 by
 //! SPRT on the same data); `--wdl-end` moves it linearly to another value
 //! by the last superbatch (for example to 1.0, the game result alone, as
 //! engines whose labels come from shallow searches do at the end of
-//! training, by the M7 clean-room report), and saved quantised: the hidden layer's
-//! weights and biases times [`QA`], the output weights times [`QB`], the
-//! output bias times `QA * QB`, all as rounded `i16`. The engine reads
-//! that layout in `crates/ferrook/src/nnue.rs`.
+//! training, by the M7 clean-room report). The loss is the square of the
+//! distance to that target, or with `--power` another power of it. The
+//! network is saved quantised: the hidden layer's weights and biases times
+//! [`QA`], the output weights times [`QB`], the output bias times
+//! `QA * QB`, all as rounded `i16`. The engine reads that layout in
+//! `crates/ferrook/src/nnue.rs`.
 //!
 //! The setup follows bullet's `examples/simple.rs` (MIT licence, Jamie
 //! Whiting): 16,384 positions a batch, 6,104 batches a superbatch (100
 //! million positions), AdamW, and a learning rate cut tenfold every
-//! `--lr-step` superbatches.
+//! `--lr-step` superbatches. With `--lr-end` it falls along a cosine instead,
+//! from `--lr` to that value over the whole run, as in bullet's
+//! `examples/progression`.
 //!
 //! With `--check <checkpoint dir> --fens <file>`, it trains nothing: it
 //! loads the checkpoint and prints bullet's own evaluation of each FEN in
 //! the file, in centipawns, computed in floating point, to compare with the
 //! engine's integer evaluation of the quantised network.
 //!
-//! Data comes either from `convert`, already shuffled (`--data`), or from
+//! Data comes either from `convert`, already shuffled (`--data`; several
+//! files are mixed in proportion to their sizes, see `mixed.rs`), or from
 //! Stockfish-format binpacks such as the Lc0 data of the fast lineage
 //! (`--binpack`), filtered as [`binpack_filter`] says. Checkpoints go to
-//! `<out>/<id>-<superbatch>/`, every ten superbatches and at the end. The
-//! final one is also packed into the engine's network file,
+//! `<out>/<id>-<superbatch>/`, every ten superbatches, or every
+//! `--save-every`, and at the end. `--resume <checkpoint>`, with the options
+//! of the training that wrote it, goes on after that checkpoint, at the same
+//! place in the data. The final checkpoint is also packed into the engine's network file,
 //! `<id>.nnue` beside its `quantised.bin`: the same weights after a header
 //! that names the layout (`netfile.rs`; `pack` does it for any other
 //! checkpoint).
 
+mod batches;
+mod checkpoints;
 mod filter;
+mod mixed;
 mod netfile;
 mod threat_inputs;
 
+use std::cell::RefCell;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
+use bullet_compiler::tensor::TValue;
 use bullet_lib::{
     game::{
         inputs::{Chess768, ChessBucketsMirrored, SparseInputType},
-        outputs::MaterialCount,
+        outputs::{MaterialCount, OutputBuckets},
     },
     nn::{
-        InitSettings, Shape,
-        optimiser::{AdamW, AdamWParams},
+        ExecutionContext, InitSettings, ModelNode, Shape,
+        optimiser::{AdamW, AdamWOptimiser, AdamWParams, Optimiser},
     },
     trainer::{
         save::SavedFormat,
-        schedule::{TrainingSchedule, TrainingSteps, lr, wdl},
+        schedule::{
+            TrainingSchedule, TrainingSteps,
+            lr::{self, LrScheduler},
+            wdl::{self, WdlScheduler},
+        },
         settings::LocalSettings,
     },
-    value::{ValueTrainerBuilder, loader},
+    value::{NoOutputBuckets, ValueTrainerBuilder, loader},
 };
-use bulletformat::ChessBoard;
+use bullet_trainer::{
+    model::{Affine, ModelBuilder, ModelEvaluator, ModelInputs, ModelInputsMapper},
+    reader::DataReader,
+    run::{self, HostPool, Step},
+};
+use bulletformat::{BulletFormat, ChessBoard};
 
+use batches::Batches;
+use checkpoints::Checkpoints;
+use mixed::Mixed;
 use netfile::{Layout, QA, QB, SCALE};
 
 /// The clipping of the hidden weights and the factoriser in a bucketed
@@ -127,8 +167,8 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
-                     [--buckets <none|kb4>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--lr <x>] \
-                     [--lr-step <n>] [--threads <n>]";
+                     [--buckets <none|kb4|kb8|kb12>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
+                     [--lr-step <n> | --lr-end <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
     id: String,
@@ -143,6 +183,8 @@ struct Options {
     /// Whether each stack's layers train as a part shared by every stack
     /// plus the stack's own (`--shared-stacks`), merged when saved.
     shared_stacks: bool,
+    /// What the mean of the stacks' inputs weighs in the loss.
+    sparsity: f32,
     /// Whether the network has the threat and pawn-pair inputs
     /// (`--threats`; needs king buckets).
     threats: bool,
@@ -158,9 +200,19 @@ struct Options {
     /// The result weight at the last superbatch, if it should move
     /// linearly from `wdl` to it over the run.
     wdl_end: Option<f32>,
+    /// The loss is the distance to the target to this power.
+    power: f32,
     lr: f32,
     lr_step: usize,
+    /// The learning rate at the last superbatch, if it should fall along a
+    /// cosine from `lr` to it instead of in steps.
+    lr_end: Option<f32>,
     threads: usize,
+    /// How many superbatches apart checkpoints are.
+    save_every: usize,
+    /// A checkpoint of the same training to go on from, if it was cut short,
+    /// and its superbatch.
+    resume: Option<(String, usize)>,
     check: Option<String>,
     fens: Option<String>,
 }
@@ -175,6 +227,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         outputs: 1,
         stacks: None,
         shared_stacks: false,
+        sparsity: 0.0,
         threats: false,
         threat_width: None,
         threat_clip: THREAT_CLIP,
@@ -182,9 +235,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
         superbatches: 40,
         wdl: 0.4,
         wdl_end: None,
+        power: 2.0,
         lr: 0.001,
         lr_step: 18,
+        lr_end: None,
         threads: 4,
+        save_every: 10,
+        resume: None,
         check: None,
         fens: None,
     };
@@ -208,22 +265,24 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--buckets" => options.layout = Layout::by_name(value).ok_or_else(bad)?,
             "--outputs" => options.outputs = value.parse().map_err(|_| bad())?,
             "--stacks" => options.stacks = Some(netfile::parse_stacks(value)?),
+            "--sparsity" => options.sparsity = value.parse().map_err(|_| bad())?,
             "--hidden" => options.hidden = value.parse().map_err(|_| bad())?,
             "--threat-width" => options.threat_width = Some(value.parse().map_err(|_| bad())?),
             "--threat-clip" => options.threat_clip = value.parse().map_err(|_| bad())?,
             "--superbatches" => options.superbatches = value.parse().map_err(|_| bad())?,
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
             "--wdl-end" => options.wdl_end = Some(value.parse().map_err(|_| bad())?),
+            "--power" => options.power = value.parse().map_err(|_| bad())?,
             "--lr" => options.lr = value.parse().map_err(|_| bad())?,
             "--lr-step" => options.lr_step = value.parse().map_err(|_| bad())?,
+            "--lr-end" => options.lr_end = Some(value.parse().map_err(|_| bad())?),
             "--threads" => options.threads = value.parse().map_err(|_| bad())?,
+            "--save-every" => options.save_every = value.parse().map_err(|_| bad())?,
+            "--resume" => options.resume = Some((value.clone(), superbatch_of(value)?)),
             "--check" => options.check = Some(value.clone()),
             "--fens" => options.fens = Some(value.clone()),
             _ => return Err(format!("unknown option {arg}")),
         }
-    }
-    if options.threats && options.stacks.is_some() {
-        return Err("--threats does not go with --stacks yet".into());
     }
     if !options.threats && (options.threat_width.is_some() || options.threat_clip != THREAT_CLIP) {
         return Err("--threat-width and --threat-clip need --threats".into());
@@ -236,10 +295,33 @@ fn parse(args: &[String]) -> Result<Options, String> {
             options.hidden
         ));
     }
+    if options.sparsity.is_nan()
+        || options.sparsity < 0.0
+        || options.sparsity > 0.0 && options.stacks.is_none()
+    {
+        return Err("--sparsity needs --stacks, and cannot be negative".into());
+    }
     if !(1..=127).contains(&options.threat_clip) {
         return Err(format!(
             "--threat-clip must be from 1 to 127, not {}",
             options.threat_clip
+        ));
+    }
+    if !(1.0..=4.0).contains(&options.power) {
+        return Err(format!(
+            "--power must be from 1 to 4, not {}",
+            options.power
+        ));
+    }
+    if options.save_every == 0 {
+        return Err("--save-every must be at least 1".into());
+    }
+    if let Some((checkpoint, done)) = &options.resume
+        && *done >= options.superbatches
+    {
+        return Err(format!(
+            "{checkpoint} has all {} superbatches",
+            options.superbatches
         ));
     }
     if options.check.is_some() != options.fens.is_some() {
@@ -255,6 +337,98 @@ fn parse(args: &[String]) -> Result<Options, String> {
         return Err("give either --data or --binpack files".into());
     }
     Ok(options)
+}
+
+/// The superbatch after which a checkpoint was saved, the number that ends its
+/// folder's name.
+fn superbatch_of(checkpoint: &str) -> Result<usize, String> {
+    checkpoint
+        .trim_end_matches(['/', '\\'])
+        .rsplit_once('-')
+        .and_then(|(_, number)| number.parse().ok())
+        .ok_or_else(|| format!("{checkpoint} does not end in a superbatch's number"))
+}
+
+/// The loss's power (`--power`), set before the network is built: bullet takes
+/// the loss as a plain function, which can hold no value of its own.
+static POWER: OnceLock<f32> = OnceLock::new();
+
+/// The distance between the result the network expects, the sigmoid of its
+/// `output`, and `target`, to the power [`POWER`].
+fn loss<'a>(output: ModelNode<'a>, target: ModelNode<'a>) -> ModelNode<'a> {
+    let output = output.sigmoid();
+    match POWER.get() {
+        Some(&power) if power != 2.0 => output.power_error(target, power),
+        _ => output.squared_error(target),
+    }
+}
+
+impl Options {
+    fn steps(&self) -> TrainingSteps {
+        TrainingSteps {
+            batch_size: 16_384,
+            batches_per_superbatch: 6_104,
+            start_superbatch: self.resume.as_ref().map_or(1, |(_, done)| done + 1),
+            end_superbatch: self.superbatches,
+        }
+    }
+
+    /// The folder of the checkpoint after `superbatch`.
+    fn checkpoint(&self, superbatch: usize) -> String {
+        format!("{}/{}-{superbatch}", self.out, self.id)
+    }
+
+    /// The part of the target that is the game's result. Constant unless
+    /// --wdl-end is given: from start to end, the same value when they are
+    /// equal.
+    fn wdl(&self) -> wdl::LinearWDL {
+        wdl::LinearWDL {
+            start: self.wdl,
+            end: self.wdl_end.unwrap_or(self.wdl),
+        }
+    }
+}
+
+/// How the learning rate falls over the run.
+#[derive(Clone, Debug)]
+enum Rate {
+    /// Tenfold, every so many superbatches.
+    Steps(lr::StepLR),
+    /// Along a cosine to the last superbatch.
+    Cosine(lr::CosineDecayLR),
+}
+
+impl Rate {
+    fn new(options: &Options) -> Rate {
+        match options.lr_end {
+            Some(end) => Rate::Cosine(lr::CosineDecayLR {
+                initial_lr: options.lr,
+                final_lr: end,
+                final_superbatch: options.superbatches,
+            }),
+            None => Rate::Steps(lr::StepLR {
+                start: options.lr,
+                gamma: 0.1,
+                step: options.lr_step,
+            }),
+        }
+    }
+}
+
+impl LrScheduler for Rate {
+    fn lr(&self, batch: usize, superbatch: usize) -> f32 {
+        match self {
+            Rate::Steps(rate) => rate.lr(batch, superbatch),
+            Rate::Cosine(rate) => rate.lr(batch, superbatch),
+        }
+    }
+
+    fn colourful(&self) -> String {
+        match self {
+            Rate::Steps(rate) => rate.colourful(),
+            Rate::Cosine(rate) => rate.colourful(),
+        }
+    }
 }
 
 /// Which binpack positions to train on: those `binpack` keeps (see
@@ -277,14 +451,238 @@ fn merge_shared(shared: &[f32], rows: usize, mut values: Vec<f32>) -> Vec<f32> {
     values
 }
 
-fn train(options: &Options) -> Result<(), String> {
-    if options.threats {
-        if options.layout == Layout::NONE {
-            return Err("--threats needs king buckets (--buckets kb4)".into());
+/// The names of the threat inputs' lists, the side to move's first.
+const THREAT_LISTS: [&str; 2] = ["stm_threats", "nstm_threats"];
+
+/// The first layer: each side's hidden units from its piece-square inputs,
+/// and the first of them from its threat inputs too, if there are any.
+#[derive(Clone, Copy)]
+struct Hidden<'a> {
+    squares: Affine<'a>,
+    /// The threat inputs' weights, and both sides' lists of them.
+    threats: Option<(ModelNode<'a>, [ModelNode<'a>; 2])>,
+    /// The hidden units a side.
+    units: usize,
+    /// How many of them the threat inputs feed.
+    low: usize,
+}
+
+impl<'a> Hidden<'a> {
+    fn new(builder: &'a ModelBuilder, options: &Options) -> Hidden<'a> {
+        let units = options.hidden;
+        let low = options.threat_width.unwrap_or(units);
+        let columns = 768 * options.layout.buckets;
+        let mut squares = builder.new_affine("l0", columns, units);
+        if options.stacks.is_some() {
+            // As bullet's multi-layer example starts it: a product of two
+            // units needs both to be away from zero.
+            squares.init_with_effective_input_size(32);
         }
-        let buckets = ChessBucketsMirrored::new(options.layout.squares);
-        run(options, threat_inputs::Threats::new(buckets))
-    } else if options.layout == Layout::NONE {
+        if options.layout.buckets > 1 {
+            let shared = builder.new_weights("l0f", Shape::new(units, 768), InitSettings::Zeroed);
+            squares.weights = squares.weights + shared.repeat(options.layout.buckets);
+        }
+        let threats = options.threats.then(|| {
+            // Started at the scale of the piece squares' weights.
+            let init = InitSettings::Normal {
+                mean: 0.0,
+                stdev: (2.0 / columns as f32).sqrt(),
+            };
+            let shape = Shape::new(low, threat_inputs::INPUTS);
+            let lists = THREAT_LISTS.map(|name| {
+                let shape = Shape::new(threat_inputs::INPUTS, 1);
+                builder.new_sparse_input(name, shape, threat_inputs::ROOM)
+            });
+            (builder.new_weights("l0t", shape, init), lists)
+        });
+        Hidden {
+            squares,
+            threats,
+            units,
+            low,
+        }
+    }
+
+    /// The hidden units, activated, of the side to move (0) or the other (1),
+    /// whose piece squares are `squares`.
+    fn forward(self, side: usize, squares: ModelNode<'a>) -> ModelNode<'a> {
+        let Some((weights, lists)) = self.threats else {
+            return self.squares.forward(squares).screlu();
+        };
+        // The units with threats and those without are two layers, one after
+        // the other, so that neither carries weights it does not use.
+        let low = self.squares.slice(0, self.low).forward(squares) + weights.matmul(lists[side]);
+        if self.low == self.units {
+            return low.screlu();
+        }
+        let others = self.squares.slice(self.low, self.units);
+        low.screlu().concat(others.forward(squares).screlu())
+    }
+
+    /// Hidden units `start` to `end`, not activated, of the side to move (0)
+    /// or the other (1), whose piece squares are `squares`.
+    fn sums(self, side: usize, squares: ModelNode<'a>, start: usize, end: usize) -> ModelNode<'a> {
+        let plain = |start, end| self.squares.slice(start, end).forward(squares);
+        match self.threats {
+            Some((weights, lists)) if start < self.low => {
+                let fed = end.min(self.low);
+                let weights = if fed - start == self.low {
+                    weights
+                } else {
+                    weights.slice_rows(start, fed)
+                };
+                let low = plain(start, fed) + weights.matmul(lists[side]);
+                if fed == end {
+                    low
+                } else {
+                    low.concat(plain(fed, end))
+                }
+            }
+            _ => plain(start, end),
+        }
+    }
+
+    /// A side's input of the stacks: the first half of its hidden units,
+    /// each clipped to [0, 1] and multiplied by its counterpart in the
+    /// second half, clipped too.
+    fn pairwise(self, side: usize, squares: ModelNode<'a>) -> ModelNode<'a> {
+        let half = self.units / 2;
+        let first = self.sums(side, squares, 0, half).crelu();
+        first * self.sums(side, squares, half, self.units).crelu()
+    }
+}
+
+/// Both sides' lists of one kind of input for a position, filled in pairs.
+struct Lists<'a> {
+    sides: [&'a mut [i32]; 2],
+    count: usize,
+}
+
+impl<'a> Lists<'a> {
+    fn new(stm: &'a mut [i32], ntm: &'a mut [i32]) -> Lists<'a> {
+        Lists {
+            sides: [stm, ntm],
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, stm: usize, ntm: usize) {
+        self.sides[0][self.count] = stm as i32;
+        self.sides[1][self.count] = ntm as i32;
+        self.count += 1;
+    }
+
+    /// Ends lists that are not full with -1, where bullet stops reading.
+    fn end(self) {
+        for side in self.sides {
+            if let Some(next) = side.get_mut(self.count) {
+                *next = -1;
+            }
+        }
+    }
+}
+
+/// What turns positions into batches for a network with threat inputs: what
+/// bullet's value trainer does for one with piece squares alone, and the
+/// threat inputs' lists besides, each as long as it needs to be.
+fn threat_batches<I, O>(options: &Options, squares: I, output: O) -> ModelInputsMapper<ChessBoard>
+where
+    I: SparseInputType<RequiredDataType = ChessBoard>,
+    O: OutputBuckets<ChessBoard>,
+{
+    let columns = Shape::new(squares.num_inputs(), 1);
+    let threats = Shape::new(threat_inputs::INPUTS, 1);
+    let inputs = ModelInputs::default()
+        .add_sparse("stm", columns, squares.max_active())
+        .add_sparse("nstm", columns, squares.max_active())
+        .add_sparse(THREAT_LISTS[0], threats, threat_inputs::ROOM)
+        .add_sparse(THREAT_LISTS[1], threats, threat_inputs::ROOM)
+        .add_sparse("buckets", Shape::new(O::BUCKETS, 1), 1)
+        .add_dense("targets", Shape::new(1, 1));
+    let wdl = options.wdl();
+    ModelInputsMapper::build(&inputs, move |position: &ChessBoard, step: Step, lists| {
+        let (((((stm, ntm), stm_threats), ntm_threats), bucket), target) = lists;
+        let mut lists = Lists::new(stm, ntm);
+        squares.map_features(position, |ours, theirs| lists.push(ours, theirs));
+        lists.end();
+        let mut lists = Lists::new(stm_threats, ntm_threats);
+        threat_inputs::list(position, |ours, theirs| lists.push(ours, theirs));
+        lists.end();
+        bucket[0] = i32::from(output.bucket(position));
+        let expected = 1.0 / (1.0 + (-f32::from(position.score()) / SCALE as f32).exp());
+        let part = wdl.blend(step.batch(), step.superbatch(), step.final_superbatch());
+        target[0] = part * position.result() + (1.0 - part) * expected;
+    })
+}
+
+/// Trains a network with threat inputs on the positions of `reader`. The loop
+/// is bullet's, which its value trainer uses too; what to keep of the
+/// training is decided in `checkpoints.rs`.
+fn train_with_threats(
+    options: &Options,
+    optimiser: &mut Optimiser<ExecutionContext, AdamWOptimiser>,
+    batches: ModelInputsMapper<ChessBoard>,
+    reader: impl DataReader<ChessBoard>,
+    format: &[SavedFormat],
+) -> Result<(), String> {
+    std::fs::create_dir_all(&options.out).map_err(|error| format!("{}: {error}", options.out))?;
+    let folder = |superbatch| options.checkpoint(superbatch);
+    let checkpoints = RefCell::new(Checkpoints::new(&folder, options.save_every, format));
+    let batches = Batches {
+        reader,
+        mapper: batches,
+        threads: options.threads,
+    };
+    let schedule = run::TrainingSchedule {
+        steps: options.steps(),
+        lr_schedule: Rate::new(options).boxed(),
+        log_rate: 128,
+        track_grad_norms: false,
+    };
+    run::train(
+        optimiser,
+        schedule,
+        batches,
+        |_, step, loss| checkpoints.borrow_mut().batch_done(step, loss),
+        |optimiser, step| checkpoints.borrow().superbatch_done(optimiser, step),
+    )
+    .map_err(|error| format!("{error:?}"))
+}
+
+/// The evaluation of `fen` by a network with threat inputs, as bullet
+/// computes it.
+fn evaluate_with_threats(
+    optimiser: &Optimiser<ExecutionContext, AdamWOptimiser>,
+    batches: &ModelInputsMapper<ChessBoard>,
+    fen: &str,
+) -> Result<f32, String> {
+    let position: ChessBoard = format!("{fen} | 0 | 0.0")
+        .parse()
+        .map_err(|error| format!("{fen}: {error}"))?;
+    let failed = |error| format!("{fen}: {error:?}");
+    let device = optimiser.device();
+    let pool = HostPool::new(device.clone());
+    let batch = batches.map(&pool, &[position], Step::default(), 1);
+    let batch = batch.and_then(|batch| batch.to_device(&device));
+    let mut evaluator =
+        ModelEvaluator::new(optimiser.definition(), device.clone()).map_err(failed)?;
+    evaluator
+        .load_device_weights(optimiser.weights())
+        .map_err(failed)?;
+    let batch = batch.map_err(failed)?;
+    let outputs = evaluator.evaluate(&batch).map_err(failed)?;
+    match outputs["output"].to_host().map_err(failed)? {
+        TValue::F32(values) => Ok(values[0]),
+        other => Err(format!("{fen}: an output of type {:?}", other.dtype())),
+    }
+}
+
+fn train(options: &Options) -> Result<(), String> {
+    POWER.get_or_init(|| options.power);
+    if options.threats && options.layout == Layout::NONE {
+        return Err("--threats needs king buckets (--buckets kb4, kb8 or kb12)".into());
+    }
+    if options.layout == Layout::NONE {
         run(options, Chess768)
     } else {
         run(options, ChessBucketsMirrored::new(options.layout.squares))
@@ -293,64 +691,27 @@ fn train(options: &Options) -> Result<(), String> {
 
 fn run<I>(options: &Options, inputs: I) -> Result<(), String>
 where
-    I: SparseInputType<RequiredDataType = ChessBoard>,
+    I: SparseInputType<RequiredDataType = ChessBoard> + Copy,
 {
     let hidden = options.hidden;
     let buckets = options.layout.buckets;
     let outputs = options.outputs;
     let factorised = buckets > 1;
     let threats = options.threats;
-    // The inputs after the bucketed ones: the threat and pawn-pair inputs,
-    // with weights of their own (`l0t`).
-    let bucketed = 768 * buckets;
-    let threat_columns = inputs.num_inputs() - bucketed;
-    // The hidden units the threat inputs feed: the first `low` of each
-    // side's layer. When that is not all of them, the layer is two affine
-    // layers on the same inputs, `l0` (the first `low` units, with the
-    // threat columns) and `l0h` (the others, whose threat columns `l0hz`
-    // are held at zero), their outputs one after the other: bullet joins
-    // vectors, not matrices row by row.
-    let low = if threats {
-        options.threat_width.unwrap_or(hidden)
-    } else {
-        hidden
-    };
-    let narrow = low < hidden;
     // The engine sees plain bucketed weights, `hidden` values an input: the
-    // factoriser is added into every bucket's columns, and the two parts of
-    // a narrow layer are joined input by input.
-    let hidden_weights = SavedFormat::id("l0w").transform(move |store, weights| {
-        // The bucketed weights are `buckets` blocks the size of the
-        // factoriser, each of which gets the factoriser added.
-        let with_factoriser = |mut weights: Vec<f32>, id: &str| -> Vec<f32> {
-            if factorised {
-                let shared = store.get(id).values.f32();
-                for block in weights.chunks_mut(shared.len()) {
-                    for (weight, add) in block.iter_mut().zip(shared.iter()) {
-                        *weight += add;
-                    }
+    // factoriser is added into every bucket's columns.
+    let hidden_weights = SavedFormat::id("l0w").transform(move |store, mut weights| {
+        if factorised {
+            // The bucketed weights are `buckets` blocks the size of the
+            // factoriser, each of which gets the factoriser added.
+            let shared = store.get("l0f").values.f32();
+            for block in weights.chunks_mut(shared.len()) {
+                for (weight, add) in block.iter_mut().zip(shared.iter()) {
+                    *weight += add;
                 }
             }
-            weights
-        };
-        let first = with_factoriser(weights, "l0f");
-        if !narrow {
-            return first;
         }
-        let others = with_factoriser(store.get("l0hw").values.f32().to_vec(), "l0hf");
-        first
-            .chunks(low)
-            .zip(others.chunks(hidden - low))
-            .flat_map(|(first, others)| first.iter().chain(others).copied())
-            .collect()
-    });
-    let hidden_biases = SavedFormat::id("l0b").transform(move |store, biases| {
-        if narrow {
-            let others = store.get("l0hb").values.f32().to_vec();
-            biases.into_iter().chain(others).collect()
-        } else {
-            biases
-        }
+        weights
     });
     // bullet keeps the output weights input by input; the engine reads
     // them bucket by bucket, as bullet's output-bucket example saves them.
@@ -386,7 +747,7 @@ where
         let bias = |id, rows| merged(id, rows).round().quantise::<i32>(QS);
         vec![
             hidden_weights.round().quantise::<i16>(QA),
-            hidden_biases.round().quantise::<i16>(QA),
+            SavedFormat::id("l0b").round().quantise::<i16>(QA),
             dense("l1w", first),
             bias("l1b", first),
             dense("l2w", second),
@@ -397,7 +758,7 @@ where
     } else {
         vec![
             hidden_weights.round().quantise::<i16>(QA),
-            hidden_biases.round().quantise::<i16>(QA),
+            SavedFormat::id("l0b").round().quantise::<i16>(QA),
             output_weights,
             SavedFormat::id("l1b").round().quantise::<i16>(QA * QB),
         ]
@@ -406,78 +767,11 @@ where
         save.insert(1, format);
     }
 
-    // The hidden layer, with the factoriser when there are buckets: `l0`,
-    // and `l0h` when the threat inputs feed only the first `low` units.
-    macro_rules! hidden_layer {
-        ($builder:ident) => {{
-            let mut l0 = $builder.new_affine("l0", bucketed, low);
-            if factorised {
-                let shared =
-                    $builder.new_weights("l0f", Shape::new(low, 768), InitSettings::Zeroed);
-                l0.weights = l0.weights + shared.repeat(buckets);
-            }
-            let mut l0h = None;
-            if threats {
-                // The threat columns follow the bucketed ones. bullet keeps a
-                // weight matrix column by column (an input's `hidden` values
-                // together), so the two matrices side by side are their
-                // buffers one after the other: flattened, concatenated, and
-                // read back as one matrix. Started at the bucketed columns'
-                // scale.
-                let init = InitSettings::Normal {
-                    mean: 0.0,
-                    stdev: (2.0 / bucketed as f32).sqrt(),
-                };
-                let extra = $builder.new_weights("l0t", Shape::new(low, threat_columns), init);
-                l0.weights = l0
-                    .weights
-                    .reshape(Shape::new(low * bucketed, 1))
-                    .concat(extra.reshape(Shape::new(low * threat_columns, 1)))
-                    .reshape(Shape::new(low, bucketed + threat_columns));
-                if narrow {
-                    let others = hidden - low;
-                    let mut high = $builder.new_affine("l0h", bucketed, others);
-                    if factorised {
-                        let shared = $builder.new_weights(
-                            "l0hf",
-                            Shape::new(others, 768),
-                            InitSettings::Zeroed,
-                        );
-                        high.weights = high.weights + shared.repeat(buckets);
-                    }
-                    let zeros = $builder.new_weights(
-                        "l0hz",
-                        Shape::new(others, threat_columns),
-                        InitSettings::Zeroed,
-                    );
-                    high.weights = high
-                        .weights
-                        .reshape(Shape::new(others * bucketed, 1))
-                        .concat(zeros.reshape(Shape::new(others * threat_columns, 1)))
-                        .reshape(Shape::new(others, bucketed + threat_columns));
-                    l0h = Some(high);
-                }
-            }
-            (l0, l0h)
-        }};
-    }
-
-    // The hidden layer's output for one side's inputs: with a narrow threat
-    // block, the two parts' outputs one after the other.
-    macro_rules! hidden_forward {
-        ($l0:ident, $l0h:ident, $inputs:expr) => {{
-            let inputs = $inputs;
-            match $l0h {
-                Some(high) => $l0.forward(inputs).concat(high.forward(inputs)),
-                None => $l0.forward(inputs),
-            }
-        }};
-    }
-
     // What every trainer does once built: clipping, then checking or
     // training, then packing the final checkpoint.
     macro_rules! train_with {
-        ($trainer:ident) => {{
+        ($trainer:ident, $output:expr) => {{
+            let batches = threats.then(|| threat_batches(options, inputs, $output));
             if factorised {
                 let clipped = AdamWParams {
                     max_weight: FACTORISED_CLIP,
@@ -486,10 +780,6 @@ where
                 };
                 $trainer.optimiser.set_params_for_weight("l0w", clipped);
                 $trainer.optimiser.set_params_for_weight("l0f", clipped);
-                if narrow {
-                    $trainer.optimiser.set_params_for_weight("l0hw", clipped);
-                    $trainer.optimiser.set_params_for_weight("l0hf", clipped);
-                }
             }
             if threats {
                 let bound = options.threat_clip as f32 / QA as f32;
@@ -499,15 +789,6 @@ where
                     ..Default::default()
                 };
                 $trainer.optimiser.set_params_for_weight("l0t", clipped);
-            }
-            if narrow {
-                // The second part's threat columns stay zero.
-                let zero = AdamWParams {
-                    max_weight: 0.0,
-                    min_weight: 0.0,
-                    ..Default::default()
-                };
-                $trainer.optimiser.set_params_for_weight("l0hz", zero);
             }
             if options.shared_stacks {
                 // Each part within ±0.99, so that their sum, saved as int8
@@ -526,31 +807,25 @@ where
                 let text =
                     std::fs::read_to_string(fens).map_err(|error| format!("{fens}: {error}"))?;
                 for fen in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
-                    println!("{fen} | {:.2}", $trainer.eval(fen) * SCALE as f32);
+                    let output = match &batches {
+                        Some(batches) => evaluate_with_threats(&$trainer.optimiser, batches, fen)?,
+                        None => $trainer.eval(fen),
+                    };
+                    println!("{fen} | {:.2}", output * SCALE as f32);
                 }
                 return Ok(());
+            }
+            if let Some((checkpoint, done)) = &options.resume {
+                $trainer.load_from_checkpoint(checkpoint);
+                println!("going on from superbatch {done}, {checkpoint}");
             }
             let schedule = TrainingSchedule {
                 net_id: options.id.clone(),
                 eval_scale: SCALE as f32,
-                steps: TrainingSteps {
-                    batch_size: 16_384,
-                    batches_per_superbatch: 6_104,
-                    start_superbatch: 1,
-                    end_superbatch: options.superbatches,
-                },
-                // Constant unless --wdl-end is given: from start to end, the
-                // same value when they are equal.
-                wdl_scheduler: wdl::LinearWDL {
-                    start: options.wdl,
-                    end: options.wdl_end.unwrap_or(options.wdl),
-                },
-                lr_scheduler: lr::StepLR {
-                    start: options.lr,
-                    gamma: 0.1,
-                    step: options.lr_step,
-                },
-                save_rate: 10,
+                steps: options.steps(),
+                wdl_scheduler: options.wdl(),
+                lr_scheduler: Rate::new(options),
+                save_rate: options.save_every,
             };
             let settings = LocalSettings {
                 threads: options.threads,
@@ -559,9 +834,14 @@ where
                 batch_queue_size: 64,
             };
             if options.binpacks.is_empty() {
-                let files: Vec<&str> = options.data.iter().map(String::as_str).collect();
-                let data = loader::DirectSequentialDataLoader::new(&files);
-                $trainer.run(&schedule, &settings, &data);
+                let data = Mixed::new(&options.data)?;
+                println!("{} positions of data", data.positions());
+                match batches {
+                    Some(batches) => {
+                        train_with_threats(options, &mut $trainer.optimiser, batches, data, &save)?
+                    }
+                    None => $trainer.run(&schedule, &settings, &data),
+                }
             } else {
                 let files: Vec<&str> = options.binpacks.iter().map(String::as_str).collect();
                 let data = loader::SfBinpackLoader::new_concat_multiple(
@@ -570,7 +850,12 @@ where
                     options.threads,
                     binpack_filter,
                 );
-                $trainer.run(&schedule, &settings, &data);
+                match batches {
+                    Some(batches) => {
+                        train_with_threats(options, &mut $trainer.optimiser, batches, data, &save)?
+                    }
+                    None => $trainer.run(&schedule, &settings, &data),
+                }
             }
             pack_final(options)
         }};
@@ -585,16 +870,16 @@ where
                 .inputs(inputs)
                 .output_buckets(MaterialCount::<$n>)
                 .save_format(&save)
-                .loss_fn(|output, target| output.sigmoid().squared_error(target))
+                .loss_fn(loss)
                 .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
-                    let (l0, l0h) = hidden_layer!(builder);
+                    let l0 = Hidden::new(builder, options);
                     let l1 = builder.new_affine("l1", 2 * hidden, $n);
-                    let stm_hidden = hidden_forward!(l0, l0h, stm_inputs).screlu();
-                    let ntm_hidden = hidden_forward!(l0, l0h, ntm_inputs).screlu();
+                    let stm_hidden = l0.forward(0, stm_inputs);
+                    let ntm_hidden = l0.forward(1, ntm_inputs);
                     l1.forward(stm_hidden.concat(ntm_hidden))
                         .select(output_buckets)
                 });
-            train_with!(trainer)
+            train_with!(trainer, MaterialCount::<$n>)
         }};
     }
 
@@ -606,76 +891,68 @@ where
         ($n:literal, $first:expr, $second:expr) => {{
             let (first, second) = ($first, $second);
             let shared = options.shared_stacks;
+            let sparsity = options.sparsity;
             let mut trainer = ValueTrainerBuilder::default()
                 .dual_perspective()
                 .optimiser(AdamW)
                 .inputs(inputs)
                 .output_buckets(MaterialCount::<$n>)
                 .save_format(&save)
-                .loss_fn(|output, target| output.sigmoid().squared_error(target))
-                .build(move |builder, stm_inputs, ntm_inputs, output_buckets| {
-                    let mut l0 = builder.new_affine("l0", bucketed, hidden);
-                    l0.init_with_effective_input_size(32);
-                    if factorised {
-                        let shared = builder.new_weights(
-                            "l0f",
-                            Shape::new(hidden, 768),
-                            InitSettings::Zeroed,
-                        );
-                        l0.weights = l0.weights + shared.repeat(buckets);
-                    }
-                    // The stacks, layer by layer: an affine holding every
-                    // bucket's weights, its name, and one bucket's input and
-                    // output widths.
-                    let layers = [
-                        ("l1", hidden, first),
-                        ("l2", first, second),
-                        ("l3", second, 1),
-                    ]
-                    .map(|(id, inputs, rows)| {
-                        (builder.new_affine(id, inputs, $n * rows), id, inputs, rows)
-                    });
-                    // A side's accumulator, clipped, its first half times its
-                    // second: the input of the stacks, both sides one after
-                    // the other.
-                    let pairwise = |input| {
-                        let [low, high] = [(0, hidden / 2), (hidden / 2, hidden)]
-                            .map(|(start, end)| l0.slice(start, end).forward(input).crelu());
-                        low * high
-                    };
-                    // Each layer: the stack's own neurons, plus, with
-                    // --shared-stacks, a part every stack shares, which starts
-                    // at zero (a linear sum, so merged into every stack when
-                    // saved, it gives the same network).
-                    let shared_part = |id: &str, inputs: usize, rows: usize, input| {
-                        let weights = builder.new_weights(
-                            format!("{id}fw"),
-                            Shape::new(rows, inputs),
-                            InitSettings::Zeroed,
-                        );
-                        let bias = builder.new_weights(
-                            format!("{id}fb"),
-                            Shape::new(rows, 1),
-                            InitSettings::Zeroed,
-                        );
-                        weights.matmul(input) + bias
-                    };
-                    // Through the bucket's stack, each layer but the first on
-                    // the squared clipped activation of the last.
-                    let mut signal = pairwise(stm_inputs).concat(pairwise(ntm_inputs));
-                    for (depth, (layer, id, inputs, rows)) in layers.into_iter().enumerate() {
-                        if depth > 0 {
-                            signal = signal.screlu();
+                .build_custom(
+                    move |builder, (stm_inputs, ntm_inputs, output_buckets), target| {
+                        let l0 = Hidden::new(builder, options);
+                        // The stacks, layer by layer: an affine holding every
+                        // bucket's weights, its name, and one bucket's input and
+                        // output widths.
+                        let layers = [
+                            ("l1", hidden, first),
+                            ("l2", first, second),
+                            ("l3", second, 1),
+                        ]
+                        .map(|(id, inputs, rows)| {
+                            (builder.new_affine(id, inputs, $n * rows), id, inputs, rows)
+                        });
+                        // Each layer: the stack's own neurons, plus, with
+                        // --shared-stacks, a part every stack shares, which starts
+                        // at zero (a linear sum, so merged into every stack when
+                        // saved, it gives the same network).
+                        let shared_part = |id: &str, inputs: usize, rows: usize, input| {
+                            let weights = builder.new_weights(
+                                format!("{id}fw"),
+                                Shape::new(rows, inputs),
+                                InitSettings::Zeroed,
+                            );
+                            let bias = builder.new_weights(
+                                format!("{id}fb"),
+                                Shape::new(rows, 1),
+                                InitSettings::Zeroed,
+                            );
+                            weights.matmul(input) + bias
+                        };
+                        // Through the bucket's stack, each layer but the first on
+                        // the squared clipped activation of the last.
+                        let products = l0
+                            .pairwise(0, stm_inputs)
+                            .concat(l0.pairwise(1, ntm_inputs));
+                        let mut signal = products;
+                        for (depth, (layer, id, inputs, rows)) in layers.into_iter().enumerate() {
+                            if depth > 0 {
+                                signal = signal.screlu();
+                            }
+                            let mut out = layer.forward(signal).select(output_buckets);
+                            if shared {
+                                out = out + shared_part(id, inputs, rows, signal);
+                            }
+                            signal = out;
                         }
-                        let mut out = layer.forward(signal).select(output_buckets);
-                        if shared {
-                            out = out + shared_part(id, inputs, rows, signal);
+                        let mut loss = loss(signal, target);
+                        if sparsity > 0.0 {
+                            loss = loss + sparsity * products.reduce_sum_rows() / hidden as f32;
                         }
-                        signal = out;
-                    }
-                    signal
-                });
-            train_with!(trainer)
+                        (signal, loss)
+                    },
+                );
+            train_with!(trainer, MaterialCount::<$n>)
         }};
     }
 
@@ -693,15 +970,15 @@ where
                 .optimiser(AdamW)
                 .inputs(inputs)
                 .save_format(&save)
-                .loss_fn(|output, target| output.sigmoid().squared_error(target))
+                .loss_fn(loss)
                 .build(move |builder, stm_inputs, ntm_inputs| {
-                    let (l0, l0h) = hidden_layer!(builder);
+                    let l0 = Hidden::new(builder, options);
                     let l1 = builder.new_affine("l1", 2 * hidden, 1);
-                    let stm_hidden = hidden_forward!(l0, l0h, stm_inputs).screlu();
-                    let ntm_hidden = hidden_forward!(l0, l0h, ntm_inputs).screlu();
+                    let stm_hidden = l0.forward(0, stm_inputs);
+                    let ntm_hidden = l0.forward(1, ntm_inputs);
                     l1.forward(stm_hidden.concat(ntm_hidden))
                 });
-            train_with!(trainer)
+            train_with!(trainer, NoOutputBuckets)
         }
         2 => bucketed_output!(2),
         4 => bucketed_output!(4),
@@ -712,7 +989,7 @@ where
 
 /// Packs the final checkpoint into the engine's network file.
 fn pack_final(options: &Options) -> Result<(), String> {
-    let last = format!("{}/{}-{}", options.out, options.id, options.superbatches);
+    let last = options.checkpoint(options.superbatches);
     let weights = format!("{last}/quantised.bin");
     let bytes = std::fs::read(&weights).map_err(|error| format!("{weights}: {error}"))?;
     let file = netfile::pack(
@@ -755,7 +1032,19 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_shared;
+    use super::{merge_shared, superbatch_of};
+
+    #[test]
+    fn checkpoints_say_their_superbatch() {
+        for (folder, superbatch) in [
+            ("nets/fast-001/fast-001-40", Some(40)),
+            (r"C:\nets\a-b\a-b-320\", Some(320)),
+            ("nets/fast-001/latest", None),
+            ("latest", None),
+        ] {
+            assert_eq!(superbatch_of(folder).ok(), superbatch, "{folder}");
+        }
+    }
 
     #[test]
     fn shared_parts_reach_every_stack() {

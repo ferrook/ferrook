@@ -89,10 +89,50 @@ impl Layout {
         mirrored: true,
     };
 
+    /// Eight buckets, by how often kings stand where (in Lc0's games of
+    /// early 2025, mirrored: 32% on b1, 4 to 11% on each other square of the
+    /// first rank, 21% on the second, 11% on the third, 16% further up).
+    #[rustfmt::skip]
+    pub const KB8: Layout = Layout {
+        name: "kb8",
+        buckets: 8,
+        squares: [
+            0, 1, 2, 3,
+            4, 4, 5, 5,
+            6, 6, 6, 6,
+            7, 7, 7, 7,
+            7, 7, 7, 7,
+            7, 7, 7, 7,
+            7, 7, 7, 7,
+            7, 7, 7, 7,
+        ],
+        mirrored: true,
+    };
+
+    /// Twelve buckets, in PlentyChess's layout (the M7 clean-room report on
+    /// networks): every square of the first two ranks has its own.
+    #[rustfmt::skip]
+    pub const KB12: Layout = Layout {
+        name: "kb12",
+        buckets: 12,
+        squares: [
+             0,  1,  2,  3,
+             4,  5,  6,  7,
+             8,  8,  9,  9,
+            10, 10, 10, 10,
+            11, 11, 11, 11,
+            11, 11, 11, 11,
+            11, 11, 11, 11,
+            11, 11, 11, 11,
+        ],
+        mirrored: true,
+    };
+
+    /// Every layout, for the command line.
+    pub const ALL: [Layout; 4] = [Layout::NONE, Layout::KB4, Layout::KB8, Layout::KB12];
+
     pub fn by_name(name: &str) -> Option<Layout> {
-        [Layout::NONE, Layout::KB4]
-            .into_iter()
-            .find(|layout| layout.name == name)
+        Layout::ALL.into_iter().find(|layout| layout.name == name)
     }
 
     /// The length of bullet's `quantised.bin` for this layout, a hidden
@@ -234,7 +274,7 @@ mod tests {
 
     #[test]
     fn the_layouts_are_consistent() {
-        for layout in [Layout::NONE, Layout::KB4] {
+        for layout in Layout::ALL {
             let used = layout.squares.iter().max().unwrap() + 1;
             assert_eq!(used, layout.buckets, "{}", layout.name);
             for bucket in 0..layout.buckets {

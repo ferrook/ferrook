@@ -7,7 +7,7 @@
 //! layout (see `netfile.rs`).
 //!
 //! ```text
-//! pack --buckets <none|kb4> [--outputs 1] [--stacks <a>x<b>] [--hidden 512] <quantised.bin> <out>
+//! pack --buckets <none|kb4|kb8|kb12> [--outputs 1] [--stacks <a>x<b>] [--hidden 512] <quantised.bin> <out>
 //! ```
 //!
 //! `train` packs its final checkpoint itself; this is for other
@@ -20,7 +20,7 @@ use std::process::ExitCode;
 
 use netfile::Layout;
 
-const USAGE: &str = "usage: pack --buckets <none|kb4> [--outputs <n>] [--stacks <a>x<b>] \
+const USAGE: &str = "usage: pack --buckets <none|kb4|kb8|kb12> [--outputs <n>] [--stacks <a>x<b>] \
                      [--hidden <n>] <quantised.bin> <out>";
 
 fn run(args: &[String]) -> Result<(), String> {

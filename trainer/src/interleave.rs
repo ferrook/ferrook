@@ -11,12 +11,12 @@
 //! ```
 //!
 //! `convert` and `binpack` shuffle what they write, but hold all of it in
-//! memory while they do (32 bytes a position), and `train` reads several
-//! files one after another rather than mixed. So each part (a round of
+//! memory while they do (32 bytes a position). So each part (a round of
 //! games, a month of Lc0 data) is converted on its own and the parts are
 //! merged here, the workflow bullet's documentation recommends ("shuffle the
 //! individual converted files", then "interleave the shuffled files";
-//! `bullet-utils` offers both).
+//! `bullet-utils` offers both). `train` needs no merged file: it mixes the
+//! files it is given as it reads them (`mixed.rs`).
 //!
 //! Each next position comes from an input chosen with probability
 //! proportional to the positions it has left. With inputs of n₁, …, nₖ
