@@ -46,6 +46,9 @@ tunables! {
     /// By how many plies a new result may be shallower than the table's for
     /// the same position and still replace it.
     table_keep = "TableKeep": 5 in 0..=16;
+    /// How many plies of depth an entry of the transposition table loses in worth
+    /// with each search after its own.
+    table_age = "TableAge": 4 in 0..=32;
     /// Half the width of the first aspiration window, in centipawns.
     aspiration_window = "AspirationWindow": 17 in 5..=80;
     /// How much wider it is for larger scores: this times the score's square,

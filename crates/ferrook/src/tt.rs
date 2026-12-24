@@ -5,28 +5,37 @@
 //! The transposition table: results of earlier searches, keyed by Zobrist
 //! key (CPW, "Transposition Table").
 //!
-//! One 16-byte entry per slot. The slot comes from the key by a
-//! multiply-high, which maps keys evenly onto any number of slots, so the
-//! table can use all the memory it is given. A new result replaces the slot's
-//! entry, with two exceptions. A much deeper result of the current search for
-//! the same position stays, unless the new one is exact; one a few plies
-//! deeper goes, as it answered an earlier question, with another window. And
-//! a quiescence search's result, at depth 0, replaces no deeper one of the
-//! current search, whatever its position: there are many times more of them,
-//! and each saves little. Mate scores are stored relative to the node rather
-//! than the root, so that they stay right when the same position is reached
-//! at another distance from the root. An entry also keeps the position's
-//! static evaluation, so that a position met again needs no second one.
+//! Six entries of ten bytes share a bucket of 64 bytes, which a processor
+//! loads at once (CPW, "Transposition Table", section "Bucket Systems"). The
+//! bucket comes from the key's high bits by a multiply-high, which maps keys
+//! evenly onto any number of buckets, so the table can use all the memory it
+//! is given. Of the key an entry keeps the low 16 bits. So about one probe in
+//! ten thousand finds another position's entry, which the search survives: it
+//! checks that a move from the table is legal, and one wrong score among so
+//! many changes hardly anything.
+//!
+//! A new result of a position the bucket holds takes that entry's place, with
+//! two exceptions. A much deeper result of the current search stays, unless
+//! the new one is exact; one a few plies deeper goes, as it answered an
+//! earlier question, with another window. And a quiescence search's result, at
+//! depth 0, never replaces a deeper one. A position new to the bucket takes the
+//! place of the entry worth least, by its depth and by how many searches ago
+//! it was written. There are many times more results of the quiescence search
+//! than others, so they mostly replace each other. Mate scores are stored
+//! relative to the node rather than the root, so that they stay right when the
+//! same position is reached at another distance from the root. An entry also
+//! keeps the position's static evaluation, so that a position met again needs
+//! no second one.
 //!
 //! Several search threads share the table without locks (CPW, "Shared Hash
-//! Table", lockless hashing). An entry is two words: the data (move, score,
-//! depth and flags) and the key XORed with the data. Two threads writing the
-//! same slot at once can leave one's data beside the other's check word;
-//! the XOR then matches neither key, and the entry reads as a miss instead
-//! of as wrong data. The words are atomics with relaxed ordering, which cost
-//! no more than plain loads and stores.
+//! Table"). An entry's data (move, score, depth, flags and evaluation) is one
+//! atomic word, so a thread reads it as another wrote it, never a mixture. Two
+//! threads writing the same place at once can leave one's data beside the
+//! other's part of the key, but that is far rarer than two keys with the same
+//! 16 bits. The atomics' ordering is relaxed, which costs no more than plain
+//! loads and stores.
 
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed};
 
 use ferrook_core::Move;
 
@@ -45,21 +54,24 @@ pub enum Bound {
     Upper,
 }
 
-/// One slot: the packed entry, and the key XORed with it.
+/// How many entries share a bucket.
+const PLACES: usize = 6;
+
+/// Six entries: their packed data, and the low 16 bits of their keys.
 #[derive(Default)]
-struct Slot {
-    check: AtomicU64,
-    data: AtomicU64,
+#[repr(align(64))]
+struct Bucket {
+    data: [AtomicU64; PLACES],
+    keys: [AtomicU16; PLACES],
 }
 
-/// An entry, unpacked from a slot's data word.
+/// An entry's data, unpacked.
 #[derive(Clone, Copy, Default)]
 struct Entry {
-    key: u64,
     best_move: u16,
     score: i16,
     depth: u8,
-    /// The bound in the low two bits (0 marks an empty slot), whether the
+    /// The bound in the low two bits (0 marks an empty place), whether the
     /// position has been on the principal variation in the third, the search
     /// generation in the other five.
     flags: u8,
@@ -71,7 +83,7 @@ struct Entry {
 const NO_EVAL: i16 = i16::MIN;
 
 impl Entry {
-    fn data(self) -> u64 {
+    fn pack(self) -> u64 {
         u64::from(self.best_move)
             | u64::from(self.score as u16) << 16
             | u64::from(self.depth) << 32
@@ -79,11 +91,8 @@ impl Entry {
             | u64::from(self.eval as u16) << 48
     }
 
-    fn read(slot: &Slot) -> Entry {
-        let data = slot.data.load(Relaxed);
-        let check = slot.check.load(Relaxed);
+    fn unpack(data: u64) -> Entry {
         Entry {
-            key: check ^ data,
             best_move: data as u16,
             score: (data >> 16) as u16 as i16,
             depth: (data >> 32) as u8,
@@ -92,10 +101,39 @@ impl Entry {
         }
     }
 
-    fn write(self, slot: &Slot) {
-        let data = self.data();
-        slot.data.store(data, Relaxed);
-        slot.check.store(self.key ^ data, Relaxed);
+    fn is_empty(self) -> bool {
+        self.flags & 3 == 0
+    }
+
+    /// How many searches ago the entry was written, at search `generation`.
+    fn age(self, generation: u8) -> u8 {
+        generation.wrapping_sub(self.flags >> 3) & 31
+    }
+
+    /// What the entry is worth keeping for: the deeper and the newer, the more.
+    fn worth(self, generation: u8) -> i32 {
+        if self.is_empty() {
+            i32::MIN
+        } else {
+            i32::from(self.depth) - tune::table_age() * i32::from(self.age(generation))
+        }
+    }
+}
+
+impl Bucket {
+    /// The place that holds the position with `key`, if any, and its entry.
+    #[inline]
+    fn find(&self, key: u64) -> Option<(usize, Entry)> {
+        (0..PLACES)
+            .filter(|&place| self.keys[place].load(Relaxed) == key as u16)
+            .map(|place| (place, Entry::unpack(self.data[place].load(Relaxed))))
+            .find(|(_, entry)| !entry.is_empty())
+    }
+
+    fn entries(&self) -> impl Iterator<Item = Entry> {
+        self.data
+            .iter()
+            .map(|data| Entry::unpack(data.load(Relaxed)))
     }
 }
 
@@ -157,25 +195,24 @@ impl Hit {
 }
 
 pub struct TranspositionTable {
-    slots: Pages<Slot>,
+    buckets: Pages<Bucket>,
     generation: AtomicU8,
 }
 
 impl TranspositionTable {
-    /// A table of `megabytes` MiB (at least one entry).
+    /// A table of `megabytes` MiB (at least one bucket).
     pub fn new(megabytes: usize) -> TranspositionTable {
-        let count = (megabytes.saturating_mul(1 << 20) / size_of::<Slot>()).max(1);
+        let count = (megabytes.saturating_mul(1 << 20) / size_of::<Bucket>()).max(1);
         TranspositionTable {
-            slots: Pages::new(count, Slot::default),
+            buckets: Pages::new(count, Bucket::default),
             generation: AtomicU8::new(0),
         }
     }
 
     /// Empties the table.
     pub fn clear(&mut self) {
-        for slot in self.slots.iter_mut() {
-            *slot.check.get_mut() = 0;
-            *slot.data.get_mut() = 0;
+        for data in self.buckets.iter_mut().flat_map(|bucket| &mut bucket.data) {
+            *data.get_mut() = 0;
         }
         *self.generation.get_mut() = 0;
     }
@@ -187,27 +224,24 @@ impl TranspositionTable {
             .store((self.generation.load(Relaxed) + 1) & 31, Relaxed);
     }
 
-    fn slot(&self, key: u64) -> &Slot {
-        &self.slots[((u128::from(key) * self.slots.len() as u128) >> 64) as usize]
+    fn bucket(&self, key: u64) -> &Bucket {
+        &self.buckets[((u128::from(key) * self.buckets.len() as u128) >> 64) as usize]
     }
 
-    /// Asks the processor to bring the entry for `key` into its caches, so
+    /// Asks the processor to bring the bucket for `key` into its caches, so
     /// that a probe soon after waits less for memory: as Peter Österlund
     /// describes in "Speculative prefetch" (TalkChess, 28 September 2014),
     /// though he asks earlier still, before the move is known to be legal.
     /// Only a hint: no result depends on it.
     #[inline]
     pub fn prefetch(&self, key: u64) {
-        crate::simd::prefetch(std::ptr::from_ref(self.slot(key)).cast());
+        crate::simd::prefetch(std::ptr::from_ref(self.bucket(key)).cast());
     }
 
     /// The stored result for the position with `key`, probed `ply` plies
     /// from the root.
     pub fn probe(&self, key: u64, ply: usize) -> Option<Hit> {
-        let entry = Entry::read(self.slot(key));
-        if entry.key != key || entry.flags & 3 == 0 {
-            return None;
-        }
+        let (_, entry) = self.bucket(key).find(key)?;
         let bound = match entry.flags & 3 {
             1 => Bound::Exact,
             2 => Bound::Lower,
@@ -242,22 +276,17 @@ impl TranspositionTable {
     /// Stores what a search `ply` plies from the root found for the position
     /// with `key`.
     pub fn store(&self, key: u64, ply: usize, found: Hit) {
-        let slot = self.slot(key);
-        let old = Entry::read(slot);
+        let bucket = self.bucket(key);
         let generation = self.generation.load(Relaxed);
-        if old.flags & 3 != 0 && found.depth < old.depth {
-            let same = old.key == key;
-            let current = old.flags >> 3 == generation;
-            let keeps = if found.depth == 0 {
-                same || current
-            } else {
-                same && current
+        let old = bucket.find(key);
+        if let Some((_, old)) = old
+            && found.depth < old.depth
+            && (found.depth == 0
+                || old.age(generation) == 0
                     && found.bound != Bound::Exact
-                    && i32::from(found.depth) + tune::table_keep() < i32::from(old.depth)
-            };
-            if keeps {
-                return;
-            }
+                    && i32::from(found.depth) + tune::table_keep() < i32::from(old.depth))
+        {
+            return;
         }
         let bound_bits = match found.bound {
             Bound::Exact => 1,
@@ -265,33 +294,41 @@ impl TranspositionTable {
             Bound::Upper => 3,
         };
         // Keep the old move when this search found none for the position.
-        let best_move = match found.best_move {
-            Some(mv) => mv.to_bits(),
-            None if old.key == key => old.best_move,
-            None => 0,
+        let best_move = match (found.best_move, old) {
+            (Some(mv), _) => mv.to_bits(),
+            (None, Some((_, old))) => old.best_move,
+            (None, None) => 0,
         };
-        Entry {
-            key,
+        let place = old.map_or_else(
+            || {
+                let worths = bucket.entries().map(|entry| entry.worth(generation));
+                let (_, place) = worths.zip(0..).min().expect("a bucket has places");
+                place
+            },
+            |(place, _)| place,
+        );
+        let entry = Entry {
             best_move,
             score: score_to_table(found.score, ply) as i16,
             depth: found.depth,
             flags: bound_bits | u8::from(found.was_pv) << 2 | generation << 3,
             eval: found.eval.map_or(NO_EVAL, |eval| eval as i16),
-        }
-        .write(slot);
+        };
+        bucket.data[place].store(entry.pack(), Relaxed);
+        bucket.keys[place].store(key as u16, Relaxed);
     }
 
-    /// How full the table is, in thousandths, judged from its first
-    /// thousand slots: those written during the current search.
+    /// How full the table is, in thousandths, judged from about its first
+    /// thousand entries: those written during the current search.
     pub fn hashfull(&self) -> usize {
-        let sample = &self.slots[..self.slots.len().min(1000)];
+        let sample = &self.buckets[..self.buckets.len().min(1000 / PLACES)];
         let generation = self.generation.load(Relaxed);
         let current = sample
             .iter()
-            .map(Entry::read)
-            .filter(|entry| entry.flags & 3 != 0 && entry.flags >> 3 == generation)
+            .flat_map(Bucket::entries)
+            .filter(|entry| !entry.is_empty() && entry.age(generation) == 0)
             .count();
-        current * 1000 / sample.len()
+        current * 1000 / (PLACES * sample.len())
     }
 }
 
@@ -320,7 +357,7 @@ fn score_from_table(score: i32, ply: usize) -> i32 {
     }
 }
 
-const _: () = assert!(size_of::<Slot>() == 16);
+const _: () = assert!(size_of::<Bucket>() == 64);
 const _: () = assert!(MAX_PLY < 256);
 
 #[cfg(test)]
@@ -356,7 +393,10 @@ mod tests {
             table.store(position.key(), 0, hit);
             assert_eq!(table.probe(position.key(), 0).unwrap().eval, eval);
         }
+        // A key that differs in the part an entry keeps, and one that belongs
+        // in another bucket.
         assert!(table.probe(position.key() ^ 1, 0).is_none());
+        assert!(table.probe(position.key() ^ (1 << 63), 0).is_none());
         table.clear();
         assert!(table.probe(position.key(), 0).is_none());
     }
@@ -377,16 +417,10 @@ mod tests {
                 assert_eq!(hit.refine(eval), eval);
             }
         }
-        // Any search of the position takes its place, a quiescence search
-        // too; a result of another position in this search does not make way.
+        // Any search of the position takes its place, a quiescence search too.
         table.store(7, 0, found(None, 12, 0, Bound::Lower));
         let hit = table.probe(7, 0).unwrap();
         assert!(hit.has_score() && hit.fails(11, 12));
-        table.store(8, 0, found(None, 50, 1, Bound::Exact));
-        let same_slot =
-            (0..).find(|key| std::ptr::eq(table.slot(*key), table.slot(8)) && *key != 8);
-        table.store_eval(same_slot.unwrap(), 3, false);
-        assert_eq!(table.probe(8, 0).unwrap().score, 50);
         // Every score a search can store counts as one.
         for score in [-MATE, -1, 0, MATE] {
             table.store(9, 0, found(None, score, 3, Bound::Exact));
@@ -446,27 +480,58 @@ mod tests {
     }
 
     #[test]
-    fn a_quiescence_result_replaces_no_deeper_one_of_the_same_search() {
-        // One slot for every key.
-        let table = TranspositionTable::new(0);
+    fn a_quiescence_result_replaces_no_deeper_one_of_the_same_position() {
+        let table = TranspositionTable::new(1);
         table.new_search();
         table.store(7, 0, found(None, 50, 4, Bound::Lower));
-        // Not for the same position, even exact, nor for another one.
         table.store(7, 0, found(None, 10, 0, Bound::Exact));
         assert_eq!(table.probe(7, 0).unwrap().depth, 4);
-        table.store(8, 0, found(None, 10, 0, Bound::Exact));
-        assert!(table.probe(8, 0).is_none());
-        // A later search's replaces another position's, not the same one's.
         table.new_search();
         table.store(7, 0, found(None, 10, 0, Bound::Exact));
         assert_eq!(table.probe(7, 0).unwrap().depth, 4);
+        // The main search's replaces a quiescence search's.
         table.store(8, 0, found(None, 10, 0, Bound::Exact));
-        assert_eq!(table.probe(8, 0).unwrap().depth, 0);
-        // The main search's replaces a quiescence search's, and another
-        // position's whatever its depth.
-        table.store(7, 0, found(None, 50, 9, Bound::Lower));
         table.store(8, 0, found(None, 10, 1, Bound::Upper));
         assert_eq!(table.probe(8, 0).unwrap().depth, 1);
+    }
+
+    #[test]
+    fn the_entry_worth_least_gives_way() {
+        // One bucket for every key.
+        let table = TranspositionTable::new(0);
+        table.new_search();
+        let depths = |keys: std::ops::Range<u64>| -> Vec<Option<u8>> {
+            keys.map(|key| table.probe(key, 0).map(|hit| hit.depth))
+                .collect()
+        };
+        // Empty places first.
+        for (key, depth) in (1..).zip([9, 3, 0, 7, 5, 2]) {
+            table.store(key, 0, found(None, 0, depth, Bound::Exact));
+        }
+        assert_eq!(depths(1..7), [9, 3, 0, 7, 5, 2].map(Some));
+        // Then the shallowest, however shallow the new result.
+        table.store(7, 0, found(None, 0, 0, Bound::Exact));
+        assert_eq!(
+            depths(1..8),
+            [Some(9), Some(3), None, Some(7), Some(5), Some(2), Some(0)]
+        );
+        table.store(8, 0, found(None, 0, 4, Bound::Exact));
+        assert_eq!(depths(7..9), [None, Some(4)]);
+        // After more searches an old entry is worth less than a new one of
+        // the same depth, and in the end less than any new one.
+        table.store(6, 0, found(None, 0, 4, Bound::Exact));
+        assert_eq!(depths(1..3), [Some(9), Some(3)]);
+        for _ in 0..9 / tune::table_age() + 1 {
+            table.new_search();
+        }
+        for key in 11..16 {
+            table.store(key, 0, found(None, 0, 0, Bound::Exact));
+        }
+        assert_eq!(depths(11..16), [Some(0); 5]);
+        assert_eq!(depths(1..2), [Some(9)]);
+        table.store(16, 0, found(None, 0, 0, Bound::Exact));
+        assert_eq!(depths(1..2), [None]);
+        assert_eq!(depths(11..17), [Some(0); 6]);
     }
 
     #[test]
@@ -479,32 +544,16 @@ mod tests {
     }
 
     #[test]
-    fn a_torn_entry_reads_as_a_miss() {
-        // One thread's data beside another's check word, as two threads
-        // writing the same slot at once can leave it: no key matches.
-        let table = TranspositionTable::new(1);
-        table.store(5, 0, found(None, 100, 4, Bound::Exact));
-        let slot = table.slot(5);
-        let other = Entry {
-            key: 6,
-            best_move: 0,
-            score: -300,
-            depth: 9,
-            flags: 2,
-            eval: 0,
-        };
-        slot.data.store(other.data(), Relaxed);
-        assert!(table.probe(5, 0).is_none());
-        assert!(table.probe(6, 0).is_none());
-    }
-
-    #[test]
-    fn threads_sharing_the_table_never_read_another_positions_entry() {
-        // Each key's score is a function of the key. Four threads store and
-        // probe keys that all land in the same few slots: every hit must
-        // carry its own key's score, whatever the interleaving.
+    fn threads_sharing_the_table_read_whole_entries() {
+        // Every score stored goes with one depth and one bound. Four threads
+        // store and probe keys of one bucket: a hit may belong to another key,
+        // if two threads wrote the same place at once, but its parts must
+        // belong together.
         let table = TranspositionTable::new(0);
-        let score = |key: u64| (key % 2_000) as i32 - 1_000;
+        let entry = |key: u64| {
+            let bound = [Bound::Exact, Bound::Lower, Bound::Upper][key as usize % 3];
+            found(None, key as i32 * 100, key as u8, bound)
+        };
         let rounds = if cfg!(debug_assertions) {
             20_000
         } else {
@@ -520,9 +569,10 @@ mod tests {
                         x ^= x >> 7;
                         x ^= x << 17;
                         let key = x % 64 + 1;
-                        table.store(key, 0, found(None, score(key), 3, Bound::Exact));
+                        table.store(key, 0, entry(key));
                         if let Some(hit) = table.probe(key ^ 1, 0) {
-                            assert_eq!(hit.score, score(key ^ 1));
+                            let whole = entry(u64::from(hit.depth));
+                            assert_eq!((hit.score, hit.bound), (whole.score, whole.bound));
                         }
                     }
                 });
