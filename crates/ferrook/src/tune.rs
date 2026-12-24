@@ -63,6 +63,12 @@ tunables! {
     /// How far reverse futility pruning's score lies from beta towards the
     /// evaluation, in 1/64.
     rfp_blend = "RfpBlend": 27 in 0..=64;
+    /// The margin of reverse futility pruning in check, in centipawns per ply,
+    /// there for the table's score.
+    rfp_check_margin = "RfpCheckMargin": 195 in 20..=400;
+    /// How many plies deeper reverse futility pruning goes for a side that is
+    /// improving.
+    rfp_improve_depth = "RfpImproveDepth": 3 in 0..=8;
     /// How much of a fail-high score's part above beta is taken off at depth 1,
     /// less at greater ones, in 1/64 of the score's own weight.
     temper_main = "TemperMain": 93 in 0..=256;
@@ -73,6 +79,8 @@ tunables! {
     null_move_base = "NullMoveBase": 4657 in 1024..=8192;
     /// The same per ply of depth.
     null_move_per_depth = "NullMovePerDepth": 307 in 64..=768;
+    /// How many centipawns of the evaluation above beta make it a ply more.
+    null_move_lead = "NullMoveLead": 150 in 40..=800;
     /// How far below beta the evaluation may lie for a null move, in
     /// centipawns.
     null_move_margin = "NullMoveMargin": -32 in -200..=200;
@@ -158,6 +166,9 @@ tunables! {
     futility_base = "FutilityBase": 123 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.
     futility_per_depth = "FutilityPerDepth": 96 in 20..=200;
+    /// The futility margin of captures that lose material, in 1/64 of that of
+    /// quiet moves.
+    losing_futility = "LosingFutility": 64 in 0..=256;
     /// Late-move pruning keeps this many quiet moves,
     lmp_base = "LmpBase": 6 in 0..=12;
     /// plus this many sixteenths of the square of the depth,
@@ -170,6 +181,9 @@ tunables! {
     /// A capture may lose this many centipawns per ply of depth squared by
     /// static exchange evaluation before SEE pruning skips it.
     see_capture_margin = "SeeCaptureMargin": 37 in 5..=100;
+    /// What a quiet move that gives check may lose in an exchange, in 1/64 of
+    /// what a capture may.
+    see_check_share = "SeeCheckShare": 50 in 0..=256;
     /// The value of a knight in an exchange, where a pawn's is 100.
     see_knight = "SeeKnight": 294 in 150..=600;
     /// The same of a bishop.
