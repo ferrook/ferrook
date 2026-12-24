@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Reading Ferrook's game records as training positions, shared by
-//! `convert` and `pool`.
+//! `convert`, `pool` and `train --games`.
 //!
 //! Every position of every game is replayed, each move checked for
 //! legality, and kept unless:
@@ -20,7 +20,7 @@
 //! over the king buckets.
 
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read};
 
 use bulletformat::ChessBoard;
 use ferrook_core::record::{GameRecord, GameResult};
@@ -90,6 +90,7 @@ impl Counts {
 
     /// The counts in one line; positions scored beyond `max_score` were left
     /// out.
+    #[allow(dead_code)] // `train` counts none.
     pub fn summary(&self, max_score: i32) -> String {
         let share = |n: u64| 100.0 * n as f64 / self.positions.max(1) as f64;
         format!(
@@ -118,6 +119,7 @@ impl Counts {
 /// training on, in the games' order; `turns` chooses the symmetries. A file
 /// cut short, for example while it was still being written, is read up to
 /// its last whole game.
+#[allow(dead_code)] // `train` reads its files a stretch at a time.
 pub fn read(
     input: &str,
     rules: &Keep,
@@ -126,9 +128,25 @@ pub fn read(
     mut keep: impl FnMut(ChessBoard),
 ) -> io::Result<()> {
     let mut reader = BufReader::new(File::open(input)?);
+    replay(&mut reader, input, rules, turns, counts, |board, _| {
+        keep(board);
+    });
+    Ok(())
+}
+
+/// Does the work of [`read`] for the games in `reader`, which come from the
+/// file `input`, and lends `keep` the generator that chooses the symmetries.
+pub fn replay(
+    reader: &mut impl Read,
+    input: &str,
+    rules: &Keep,
+    turns: &mut SplitMix64,
+    counts: &mut Counts,
+    mut keep: impl FnMut(ChessBoard, &mut SplitMix64),
+) {
     let before = counts.games;
     loop {
-        let record = match GameRecord::read_from(&mut reader) {
+        let record = match GameRecord::read_from(reader) {
             Ok(Some(record)) => record,
             Ok(None) => break,
             Err(error) => {
@@ -174,17 +192,12 @@ pub fn read(
                     0
                 };
                 counts.turned += u64::from(transform != 0);
-                keep(to_chess_board(
-                    &position,
-                    white_score,
-                    white_result,
-                    transform,
-                ));
+                let board = to_chess_board(&position, white_score, white_result, transform);
+                keep(board, turns);
                 counts.kept += 1;
             }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

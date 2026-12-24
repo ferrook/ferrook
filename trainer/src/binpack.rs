@@ -7,18 +7,16 @@
 //! every core.
 //!
 //! ```text
-//! binpack --out <file> [--sample <fraction>] [--max <n>] [--threads <n>] [--seed <n>] [--clamp] [--augment] <binpack>...
+//! binpack --out <file> [--noisy | --tree] [--sample <fraction>] [--part <i>/<n>] [--max <n>] [--threads <n>] [--seed <n>] [--clamp] [--augment] <binpack>...
 //! binpack --stats [--threads <n>] <binpack>...
 //! ```
 //!
-//! `train --binpack` reads binpacks directly, but its loader decodes them
-//! on about two cores, so the GPU waits most of the time. Converting once
-//! lets `train --data` read the positions at the GPU's pace.
+//! `train --binpack` decodes games on the way instead, which needs less disk
+//! but some cores all the time; positions that no game led to take as much
+//! room in a binpack as in a record.
 //!
-//! One thread reads the files chunk by chunk (a binpack is a series of
-//! chunks, each decodable alone: the bytes "BINP", the payload's length as
-//! a little-endian `u32`, then the payload), and the others decode the
-//! chunks. The reader parses the chunk headers itself rather than through
+//! One thread reads the files chunk by chunk (see `packs.rs`), and the others
+//! decode the chunks. The reader parses the chunk headers itself rather than through
 //! sfbinpack's `read_chunk_into`, which seeks to the end of the file and
 //! back before every chunk; through a buffered reader that discards the
 //! buffer each time, and January 2025 alone has 6.6 million chunks. A
@@ -28,8 +26,29 @@
 //! draws its random numbers from the seed and the chunk's index, and the
 //! results are put back in chunk order, so the output depends only on the
 //! input and the options, not on how the threads ran. The kept positions,
-//! held in memory at 32 bytes each, are shuffled, cut to `--max` if given,
-//! and written.
+//! held in memory at 32 bytes each (and for a moment twice over, when the
+//! threads' results are put together), are shuffled, cut to `--max` if
+//! given, and written.
+//!
+//! The input `-` is what comes in through a pipe, so that a month can be
+//! converted while it is downloaded, without room for it on the disk. The
+//! bytes read are printed, to compare with the file's size.
+//!
+//! `--part <i>/<n>` takes only every n-th chunk, from the i-th on: a month
+//! of Lc0 data too large for the memory becomes n shuffled files, each
+//! spread over the whole month, which `train` mixes (`mixed.rs`).
+//!
+//! `--noisy` keeps the other positions out of check: those played on with a
+//! capture, a promotion, castling or en passant. A search asks for the
+//! evaluation of such positions as well, and a network trained without them
+//! judges them far worse. In a file of their own, `train` can mix them with
+//! the quiet ones.
+//!
+//! `--tree` reads positions that a search met, not a game (such as the sets
+//! sf-searchtree and t80-randmove, scored by an Lc0 network): it keeps all
+//! but those in check. They have no result; each gets one drawn at random
+//! with the mean the network expects, which follows from the score (see
+//! `expected.rs`). `train --scored` trains on that mean instead.
 //!
 //! `--clamp` keeps the positions the filter drops only for their score
 //! (beyond 3,000 centipawns), with the score clamped to ±3,000: nearly
@@ -58,20 +77,27 @@ use sfbinpack::chess::{color::Color, piecetype::PieceType};
 use sfbinpack::{ChunkReader, TrainingDataEntry};
 
 mod board;
+mod expected;
 mod filter;
+mod packs;
 mod symmetry;
 
 use filter::{DECISIVE, Verdict, verdict};
+use packs::{HEADER, payload, random_symmetry, to_chess_board};
 
-const USAGE: &str = "usage: binpack (--out <file> | --stats) [--sample <fraction>] [--max <n>] [--threads <n>] [--seed <n>] [--clamp] [--augment] <binpack>...";
+const USAGE: &str = "usage: binpack (--out <file> | --stats) [--noisy | --tree] [--sample <fraction>] [--part <i>/<n>] [--max <n>] [--threads <n>] [--seed <n>] [--clamp] [--augment] <binpack>...";
 
 struct Options {
     out: String,
     inputs: Vec<String>,
     sample: f64,
+    /// Of every `part.1` chunks, only number `part.0`, from 0.
+    part: (u64, u64),
     max: Option<usize>,
     threads: usize,
     seed: u64,
+    noisy: bool,
+    tree: bool,
     clamp: bool,
     augment: bool,
     stats: bool,
@@ -82,9 +108,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
         out: String::new(),
         inputs: Vec::new(),
         sample: 1.0,
+        part: (0, 1),
         max: None,
         threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
         seed: 1,
+        noisy: false,
+        tree: false,
         clamp: false,
         augment: false,
         stats: false,
@@ -96,6 +125,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
             continue;
         }
         match arg.as_str() {
+            "--noisy" => {
+                options.noisy = true;
+                continue;
+            }
+            "--tree" => {
+                options.tree = true;
+                continue;
+            }
             "--clamp" => {
                 options.clamp = true;
                 continue;
@@ -115,6 +152,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--out" => options.out = value.clone(),
             "--sample" => options.sample = value.parse().map_err(|_| bad())?,
+            "--part" => {
+                let (part, parts) = value.split_once('/').ok_or_else(bad)?;
+                let part: u64 = part.parse().map_err(|_| bad())?;
+                let parts: u64 = parts.parse().map_err(|_| bad())?;
+                if !(1..=parts).contains(&part) {
+                    return Err(bad());
+                }
+                options.part = (part - 1, parts);
+            }
             "--max" => options.max = Some(value.parse().map_err(|_| bad())?),
             "--threads" => options.threads = value.parse::<usize>().map_err(|_| bad())?.max(2),
             "--seed" => options.seed = value.parse().map_err(|_| bad())?,
@@ -123,6 +169,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if options.inputs.is_empty() || options.out.is_empty() != options.stats {
         return Err("give at least one binpack, and either --out or --stats".into());
+    }
+    if options.noisy && options.tree {
+        return Err("--noisy and --tree exclude each other".into());
     }
     if !(options.sample > 0.0 && options.sample <= 1.0) {
         return Err("--sample must lie in (0, 1]".into());
@@ -135,7 +184,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
 struct Stats {
     /// By output bucket of eight, the positions of each verdict, in the
     /// order of [`Verdict`].
-    by_bucket: [[u64; 5]; 8],
+    by_bucket: [[u64; 6]; 8],
     /// Quiet positions from ply 16 on, not in check, of at most nine
     /// pieces: [no king on its own first rank, a king on it] by [kept,
     /// dropped for its score].
@@ -176,19 +225,20 @@ impl Stats {
 
     fn print(&self) {
         println!(
-            "output bucket (pieces)      kept       early       check       noisy    decisive   decisive share of trainable"
+            "output bucket (pieces)      kept       early       check       noisy    decisive    left out   decisive share of trainable"
         );
         for (bucket, counts) in self.by_bucket.iter().enumerate() {
             let low = 2 + 4 * bucket;
             let trainable = counts[0] + counts[4];
             println!(
-                "{bucket} ({low:>2}-{:>2}) {:>14} {:>11} {:>11} {:>11} {:>11} {:>10.2}%",
+                "{bucket} ({low:>2}-{:>2}) {:>14} {:>11} {:>11} {:>11} {:>11} {:>11} {:>10.2}%",
                 (low + 3).min(32),
                 counts[0],
                 counts[1],
                 counts[2],
                 counts[3],
                 counts[4],
+                counts[5],
                 100.0 * counts[4] as f64 / trainable.max(1) as f64
             );
         }
@@ -209,37 +259,15 @@ impl Stats {
     }
 }
 
-/// The entry as bullet's record, made as `convert` makes its records
-/// (`board::record`), its score clamped to ±3,000 (which changes only the
-/// positions `--clamp` keeps). A binpack gives the score and the result (1,
-/// 0 or -1) for the side to move, the record takes them for White.
-fn to_chess_board(entry: &TrainingDataEntry, transform: u8) -> ChessBoard {
-    let position = &entry.pos;
-    let colours = [Color::White, Color::Black].map(|colour| position.pieces_bb(colour).bits());
-    let kinds = [
-        PieceType::Pawn,
-        PieceType::Knight,
-        PieceType::Bishop,
-        PieceType::Rook,
-        PieceType::Queen,
-        PieceType::King,
-    ]
-    .map(|kind| position.pieces_bb_type(kind).bits());
-    let side = usize::from(position.side_to_move().ordinal());
-    let score = entry.score.clamp(-DECISIVE, DECISIVE);
-    let (white_score, white_points) = if side == 0 {
-        (score, entry.result)
-    } else {
-        (-score, -entry.result)
-    };
-    board::record(
-        colours,
-        kinds,
-        side,
-        white_score,
-        f32::from(white_points + 1) / 2.0,
-        transform,
-    )
+/// A result (1, 0 or -1) for a position without a game, scored `score` for
+/// the side to move: one of the two nearest its expectation, drawn so that the
+/// mean is right.
+fn drawn_result(score: i16, expected: &[f64], rng: &mut SplitMix64) -> i16 {
+    let points = expected[usize::from(score.unsigned_abs().min(i16::MAX as u16))];
+    let points = if score < 0 { 2.0 - points } else { points };
+    let chance = points - points.floor();
+    let more = ((rng.next_u64() >> 11) as f64 / (1u64 << 53) as f64) < chance;
+    points.floor() as i16 + i16::from(more) - 1
 }
 
 /// What one decoding thread produced: kept positions by chunk index, the
@@ -252,10 +280,12 @@ fn run(options: &Options) -> io::Result<()> {
     let (sender, receiver) = mpsc::sync_channel::<(u64, Vec<u8>)>(2 * options.threads);
     let receiver = Mutex::new(receiver);
     let threshold = (options.sample * 2f64.powi(64)).min(u64::MAX as f64) as u64;
+    let expected = expected::doubled_points();
+    let mut bytes = 0;
     let (parts, chunks) = std::thread::scope(|scope| -> io::Result<(Vec<Part>, u64)> {
         let workers: Vec<_> = (0..options.threads - 1)
             .map(|_| {
-                let receiver = &receiver;
+                let (receiver, expected) = (&receiver, &expected);
                 scope.spawn(move || -> Part {
                     let mut out = Vec::new();
                     let (mut entries, mut passed) = (0u64, 0u64);
@@ -269,50 +299,61 @@ fn run(options: &Options) -> io::Result<()> {
                         let mut reader = ChunkReader::default();
                         let mut boards = Vec::new();
                         while reader.has_next(&chunk) {
-                            let entry = reader.next(&chunk);
+                            let mut entry = reader.next(&chunk);
                             entries += 1;
                             let verdict = verdict(&entry);
                             if options.stats {
                                 stats.add(&entry, verdict);
                                 continue;
                             }
-                            let keep = verdict == Verdict::Kept
-                                || (options.clamp && verdict == Verdict::Decisive);
+                            let decisive = entry.score.unsigned_abs() > DECISIVE.unsigned_abs();
+                            let keep = if options.noisy {
+                                verdict == Verdict::Noisy && (options.clamp || !decisive)
+                            } else if options.tree {
+                                !matches!(verdict, Verdict::Check | Verdict::LeftOut)
+                            } else {
+                                verdict == Verdict::Kept
+                                    || (options.clamp && verdict == Verdict::Decisive)
+                            };
                             if keep {
                                 passed += 1;
                                 if options.sample >= 1.0 || rng.next_u64() < threshold {
-                                    let pawns = entry
-                                        .pos
-                                        .pieces_bb_color(Color::White, PieceType::Pawn)
-                                        .bits()
-                                        | entry
-                                            .pos
-                                            .pieces_bb_color(Color::Black, PieceType::Pawn)
-                                            .bits();
-                                    let transform = if options.augment
-                                        && pawns == 0
-                                        && entry.pos.castling_rights().count_ones() == 0
-                                    {
-                                        (rng.next_u64() % 8) as u8
+                                    let transform = if options.augment {
+                                        random_symmetry(&entry, &mut rng)
                                     } else {
                                         0
                                     };
+                                    if options.tree {
+                                        entry.result =
+                                            drawn_result(entry.score, expected, &mut rng);
+                                    }
                                     boards.push(to_chess_board(&entry, transform));
                                 }
                             }
                         }
+                        boards.shrink_to_fit();
                         out.push((index, boards));
                     }
                     (out, entries, passed, stats)
                 })
             })
             .collect();
-        let mut index = 0u64;
+        let (part, parts) = options.part;
+        let (mut index, mut taken) = (0u64, 0);
         for path in &options.inputs {
-            let mut file = BufReader::with_capacity(1 << 20, File::open(path)?);
+            let input: Box<dyn Read> = if path == "-" {
+                Box::new(io::stdin())
+            } else {
+                Box::new(File::open(path)?)
+            };
+            let mut file = BufReader::with_capacity(1 << 20, input);
             while let Some(chunk) = next_chunk(&mut file)? {
-                if sender.send((index, chunk)).is_err() {
-                    break;
+                bytes += 8 + chunk.len();
+                if index % parts == part {
+                    taken += 1;
+                    if sender.send((index, chunk)).is_err() {
+                        break;
+                    }
                 }
                 index += 1;
             }
@@ -322,7 +363,7 @@ fn run(options: &Options) -> io::Result<()> {
             .into_iter()
             .map(|worker| worker.join().expect("a decoding thread panicked"))
             .collect();
-        Ok((parts, index))
+        Ok((parts, taken))
     })?;
 
     let entries: u64 = parts.iter().map(|part| part.1).sum();
@@ -362,13 +403,20 @@ fn run(options: &Options) -> io::Result<()> {
     drop(output);
 
     eprintln!(
-        "{chunks} chunks, {entries} positions; {passed} passed the filter ({:.1}%), {} written \
-         (sample {}, max {}, clamp {}, augment {}); decoded in {decoded:.0} s on {} threads ({:.1} M positions/s), \
+        "{chunks} chunks of {bytes} bytes read, {entries} positions; {passed} passed the filter ({:.1}%), {} written \
+         (sample {}, max {}, noisy {}, clamp {}, augment {}); decoded in {decoded:.0} s on {} threads ({:.1} M positions/s), \
          {:.0} s in all",
         100.0 * passed as f64 / entries.max(1) as f64,
         boards.len(),
         options.sample,
         options.max.map_or("none".into(), |max| max.to_string()),
+        if options.noisy {
+            "only"
+        } else if options.tree {
+            "kept (search samples)"
+        } else {
+            "left out"
+        },
         if options.clamp { "on" } else { "off" },
         if options.augment { "on" } else { "off" },
         options.threads - 1,
@@ -380,7 +428,7 @@ fn run(options: &Options) -> io::Result<()> {
 
 /// The next chunk's payload, or `None` at the end of the file.
 fn next_chunk(file: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
-    let mut header = [0u8; 8];
+    let mut header = [0u8; HEADER];
     let mut filled = 0;
     while filled < header.len() {
         match file.read(&mut header[filled..])? {
@@ -394,22 +442,9 @@ fn next_chunk(file: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
             n => filled += n,
         }
     }
-    if &header[..4] != b"BINP" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "a chunk without the BINP mark",
-        ));
-    }
-    let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-    if size > 100 << 20 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "a chunk over 100 MiB",
-        ));
-    }
-    let mut payload = vec![0u8; size];
-    file.read_exact(&mut payload)?;
-    Ok(Some(payload))
+    let mut chunk = vec![0u8; payload(header)?];
+    file.read_exact(&mut chunk)?;
+    Ok(Some(chunk))
 }
 
 fn main() -> ExitCode {
@@ -456,6 +491,22 @@ mod tests {
     }
 
     #[test]
+    fn results_are_drawn_with_the_expected_mean() {
+        let expected = expected::doubled_points();
+        let mut rng = SplitMix64::new(5);
+        for score in [i16::MIN, -3_000, -331, -40, 0, 1, 120, 331, 700, i16::MAX] {
+            let draws = 200_000;
+            let total: i64 = (0..draws)
+                .map(|_| i64::from(drawn_result(score, &expected, &mut rng)))
+                .sum();
+            let size = usize::from(score.unsigned_abs().min(i16::MAX as u16));
+            let q = (expected[size] - 1.0) * f64::from(score.signum());
+            let mean = total as f64 / f64::from(draws);
+            assert!((mean - q).abs() < 0.006, "{score}: {mean}, not {q}");
+        }
+    }
+
+    #[test]
     fn binpack_entries_convert_as_game_records_do() {
         // Positions of random games, given as binpack entries scored and
         // decided for the side to move, become the records `convert` makes
@@ -497,5 +548,62 @@ mod tests {
             }
         }
         assert!(checked > 20_000, "{checked} records");
+    }
+
+    #[test]
+    fn parts_share_out_the_chunks() {
+        // Seven chunks of ten positions, told apart by their scores.
+        let folder = std::env::temp_dir().join(format!("ferrook-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let square = |name| sfbinpack::chess::coords::Square::from_string(name).unwrap();
+        let mut file = Vec::new();
+        for chunk in 0..7 {
+            let mut writer = sfbinpack::CompressedTrainingDataEntryWriter::new_in_memory().unwrap();
+            for score in 10 * chunk..10 * chunk + 10 {
+                let fen = "k7/8/8/8/8/8/8/K6R w - - 0 20";
+                writer
+                    .write_entry(&TrainingDataEntry {
+                        pos: sfbinpack::chess::position::Position::from_fen(fen).unwrap(),
+                        mv: sfbinpack::chess::r#move::Move::normal(square("h1"), square("h2")),
+                        score,
+                        ply: 40,
+                        result: 0,
+                    })
+                    .unwrap();
+            }
+            file.extend(writer.into_bytes().unwrap());
+        }
+        std::fs::write(path("in"), file).unwrap();
+        let scores = |part: &str| {
+            let args = [
+                "--out",
+                &path("out"),
+                "--threads",
+                "3",
+                "--part",
+                part,
+                &path("in"),
+            ];
+            run(&parse(&args.map(String::from)).unwrap()).unwrap();
+            let mut scores: Vec<i16> = std::fs::read(path("out"))
+                .unwrap()
+                .chunks(size_of::<ChessBoard>())
+                .map(|record| i16::from_le_bytes([record[24], record[25]]))
+                .collect();
+            scores.sort_unstable();
+            scores
+        };
+        assert_eq!(scores("1/1"), (0..70).collect::<Vec<_>>());
+        let chunks = |numbers: &[i16]| -> Vec<i16> {
+            numbers.iter().flat_map(|n| 10 * n..10 * n + 10).collect()
+        };
+        assert_eq!(scores("1/3"), chunks(&[0, 3, 6]));
+        assert_eq!(scores("2/3"), chunks(&[1, 4]));
+        assert_eq!(scores("3/3"), chunks(&[2, 5]));
+        for part in ["0/2", "3/2", "1", "a/b"] {
+            assert!(parse(&["--out", "x", "--part", part, "y"].map(String::from)).is_err());
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -5,10 +5,13 @@
 //! `train`: trains an evaluation network with bullet, on a GPU.
 //!
 //! ```text
-//! train --id <name> --out <dir> (--data <file>... | --binpack <file>...)
+//! train --id <name> --out <dir>
+//!       (--data <file> | --binpack <file> | --games <folder>)... [--decoders 4]
+//!       [--scored <file>... [--scored-share <x>]]
 //!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--shared-stacks] [--sparsity 0] [--hidden 512]
 //!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>] [--power 2]
-//!       [--lr 0.001] [--lr-step 18 | --lr-end <x>] [--threads 4]
+//!       [--lr 0.001] [--lr-step 18 | --lr-end <x> [--lr-last <n>]]
+//!       [--threads 4]
 //!       [--threats] [--threat-width <n>] [--threat-clip 127]
 //!       [--save-every 10] [--resume <checkpoint>]
 //! ```
@@ -89,17 +92,26 @@
 //! million positions), AdamW, and a learning rate cut tenfold every
 //! `--lr-step` superbatches. With `--lr-end` it falls along a cosine instead,
 //! from `--lr` to that value over the whole run, as in bullet's
-//! `examples/progression`.
+//! `examples/progression`. A long training whose data change on the way is
+//! several runs, each resumed from the one before with other files:
+//! `--lr-last` then names the superbatch at which the cosine will have ended,
+//! after the last of them.
 //!
 //! With `--check <checkpoint dir> --fens <file>`, it trains nothing: it
 //! loads the checkpoint and prints bullet's own evaluation of each FEN in
 //! the file, in centipawns, computed in floating point, to compare with the
 //! engine's integer evaluation of the quantised network.
 //!
-//! Data comes either from `convert`, already shuffled (`--data`; several
-//! files are mixed in proportion to their sizes, see `mixed.rs`), or from
-//! Stockfish-format binpacks such as the Lc0 data of the fast lineage
-//! (`--binpack`), filtered as [`binpack_filter`] says. Checkpoints go to
+//! Data comes from `convert` or `binpack`, already shuffled (`--data`), from
+//! Stockfish-format binpacks of games such as the Lc0 data of the fast
+//! lineage (`--binpack`), and from folders of the games that `ferrook
+//! datagen` records (`--games`); `--decoders` threads replay the games of the
+//! last two on the way (see `unpack.rs`). All are mixed in proportion to their positions (see
+//! `mixed.rs`). Files of positions that no game led to, but a search
+//! (`binpack --tree`), go into the same mixture as `--scored`: `result` is
+//! then what their score lets expect, and `--scored-share` sets how much of
+//! the samples they are.
+//! Checkpoints go to
 //! `<out>/<id>-<superbatch>/`, every ten superbatches, or every
 //! `--save-every`, and at the end. `--resume <checkpoint>`, with the options
 //! of the training that wrote it, goes on after that checkpoint, at the same
@@ -109,11 +121,17 @@
 //! checkpoint).
 
 mod batches;
+mod board;
 mod checkpoints;
+mod expected;
 mod filter;
+mod games;
 mod mixed;
 mod netfile;
+mod packs;
+mod symmetry;
 mod threat_inputs;
+mod unpack;
 
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -138,7 +156,7 @@ use bullet_lib::{
         },
         settings::LocalSettings,
     },
-    value::{NoOutputBuckets, ValueTrainerBuilder, loader},
+    value::{NoOutputBuckets, ValueTrainerBuilder},
 };
 use bullet_trainer::{
     model::{Affine, ModelBuilder, ModelEvaluator, ModelInputs, ModelInputsMapper},
@@ -151,6 +169,7 @@ use batches::Batches;
 use checkpoints::Checkpoints;
 use mixed::Mixed;
 use netfile::{Layout, QA, QB, SCALE};
+use unpack::Unpacked;
 
 /// The clipping of the hidden weights and the factoriser in a bucketed
 /// network, as in bullet's input-bucket example.
@@ -166,15 +185,24 @@ const QW: i16 = 64;
 /// byte inputs' 127 per 1.0, as the engine computes them.
 const QS: i32 = 127 * QW as i32;
 
-const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file>... | --binpack <file>...) \
+const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
                      [--buckets <none|kb4|kb8|kb12>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
-                     [--lr-step <n> | --lr-end <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
+                     [--lr-step <n> | --lr-end <x> [--lr-last <n>]] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
     id: String,
     out: String,
     data: Vec<String>,
+    /// Files of positions that no game led to, trained on the result their
+    /// score lets expect (`--scored`; needs `--threats`).
+    scored: Vec<String>,
+    /// Their share of the samples, if not what they are of all positions.
+    scored_share: Option<f64>,
+    /// Binpacks (`--binpack`) and folders of records (`--games`) whose games
+    /// are decoded on the way, and by how many threads.
     binpacks: Vec<String>,
+    games: Vec<String>,
+    decoders: usize,
     layout: Layout,
     outputs: usize,
     /// The widths of the two dense layers of each output bucket's stack, if
@@ -207,6 +235,9 @@ struct Options {
     /// The learning rate at the last superbatch, if it should fall along a
     /// cosine from `lr` to it instead of in steps.
     lr_end: Option<f32>,
+    /// The superbatch at which that cosine ends, if later runs go on from
+    /// this one's last; otherwise the last superbatch.
+    lr_last: Option<usize>,
     threads: usize,
     /// How many superbatches apart checkpoints are.
     save_every: usize,
@@ -222,7 +253,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
         id: String::new(),
         out: String::new(),
         data: Vec::new(),
+        scored: Vec::new(),
+        scored_share: None,
         binpacks: Vec::new(),
+        games: Vec::new(),
+        decoders: 4,
         layout: Layout::NONE,
         outputs: 1,
         stacks: None,
@@ -239,6 +274,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         lr: 0.001,
         lr_step: 18,
         lr_end: None,
+        lr_last: None,
         threads: 4,
         save_every: 10,
         resume: None,
@@ -261,7 +297,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--id" => options.id = value.clone(),
             "--out" => options.out = value.clone(),
             "--data" => options.data.push(value.clone()),
+            "--scored" => options.scored.push(value.clone()),
+            "--scored-share" => options.scored_share = Some(value.parse().map_err(|_| bad())?),
             "--binpack" => options.binpacks.push(value.clone()),
+            "--games" => options.games.push(value.clone()),
+            "--decoders" => options.decoders = value.parse().map_err(|_| bad())?,
             "--buckets" => options.layout = Layout::by_name(value).ok_or_else(bad)?,
             "--outputs" => options.outputs = value.parse().map_err(|_| bad())?,
             "--stacks" => options.stacks = Some(netfile::parse_stacks(value)?),
@@ -276,6 +316,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--lr" => options.lr = value.parse().map_err(|_| bad())?,
             "--lr-step" => options.lr_step = value.parse().map_err(|_| bad())?,
             "--lr-end" => options.lr_end = Some(value.parse().map_err(|_| bad())?),
+            "--lr-last" => options.lr_last = Some(value.parse().map_err(|_| bad())?),
             "--threads" => options.threads = value.parse().map_err(|_| bad())?,
             "--save-every" => options.save_every = value.parse().map_err(|_| bad())?,
             "--resume" => options.resume = Some((value.clone(), superbatch_of(value)?)),
@@ -316,6 +357,11 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if options.save_every == 0 {
         return Err("--save-every must be at least 1".into());
     }
+    if let Some(last) = options.lr_last
+        && (last < options.superbatches || options.lr_end.is_none())
+    {
+        return Err("--lr-last needs --lr-end, and cannot come before --superbatches".into());
+    }
     if let Some((checkpoint, done)) = &options.resume
         && *done >= options.superbatches
     {
@@ -333,8 +379,21 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if options.id.is_empty() || options.out.is_empty() {
         return Err("--id and --out are required".into());
     }
-    if options.data.is_empty() == options.binpacks.is_empty() {
-        return Err("give either --data or --binpack files".into());
+    if options.data.is_empty() && options.binpacks.is_empty() && options.games.is_empty() {
+        return Err("give --data or --binpack files, or --games folders".into());
+    }
+    if options.decoders == 0 {
+        return Err("--decoders must be at least 1".into());
+    }
+    if !options.scored.is_empty() && !options.threats {
+        return Err("--scored needs --threats".into());
+    }
+    if let Some(share) = options.scored_share
+        && (options.scored.is_empty() || !(share > 0.0 && share < 1.0))
+    {
+        return Err(format!(
+            "--scored-share needs --scored, and lies between 0 and 1, not {share}"
+        ));
     }
     Ok(options)
 }
@@ -394,7 +453,7 @@ impl Options {
 enum Rate {
     /// Tenfold, every so many superbatches.
     Steps(lr::StepLR),
-    /// Along a cosine to the last superbatch.
+    /// Along a cosine to the last superbatch, or to a later run's.
     Cosine(lr::CosineDecayLR),
 }
 
@@ -404,7 +463,7 @@ impl Rate {
             Some(end) => Rate::Cosine(lr::CosineDecayLR {
                 initial_lr: options.lr,
                 final_lr: end,
-                final_superbatch: options.superbatches,
+                final_superbatch: options.lr_last.unwrap_or(options.superbatches),
             }),
             None => Rate::Steps(lr::StepLR {
                 start: options.lr,
@@ -429,12 +488,6 @@ impl LrScheduler for Rate {
             Rate::Cosine(rate) => rate.colourful(),
         }
     }
-}
-
-/// Which binpack positions to train on: those `binpack` keeps (see
-/// `filter.rs`).
-fn binpack_filter(entry: &loader::sfbinpack::TrainingDataEntry) -> bool {
-    filter::verdict(entry) == filter::Verdict::Kept
 }
 
 /// `values` (bullet's weights or biases of every stack, column by column,
@@ -611,7 +664,12 @@ where
         bucket[0] = i32::from(output.bucket(position));
         let expected = 1.0 / (1.0 + (-f32::from(position.score()) / SCALE as f32).exp());
         let part = wdl.blend(step.batch(), step.superbatch(), step.final_superbatch());
-        target[0] = part * position.result() + (1.0 - part) * expected;
+        // A position that no game led to has a mark instead of a result.
+        let result = match position.extra[0] {
+            0 => position.result(),
+            mark => mixed::points(mark),
+        };
+        target[0] = part * result + (1.0 - part) * expected;
     })
 }
 
@@ -833,29 +891,23 @@ where
                 output_directory: &options.out,
                 batch_queue_size: 64,
             };
-            if options.binpacks.is_empty() {
-                let data = Mixed::new(&options.data)?;
-                println!("{} positions of data", data.positions());
-                match batches {
-                    Some(batches) => {
-                        train_with_threats(options, &mut $trainer.optimiser, batches, data, &save)?
-                    }
-                    None => $trainer.run(&schedule, &settings, &data),
-                }
+            let (binpacks, folders) = (&options.binpacks, &options.games);
+            let packed = if binpacks.is_empty() && folders.is_empty() {
+                None
             } else {
-                let files: Vec<&str> = options.binpacks.iter().map(String::as_str).collect();
-                let data = loader::SfBinpackLoader::new_concat_multiple(
-                    &files,
-                    1024,
-                    options.threads,
-                    binpack_filter,
-                );
-                match batches {
-                    Some(batches) => {
-                        train_with_threats(options, &mut $trainer.optimiser, batches, data, &save)?
-                    }
-                    None => $trainer.run(&schedule, &settings, &data),
+                Some(Unpacked::new(binpacks, folders, options.decoders)?)
+            };
+            if let Some(games) = &packed {
+                println!("about {} positions in games to replay", games.positions());
+            }
+            let share = options.scored_share;
+            let data = Mixed::new(&options.data, packed, &options.scored, share)?;
+            println!("{} positions of data", data.positions());
+            match batches {
+                Some(batches) => {
+                    train_with_threats(options, &mut $trainer.optimiser, batches, data, &save)?
                 }
+                None => $trainer.run(&schedule, &settings, &data),
             }
             pack_final(options)
         }};
@@ -1032,7 +1084,7 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{merge_shared, superbatch_of};
+    use super::{LrScheduler, Rate, merge_shared, parse, superbatch_of};
 
     #[test]
     fn checkpoints_say_their_superbatch() {
@@ -1044,6 +1096,24 @@ mod tests {
         ] {
             assert_eq!(superbatch_of(folder).ok(), superbatch, "{folder}");
         }
+    }
+
+    #[test]
+    fn a_cosine_goes_on_in_the_next_run() {
+        let rates = |arguments: &str| {
+            let all = format!("--id x --out y --data z --lr-end 0.00001 {arguments}");
+            let words: Vec<String> = all.split(' ').map(str::to_string).collect();
+            let rate = Rate::new(&parse(&words).unwrap());
+            (1..=90).map(|n| rate.lr(0, n)).collect::<Vec<_>>()
+        };
+        let whole = rates("--superbatches 90");
+        assert_eq!(rates("--superbatches 30 --lr-last 90"), whole);
+        assert!(whole.is_sorted_by(|a, b| a > b));
+        assert!((whole[89] - 0.00001).abs() < 1e-9 && whole[0] > 0.00099);
+        assert_ne!(rates("--superbatches 30"), whole);
+        let early = "--id x --out y --data z --lr-end 0.1 --superbatches 9 --lr-last 8";
+        let words: Vec<String> = early.split(' ').map(str::to_string).collect();
+        assert!(parse(&words).is_err());
     }
 
     #[test]

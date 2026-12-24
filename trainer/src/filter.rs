@@ -4,8 +4,7 @@
 
 //! Which positions of a Stockfish-format binpack are trained on, for
 //! `binpack`, which decodes them into bulletformat, and for `train
-//! --binpack`, which reads them through bullet's binpack loader. A position
-//! is kept from ply 16 on, not in check, played on with a quiet move (no
+//! --binpack`, which decodes them on the way (`unpack.rs`). A position is kept from ply 16 on, not in check, played on with a quiet move (no
 //! capture, promotion, castling or en passant) and scored within
 //! [`DECISIVE`] centipawns: the conditions of the filter in bullet's
 //! `examples/simple.rs`, with a bound of 3,000 centipawns. Ferrook's own
@@ -18,6 +17,11 @@ use sfbinpack::chess::{r#move::MoveType, piecetype::PieceType};
 /// The score beyond which the filter drops a position, and to which
 /// `binpack --clamp` clamps it instead.
 pub const DECISIVE: i16 = 3_000;
+
+/// The score by which a filtered set marks the positions to leave out
+/// (Stockfish's "no value"): those of the public `v6` sets whose best move
+/// wins by far, by a search with several lines.
+pub const LEFT_OUT: i16 = 32_002;
 
 /// The filter's verdict on a position: one reason for each dropped position,
 /// the score's last, so that `Decisive` counts only positions dropped for
@@ -33,10 +37,14 @@ pub enum Verdict {
     Noisy,
     /// Scored beyond 3,000 centipawns.
     Decisive,
+    /// Marked by the set it comes from as not to be trained on.
+    LeftOut,
 }
 
 pub fn verdict(entry: &TrainingDataEntry) -> Verdict {
-    if entry.ply < 16 {
+    if entry.score == LEFT_OUT {
+        Verdict::LeftOut
+    } else if entry.ply < 16 {
         Verdict::Early
     } else if entry.pos.is_checked(entry.pos.side_to_move()) {
         Verdict::Check

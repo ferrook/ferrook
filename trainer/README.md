@@ -9,11 +9,15 @@ Tools to turn self-play games into training data and to train Ferrook's evaluati
 2. **Conversion.** `convert --out <file> <games files>...` replays every game, keeps the quiet positions (not in check, not followed by a capture or promotion, score within 3,000 centipawns), shuffles them, and writes bullet's 32-byte `ChessBoard` records. `--augment` turns each kept position without pawns or castling rights by one of the board's eight symmetries, at random, so that the rare king squares of bare endings are spread over the king buckets (pawnless chess is the same game mirrored or flipped).
    - `interleave --out <file> [--seed <n>] <data file>...` merges shuffled bulletformat files into one shuffled file, streaming: each next position comes from a file chosen with probability proportional to the positions it has left, which keeps the result uniformly shuffled (the proof is in `src/interleave.rs`). `convert` and `binpack` hold everything they keep in memory to shuffle it, 32 bytes a position, so data larger than memory is converted in parts (a round of games, a month of Lc0 data) and the parts are interleaved, as bullet's documentation recommends (shuffle each converted file, then interleave the shuffled files). For training alone this is not needed: `train` mixes the files it is given.
    - `pool --out <file> --dir <folder> [--threads <n>] [--data <data file>]... [--list <text file>] [<games files>...]` makes one shuffled file of any size: it converts game records on every core, takes in data files made before, and shuffles through bucket files on disk, each position in a random bucket and each bucket shuffled in memory (the proof is in `src/pool.rs`). It needs little more disk than its output beyond the inputs, where `convert` holds all it shuffles in memory and `interleave` needs its shuffled inputs beside its output. The output depends only on the inputs, their order and the options, not on the threads.
-   - `binpack --out <file> <binpack>...` turns Stockfish-format binpacks, such as the Lc0 data below, into the same records, on every core. It keeps the quiet positions from ply 16 on. On an Intel i9-13900K it read the January 2025 Lc0 file (733 million positions) in 8 s. Its options:
+   - `binpack --out <file> <binpack>...` turns Stockfish-format binpacks, such as the Lc0 data below, into the same records, on every core. `train` can also decode binpacks itself (`--binpack`). It keeps the quiet positions from ply 16 on. On an Intel i9-13900K it read the January 2025 Lc0 file (733 million positions) in 8 s. Its options:
      - `--sample <fraction>` keeps only that part of them.
+     - `--part 1/2` (then `2/2`) converts every second chunk, for a month too large to shuffle in memory at once. `train` mixes the parts.
+     - `--noisy` keeps the other positions out of check instead: those played on with a capture, a promotion, castling or en passant.
+     - `--tree` reads positions that a search met instead of a game, and keeps all but those in check. They have no result, so `train` takes them as `--scored`.
      - `--clamp` also keeps the positions dropped only for a score beyond 3,000 centipawns, with the score clamped: nearly bare endings are scored that high.
      - `--augment` works as in `convert`.
      - `--stats` writes nothing, but counts the positions by the number of pieces and by why they would be dropped.
+     - `-` as the input reads a binpack from a pipe, so that a month can be converted while it is downloaded.
 3. **Training.** `train --id <name> --out <dir> --data <file>...` trains a network on a GPU and writes checkpoints. The last checkpoint also becomes the engine's network, `<dir>/<name>-<superbatch>/<name>.nnue`: its `quantised.bin` after a header that names the layout. `pack --buckets <layout> [--outputs <n>] [--stacks <a>x<b>] <quantised.bin> <out>` packs any other checkpoint, or a network saved before the header existed (`--buckets none`). The options are described [below](#what-train-can-do).
 4. **Checking.** `train --check <checkpoint dir> --fens <file>` prints bullet's floating-point evaluation of each FEN; `ferrook eval <fen>` prints the engine's integer evaluation of the same network, which should agree to within the rounding of the quantised weights: so far within 18 centipawns on ten test positions, and once 27 in a crowded middlegame.
 5. **Testing.** A network replaces the current one only after an SPRT against it passes (`tools/sprt.py`).
@@ -40,9 +44,13 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | Option | What it does |
 |---|---|
 | `--data <file>...` | Files that `convert`, `binpack`, `pool` or `interleave` wrote, each shuffled. Several are mixed: every batch holds its share of each, and all end together (`src/mixed.rs`). |
+| `--binpack <file>...` | Stockfish-format binpacks of games, decoded on the way into what `binpack --clamp --augment` makes of them, and mixed with the other files. A position to train on takes about 4 bytes there, and 32 as a record, so many times as many fit a disk (`src/unpack.rs`). |
+| `--games <folder>...` | Folders of the games that `ferrook datagen` recorded, replayed on the way into what `convert --augment` makes of them, and mixed with the other files. They take 6 bytes a position to train on. |
+| `--decoders 4` | The processor threads that decode them. |
+| `--scored <file>...` | Positions that no game led to (`binpack --tree`), trained on the result that their score lets expect. Needs `--threats`. |
+| `--scored-share <x>` | The share of the samples they make up. Without it, that is their share of all positions. |
 | `--wdl 0.4` | The weight of the game's result. In the clean lineage 0.4 beat 0.75 by SPRT on the same data, and in the fast lineage it brought fast-004's gain, where more data alone had brought none (`crates/ferrook/networks/README.md`). |
 | `--wdl-end <x>` | Moves that weight linearly to `x` by the last superbatch. |
-| `--binpack <file>...` | Reads Stockfish-format binpacks directly, in place of `--data`. bullet's loader decodes them on about two cores and leaves the GPU waiting: converting them once is usually better. |
 
 **How it learns.**
 
@@ -51,6 +59,7 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--superbatches 40` | The length, in units of 100 million positions. |
 | `--lr 0.001`, `--lr-step 18` | The learning rate, and after how many superbatches it falls to a tenth. |
 | `--lr-end <x>` | Lets the learning rate fall along a cosine to `x` instead. |
+| `--lr-last <n>` | The superbatch at which that cosine ends, if not this run's last: for a long training in several runs whose data change in between. |
 | `--power 2` | The loss is the distance to the target, to this power. |
 | `--sparsity <x>` | Adds `x` times the mean of the stacks' inputs to the loss. More of them are then zero, and the engine skips the groups of four that are. bullet's `examples/advanced` takes 0.005. |
 | `--threads 4` | The processor threads that prepare batches. |
@@ -64,12 +73,12 @@ On an RTX 4090, a network 512 wide trains on 12 million positions a second; with
 Ferrook trains two families of networks, and every released network names its lineage and data sources.
 
 - **Clean lineage:** only Ferrook's own labels. Positions come from random openings and from CC0 Lichess games; scores and results come from Ferrook's own search and games. Its data is never generated with a fast-lineage network: run `datagen --net` with a clean network, and keep the log `datagen` writes (`<seed>.txt`), which names the network and its hash.
-- **Fast lineage:** public Lc0-derived data, chosen by strength and size, such as the T80 binpacks at [xushawn/t80-binpacks-raw-old](https://huggingface.co/datasets/xushawn/t80-binpacks-raw-old). Sets of Stockfish games or Stockfish scores are never used.
+- **Fast lineage:** public Lc0-derived data, chosen by strength and size, such as the T80 binpacks at [xushawn/t80-binpacks-raw-old](https://huggingface.co/datasets/xushawn/t80-binpacks-raw-old). Stockfish's scores are never used. The sets of searched positions hold positions that Stockfish's searches met while it played against itself, but their scores are those of Leela Chess Zero's networks.
 
 ## The Open Database License
 
 The Lc0 training data is "made available under the Open Database License", with individual contents under the Database Contents License (see the licence file beside the data at storage.lczero.org). A fast-lineage network built from it carries:
 
 - the notice: "Contains information from the Leela Chess Zero training data, which is made available here under the Open Database License (ODbL)", with a link to the licence;
-- the processing method: this trainer's source, including the position filter in `train.rs`, published with the network;
+- the processing method: this trainer's source, including the position filter in `filter.rs`, published with the network;
 - Ferrook's own data kept in separate files, never merged into a modified copy of Lc0 data.
