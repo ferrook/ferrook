@@ -87,6 +87,10 @@ tunables! {
     /// How little the search after a null move may fall short of beta for the
     /// node to be searched one ply shallower, in centipawns.
     null_move_near_miss = "NullMoveNearMiss": 67 in 0..=200;
+    /// How many plies shallower than a node the search must have been that
+    /// the table's move comes from, for the move to count for as little as
+    /// none.
+    iir_gap = "IirGap": 5 in 1..=12;
     /// Razoring's margin per ply of depth, in centipawns.
     razor_margin = "RazorMargin": 195 in 50..=600;
     /// The constant term of the late-move reduction, in 1/1024 ply.
@@ -144,6 +148,9 @@ tunables! {
     /// How much less a late move is reduced per 16 centipawns that the
     /// evaluation gained since the side's last move.
     lmr_improvement = "LmrImprovement": 49 in -256..=256;
+    /// How much less a quiet move is reduced that improves the evaluation by
+    /// more than any reduced before it, in 1/1024 ply.
+    lmr_record = "LmrRecord": 1138 in 0..=3072;
     /// A late move that beats the best score by less than this is searched
     /// again one ply shallower, in centipawns.
     lmr_shallower_margin = "LmrShallowerMargin": 25 in 0..=40;
@@ -224,6 +231,8 @@ tunables! {
     capture_history_weight = "CaptureHistoryWeight": 195 in 0..=1024;
     /// The weight in a quiet move's ordering score, in 1/64, of its history,
     order_quiet = "OrderQuiet": 62 in 0..=256;
+    /// of its history where the pawns stood the same,
+    order_pawns = "OrderPawns": 64 in 0..=256;
     /// of its continuation history after the opponent's last move,
     order_last = "OrderLast": 57 in 0..=256;
     /// and of the one after the side to move's own last move.
@@ -255,6 +264,8 @@ tunables! {
     /// fail for the table's move to be searched two plies deeper, in
     /// centipawns.
     se_double_margin = "SeDoubleMargin": 18 in 0..=100;
+    /// The same for a quiet move of the table to be searched three plies deeper.
+    se_triple_margin = "SeTripleMargin": 80 in 0..=400;
     /// The depth of the singular extension's search, in 1/64 of the node's.
     /// Below 13 it is none at the least depth of such a node, and the
     /// quiescence search does not leave the table's move out.

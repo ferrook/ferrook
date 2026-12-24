@@ -153,10 +153,13 @@ pub struct Search<'a> {
     /// Per ply of the current line, the static evaluation, or `None` in
     /// check.
     evals: [Option<Score>; MAX_PLY],
+    /// The key of the last position evaluated for a reduction, and its
+    /// evaluation.
+    known: Option<(u64, Score)>,
     /// Per ply, the move a singular-extension search leaves out there.
     excluded: [Option<Move>; MAX_PLY],
-    /// Per ply, how many moves of the current line up to the one searched
-    /// from there were extended by two plies.
+    /// Per ply, how many plies beyond the first the extensions of the current
+    /// line's moves had, up to the move searched from there.
     doubles: [i32; MAX_PLY],
     /// Per ply, how many nodes there have failed high since the last one two
     /// plies earlier was entered.
@@ -164,8 +167,9 @@ pub struct Search<'a> {
     /// Per ply, the piece and destination of the move being searched from
     /// there, or `None` for a null move.
     played: [Option<(usize, usize)>; MAX_PLY],
-    /// Per ply, that move's place in the quiet history, if it is a quiet one.
-    quiet_played: [Option<usize>; MAX_PLY],
+    /// Per ply, that move's places in the quiet history and in the pawn
+    /// history, if it is a quiet one.
+    quiet_played: [Option<(usize, usize)>; MAX_PLY],
     /// Per ply of the current line, the network's accumulator for the
     /// position there, valid where `computed` says so; the root's always
     /// is. Each make of a move records its change at the next ply, and an
@@ -213,6 +217,9 @@ pub struct Histories {
     /// attacks its from and its to square, and those squares, has done: see
     /// [`quiet_index`] and [`update_history`].
     quiet: Box<[i16]>,
+    /// How well each quiet move, by its piece and destination, has done where
+    /// the pawns stood the same: see [`quiet_places`].
+    pawns: Box<[i16]>,
     /// How well each quiet move, by its piece and destination, has done
     /// right after an earlier move, by that move's piece and destination:
     /// see [`continuation_index`].
@@ -240,6 +247,7 @@ impl Histories {
     pub fn new() -> Histories {
         Histories {
             quiet: vec![tune::quiet_start() as i16; 2 * 4 * 64 * 64].into_boxed_slice(),
+            pawns: vec![0; PAWN_STRUCTURES * PAWN_SCORES].into_boxed_slice(),
             continuation: vec![tune::continuation_start() as i16; 12 * 64 * 12 * 64]
                 .into_boxed_slice(),
             capture: vec![0; 12 * 64 * 6].into_boxed_slice(),
@@ -255,7 +263,12 @@ impl Histories {
     /// clean-room report of M7 found such ageing in Caissa and Stormphrax).
     /// What is learnt about evaluations stays.
     fn age(&mut self) {
-        for history in [&mut self.quiet, &mut self.continuation, &mut self.capture] {
+        for history in [
+            &mut self.quiet,
+            &mut self.pawns,
+            &mut self.continuation,
+            &mut self.capture,
+        ] {
             for score in history.iter_mut() {
                 *score = (i32::from(*score) * tune::history_keep() / 64) as i16;
             }
@@ -355,6 +368,7 @@ impl<'a> Search<'a> {
             pv_length: [0; MAX_PLY],
             histories,
             evals: [None; MAX_PLY],
+            known: None,
             excluded: [None; MAX_PLY],
             doubles: [0; MAX_PLY],
             cutoffs: [0; MAX_PLY + 2],
@@ -643,10 +657,16 @@ impl<'a> Search<'a> {
         self.cutoffs[ply + 2] = 0;
         // What the node's score cannot fall below, where that is known. If the
         // side to move can repeat a position with its next move, it gets at
-        // least a draw.
+        // least a draw, and an evaluation below that was too low.
         let mut floor = -INFINITY;
         if !root && excluded.is_none() && alpha < DRAW && self.can_repeat(position) {
             if beta <= DRAW {
+                if !position.in_check() {
+                    let hit = self.table.probe(position.key(), ply);
+                    let eval = self.network_eval(position, ply, hit);
+                    let eval = corrected(position, eval, self.correction(position, ply));
+                    self.learn_from_repetition(position, ply, eval, depth);
+                }
                 return DRAW;
             }
             alpha = DRAW;
@@ -780,9 +800,14 @@ impl<'a> Search<'a> {
         } else {
             self.correction(position, ply)
         };
-        let eval_here = network_eval.map(|eval| corrected(eval, correction));
+        let eval_here = network_eval.map(|eval| corrected(position, eval, correction));
         if excluded.is_none() {
             self.evals[ply] = eval_here;
+        }
+        if floor == DRAW
+            && let Some(eval) = eval_here
+        {
+            self.learn_from_repetition(position, ply, eval, depth);
         }
         let gain = eval_here.map_or(0, |eval| {
             [2, 4]
@@ -986,10 +1011,14 @@ impl<'a> Search<'a> {
         // Internal iterative reduction: without a move from the table, the
         // moves are searched in a poorer order, and the node is searched one
         // ply shallower instead of first searching to find a good move
-        // (CPW, "Internal Iterative Reductions"). Not at the root. The same
-        // where the null move failed by very little: one ply less then
-        // suffices to show that a move reaches beta.
-        if near_miss || !root && depth >= IIR_MIN_DEPTH && table_move.is_none() {
+        // (CPW, "Internal Iterative Reductions"). The same where the table's
+        // move comes from a much shallower search (the third clean-room report
+        // of M7 found this in Quanticade, Hobbes and Stormphrax). Not at the
+        // root. The same where the null move failed by very little: one ply
+        // less then suffices to show that a move reaches beta.
+        let poor = table_move.is_none()
+            || hit.is_some_and(|hit| i32::from(hit.depth) + tune::iir_gap() <= depth);
+        if near_miss || !root && depth >= IIR_MIN_DEPTH && poor {
             depth -= 1;
         }
 
@@ -1006,13 +1035,15 @@ impl<'a> Search<'a> {
         // every other move fails low there, the table's move is singular and
         // is searched one ply deeper (CPW, "Singular Extensions"), or two off
         // the principal variation if the others fall short by a further
-        // margin, which only so many moves of a line may get. If instead
-        // another move reaches beta too, the node fails high at once with
-        // that move's score (CPW, "Multi-Cut"; the second clean-room report
-        // of M7 found this score returned in Hobbes). Failing that, where the
-        // table's move should fail high but is not alone, it is searched one
-        // ply shallower. Not at the root, nor past twice the iteration's
-        // depth.
+        // margin, and a quiet one three if they do by far (the M4 clean-room
+        // report found the third ply in Reckless; Berserk, Hobbes, Integral,
+        // Renegade, Sirius and Tarnished, too, give it to quiet moves only).
+        // A line gets only so many of these further plies. If instead another
+        // move reaches beta too, the node fails high at once with that move's
+        // score (CPW, "Multi-Cut"; the second clean-room report of M7 found
+        // this score returned in Hobbes). Failing that, where the table's
+        // move should fail high but is not alone, it is searched one ply
+        // shallower. Not at the root, nor past twice the iteration's depth.
         let mut extension = 0;
         if let Some(hit) = hit
             && let Some(table_move) = table_move_here
@@ -1042,8 +1073,9 @@ impl<'a> Search<'a> {
             }
             if score < singular_beta {
                 let clearly = score < singular_beta - tune::se_double_margin();
+                let by_far = score < singular_beta - tune::se_triple_margin();
                 extension = if clearly && !pv_node && doubles < SE_MAX_DOUBLES {
-                    2
+                    2 + i32::from(by_far && is_quiet(table_move))
                 } else {
                     1
                 };
@@ -1066,6 +1098,8 @@ impl<'a> Search<'a> {
         let mut best_score = floor;
         let mut best_move = None;
         let mut raises = 0;
+        // The most by which a reduced quiet move has improved the evaluation.
+        let mut record = None;
         let deep_hit = hit.is_some_and(|hit| i32::from(hit.depth) >= depth);
         let table_capture = table_move.is_some_and(|mv| mv.is_capture());
         // How many moves the order has before the next one.
@@ -1078,9 +1112,17 @@ impl<'a> Search<'a> {
             if Some(mv) == excluded {
                 continue;
             }
-            let extension = if Some(mv) == table_move { extension } else { 0 };
+            // Where the table's move is singular, the node is critical, and the
+            // others are searched a ply deeper too (clean-room reports found this
+            // in Stockfish, PlentyChess and Tarnished, and for a while in
+            // Reckless).
+            let extension = if Some(mv) == table_move {
+                extension
+            } else {
+                i32::from(extension > 0)
+            };
             let mut new_depth = depth - 1 + extension;
-            self.doubles[ply] = doubles + i32::from(extension == 2);
+            self.doubles[ply] = doubles + (extension - 1).max(0);
             // The reduction a late move gets, in 1/1024 ply, but for what a
             // check it gives takes off: less on the principal variation, and
             // there less still the more of the root's window is left; less in
@@ -1210,7 +1252,7 @@ impl<'a> Search<'a> {
             self.record_change(ply + 1, Change::of(position, mv));
             self.played[ply] = Some(piece_and_destination(position, mv));
             self.quiet_played[ply] =
-                is_quiet(mv).then(|| quiet_index(position.side_to_move(), attacked().by_any, mv));
+                is_quiet(mv).then(|| quiet_places(position, attacked().by_any, mv));
             self.keys.push(child.key());
             let nodes_before = self.nodes;
             // Principal variation search: after the first move, a move only
@@ -1219,14 +1261,33 @@ impl<'a> Search<'a> {
             // principal variation is searched again with the full window,
             // for its exact score.
             let next_cuts = !pv_node && !cut_node;
+            let mut searches = 1;
             let mut score = if i == 0 {
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
-                // Late-move reductions: less for a move that gives check, and
-                // for a capture only a share of what a quiet move would get.
+                // Late-move reductions: less for a move that gives check, less
+                // for a quiet one that improves the evaluation by more than
+                // any reduced before it (the second clean-room report of M7
+                // found this in Stockfish and Anvil), and for a capture only a
+                // share of what a quiet move would get.
                 let reduction = if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX {
                     let reduction =
                         reduction - tune::lmr_gives_check() * i32::from(child.in_check());
+                    let reduction = if is_quiet(mv)
+                        && !child.in_check()
+                        && let Some(here) = eval_here
+                    {
+                        let hit = self.table.probe(child.key(), ply + 1);
+                        let eval = self.network_eval(&child, ply + 1, hit);
+                        self.known = Some((child.key(), eval));
+                        let gain =
+                            -corrected(&child, eval, self.correction(&child, ply + 1)) - here;
+                        let beaten = record.is_some_and(|record| gain > record);
+                        record = record.max(Some(gain));
+                        reduction - tune::lmr_record() * i32::from(beaten)
+                    } else {
+                        reduction
+                    };
                     let reduction = if is_quiet(mv) {
                         reduction
                     } else {
@@ -1259,6 +1320,7 @@ impl<'a> Search<'a> {
                         new_depth -= 1;
                     }
                     if reduction > 0 && new_depth > reduced {
+                        searches += 1;
                         score = -self.negamax(
                             &child,
                             new_depth,
@@ -1292,9 +1354,17 @@ impl<'a> Search<'a> {
                     }
                     if score >= beta {
                         self.cutoffs[ply] += 1;
+                        // Where the table's move was another, its expectation was
+                        // wrong, and the histories learn as if a ply deeper (the
+                        // third clean-room report of M7 found this in Hobbes).
+                        let wrong = excluded.is_none() && table_move.is_some_and(|m| m != mv);
+                        let taught = depth + i32::from(wrong);
                         if is_quiet(mv) {
-                            // The cutoff move gains, up to twice as much the
-                            // more moves were tried before it, as it was then
+                            // The cutoff move gains, for each time that it
+                            // failed high here (the clean-room reports of M7
+                            // found this in Renegade and PlentyChess), and up
+                            // to twice as much the more moves were tried
+                            // before it, as it was then
                             // harder to find (the second clean-room report of
                             // M7 found this in Stormphrax and Stockfish), and
                             // as if a ply deeper where the static evaluation
@@ -1305,22 +1375,23 @@ impl<'a> Search<'a> {
                             // moves tried before it, which did not cut off,
                             // lose.
                             let surprise = eval_here.is_some_and(|eval| eval <= best_score);
-                            let bonus = history_bonus(depth + i32::from(surprise));
+                            let bonus = history_bonus(taught + i32::from(surprise));
                             if depth > 3 || !quiets_tried.is_empty() {
                                 let tried = quiets_tried.len() + captures_tried.len();
                                 let harder = bonus * (16 + tried.min(16) as Score) / 16;
+                                let harder = (harder * searches).min(HISTORY_MAX);
                                 self.update_quiet(position, attacked().by_any, mv, ply, harder);
                             }
-                            let malus = history_malus(depth);
+                            let malus = history_malus(taught);
                             for &tried in &quiets_tried {
                                 self.update_quiet(position, attacked().by_any, tried, ply, -malus);
                             }
                         } else if mv.is_capture() {
-                            self.update_capture(position, mv, capture_bonus(depth));
+                            self.update_capture(position, mv, capture_bonus(taught));
                         }
                         // The captures tried before it lose whatever cut off.
                         for &tried in &captures_tried {
-                            self.update_capture(position, tried, -capture_bonus(depth));
+                            self.update_capture(position, tried, -capture_bonus(taught));
                         }
                         break;
                     }
@@ -1456,7 +1527,7 @@ impl<'a> Search<'a> {
             }
             let eval = self.network_eval(position, ply, hit);
             network_eval = Some(eval);
-            let mut stand_pat = corrected(eval, self.correction(position, ply));
+            let mut stand_pat = corrected(position, eval, self.correction(position, ply));
             // A search's score tells more than the evaluation where its bound
             // puts the true value beyond it.
             if let Some(hit) = hit
@@ -1574,6 +1645,11 @@ impl<'a> Search<'a> {
     /// The network's evaluation of `position`, from the table if `hit`, what
     /// it holds for the position, has it.
     fn network_eval(&mut self, position: &Position, ply: usize, hit: Option<Hit>) -> Score {
+        if let Some((key, eval)) = self.known
+            && key == position.key()
+        {
+            return eval;
+        }
         hit.and_then(|hit| hit.eval)
             .unwrap_or_else(|| self.evaluate(position, ply))
     }
@@ -1722,6 +1798,16 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Corrects the static evaluation `eval` of a position whose side to move
+    /// can repeat an earlier one, if it is worse than the draw that this side
+    /// has for certain (the second clean-room report of M7 found this in
+    /// Hobbes, Integral and Viridithas).
+    fn learn_from_repetition(&mut self, position: &Position, ply: usize, eval: Score, depth: i32) {
+        if eval < DRAW {
+            self.update_correction(position, ply, DRAW - eval, depth);
+        }
+    }
+
     /// The earlier moves whose continuation histories count at `ply`: the
     /// one just played and the one before it.
     fn earlier_moves(&self, ply: usize) -> impl Iterator<Item = (usize, usize)> + use<> {
@@ -1747,6 +1833,9 @@ impl<'a> Search<'a> {
             history: self.histories.quiet[own..]
                 .first_chunk()
                 .expect("a side's scores end with the table"),
+            pawns: self.histories.pawns[PAWN_SCORES * pawn_structure(position)..]
+                .first_chunk()
+                .expect("a structure's scores end with the table"),
             after_last: after(1),
             after_second: after(2),
             attacked: attacked.by_any,
@@ -1764,8 +1853,9 @@ impl<'a> Search<'a> {
         ply: usize,
         bonus: Score,
     ) {
-        let index = quiet_index(position.side_to_move(), attacked, mv);
-        update_history(&mut self.histories.quiet[index], bonus);
+        let (quiet, pawns) = quiet_places(position, attacked, mv);
+        update_history(&mut self.histories.quiet[quiet], bonus);
+        update_history(&mut self.histories.pawns[pawns], bonus);
         self.update_continuations(piece_and_destination(position, mv), ply, bonus);
     }
 
@@ -1781,10 +1871,11 @@ impl<'a> Search<'a> {
     /// was a quiet one.
     fn reward_last_move(&mut self, ply: usize, bonus: Score) {
         if let Some(last) = ply.checked_sub(1)
-            && let Some(index) = self.quiet_played[last]
+            && let Some((quiet, pawns)) = self.quiet_played[last]
             && let Some(played) = self.played[last]
         {
-            update_history(&mut self.histories.quiet[index], bonus);
+            update_history(&mut self.histories.quiet[quiet], bonus);
+            update_history(&mut self.histories.pawns[pawns], bonus);
             self.update_continuations(played, last, bonus);
         }
     }
@@ -2108,10 +2199,15 @@ const CORRECTION_SIZE: usize = 16_384;
 const CORRECTION_GRAIN: Score = 256;
 const _: () = assert!(CORRECTION_SIZE.is_power_of_two());
 
-/// The network's evaluation `eval` plus the `correction` learnt for its
-/// position (see [`Search::correction`]), short of a mate.
-fn corrected(eval: Score, correction: Score) -> Score {
-    (eval + correction).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
+/// The network's evaluation `eval` of `position` plus the `correction` learnt
+/// for it (see [`Search::correction`]), short of a mate. The sum fades as the
+/// fifty-move counter rises, to half at the draw: a side that has made no
+/// progress for long is less likely to win than its position says (the
+/// clean-room reports found this in Stockfish, Weiss and Viridithas, and in
+/// PlentyChess, which also applies it after the stored evaluation is read).
+fn corrected(position: &Position, eval: Score, correction: Score) -> Score {
+    let clock = Score::from(position.halfmove_clock().min(100));
+    ((eval + correction) * (200 - clock) / 200).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
 }
 
 /// The slot of `position`'s pawn structure in the correction history: the
@@ -2174,7 +2270,8 @@ const PROBCUT_REDUCTION: i32 = 3;
 /// The least depth at which the table's move may get a singular extension.
 const SE_MIN_DEPTH: i32 = 6;
 
-/// The most moves of one line that are extended by two plies.
+/// From so many plies beyond the first on, a line's moves are extended by one
+/// ply at most.
 const SE_MAX_DOUBLES: i32 = 6;
 
 /// How many captures quiescence searches before it becomes choosy.
@@ -2265,6 +2362,8 @@ fn threats(attacked: &Attacked) -> Threats {
 struct QuietOrder<'a> {
     /// The quiet history of the side to move.
     history: &'a [i16; QUIET_SCORES],
+    /// The pawn history of the position's pawn structure.
+    pawns: &'a [i16; PAWN_SCORES],
     /// The continuation history after the last move, and after the one before.
     after_last: &'a [i16; CONTINUATIONS],
     after_second: &'a [i16; CONTINUATIONS],
@@ -2274,14 +2373,15 @@ struct QuietOrder<'a> {
 }
 
 impl QuietOrder<'_> {
-    /// The ordering score of the quiet move `mv`: its history plus its
-    /// continuation histories after the last two moves, and what it does about
-    /// a threat to its piece.
+    /// The ordering score of the quiet move `mv`: its history, its history
+    /// with these pawns, its continuation histories after the last two moves,
+    /// and what it does about a threat to its piece.
     fn score(&self, position: &Position, mv: Move) -> Score {
         let (piece, to) = piece_and_destination(position, mv);
         let continuation = piece * 64 + to;
         let own = quiet_index(Color::White, self.attacked, mv);
         let history = tune::order_quiet() * Score::from(self.history[own])
+            + tune::order_pawns() * Score::from(self.pawns[continuation])
             + tune::order_last() * Score::from(self.after_last[continuation])
             + tune::order_second() * Score::from(self.after_second[continuation]);
         history / 64 + escape(position, &self.threats, mv) * tune::threat_order_weight() / 64
@@ -2296,6 +2396,28 @@ fn quiet_index(side: Color, attacked: Bitboard, mv: Move) -> usize {
     let (from, to) = (mv.from(), mv.to());
     let kind = 2 * usize::from(attacked.contains(from)) + usize::from(attacked.contains(to));
     ((side.index() * 4 + kind) * 64 + from.index()) * 64 + to.index()
+}
+
+/// How many pawn structures the pawn history tells apart, by a hash, and how
+/// many scores it holds for each: one for each piece and destination.
+const PAWN_STRUCTURES: usize = 512;
+const PAWN_SCORES: usize = 12 * 64;
+
+/// Which of the pawn history's structures `position` has.
+fn pawn_structure(position: &Position) -> usize {
+    pawn_index(position) % PAWN_STRUCTURES
+}
+
+/// The places of the quiet move `mv` in the quiet history, where the opponent
+/// attacks the squares `attacked`, and in the pawn history: by the pawns of
+/// `position`, the moving piece and its destination (the M4 clean-room report
+/// found such a history in Stockfish, Reckless, Viridithas and Weiss).
+fn quiet_places(position: &Position, attacked: Bitboard, mv: Move) -> (usize, usize) {
+    let (piece, to) = piece_and_destination(position, mv);
+    (
+        quiet_index(position.side_to_move(), attacked, mv),
+        PAWN_SCORES * pawn_structure(position) + piece * 64 + to,
+    )
 }
 
 /// The place in the continuation history of a move of the piece with index
@@ -3127,7 +3249,7 @@ mod tests {
 
     fn corrected_eval(search: &mut Search, position: &Position) -> Score {
         let eval = search.evaluate(position, 0);
-        corrected(eval, search.correction(position, 0))
+        corrected(position, eval, search.correction(position, 0))
     }
 
     #[test]
@@ -3299,6 +3421,7 @@ mod tests {
         let mut histories = Histories::new();
         for table in [
             &mut histories.quiet,
+            &mut histories.pawns,
             &mut histories.continuation,
             &mut histories.capture,
         ] {
@@ -3314,6 +3437,7 @@ mod tests {
             let start = CONTINUATIONS * rng.below(12 * 64) as usize;
             let order = || QuietOrder {
                 history: histories.quiet.first_chunk().unwrap(),
+                pawns: histories.pawns.first_chunk().unwrap(),
                 after_last: after(start),
                 after_second: after(0),
                 attacked: attacked.by_any,
