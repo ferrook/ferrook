@@ -8,7 +8,8 @@
 //! train --id <name> --out <dir>
 //!       (--data <file> | --binpack <file> | --games <folder>)... [--decoders 4]
 //!       [--scored <file>... [--scored-share <x>]]
-//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--shared-stacks] [--sparsity 0] [--hidden 512]
+//!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks]
+//!       [--sparsity 0] [--hidden 512]
 //!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>] [--power 2]
 //!       [--lr 0.001] [--lr-step 18 | --lr-end <x> [--lr-last <n>]]
 //!       [--threads 4]
@@ -51,6 +52,12 @@
 //! saved as it reads them: weights as rounded `i8` times 64, one row per
 //! neuron, and biases as `i32` times 64 × 127, after the hidden layer's
 //! `i16`s, in format 2 of the network file.
+//!
+//! `--dual` lets the layer of 32 read each of the 16 neurons twice, its value
+//! and its square, both clipped: a neuron then tells more, and one below zero
+//! something, too. `--skip` lets the output read what the layer of 32 reads,
+//! beside that layer. The M7 clean-room report found the first in Stockfish,
+//! Stormphrax and PlentyChess, and both together in Stockfish and PlentyChess.
 //!
 //! `--shared-stacks` trains each stack's layers as a part shared by every
 //! stack plus the stack's own, as the M7 clean-room report describes
@@ -168,7 +175,7 @@ use bulletformat::{BulletFormat, ChessBoard};
 use batches::Batches;
 use checkpoints::Checkpoints;
 use mixed::Mixed;
-use netfile::{Layout, QA, QB, SCALE};
+use netfile::{Layout, QA, QB, SCALE, Stacks};
 use unpack::Unpacked;
 
 /// The clipping of the hidden weights and the factoriser in a bucketed
@@ -186,7 +193,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
+                     [--buckets <none|kb4|kb8|kb12>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
                      [--lr-step <n> | --lr-end <x> [--lr-last <n>]] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
@@ -206,8 +213,9 @@ struct Options {
     layout: Layout,
     outputs: usize,
     /// The widths of the two dense layers of each output bucket's stack, if
-    /// the network has stacks (`--stacks 16x32`).
-    stacks: Option<(usize, usize)>,
+    /// the network has stacks (`--stacks 16x32`), and what they read
+    /// (`--dual`, `--skip`).
+    stacks: Option<Stacks>,
     /// Whether each stack's layers train as a part shared by every stack
     /// plus the stack's own (`--shared-stacks`), merged when saved.
     shared_stacks: bool,
@@ -281,8 +289,17 @@ fn parse(args: &[String]) -> Result<Options, String> {
         check: None,
         fens: None,
     };
+    let (mut dual, mut skip) = (false, false);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if arg == "--dual" {
+            dual = true;
+            continue;
+        }
+        if arg == "--skip" {
+            skip = true;
+            continue;
+        }
         if arg == "--shared-stacks" {
             options.shared_stacks = true;
             continue;
@@ -324,6 +341,15 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--fens" => options.fens = Some(value.clone()),
             _ => return Err(format!("unknown option {arg}")),
         }
+    }
+    if let Some(stacks) = &mut options.stacks {
+        *stacks = Stacks {
+            dual,
+            skip,
+            ..*stacks
+        };
+    } else if dual || skip {
+        return Err("--dual and --skip need --stacks".into());
     }
     if !options.threats && (options.threat_width.is_some() || options.threat_clip != THREAT_CLIP) {
         return Err("--threat-width and --threat-clip need --threats".into());
@@ -788,7 +814,7 @@ where
         // per neuron, and int32 biases at QS.
         // With --shared-stacks, each layer's shared part is added into every
         // stack's first.
-        let (first, second) = options.stacks.unwrap_or_default();
+        let Stacks { first, second, .. } = options.stacks.unwrap_or_default();
         let shared = options.shared_stacks;
         let merged = move |id: &'static str, rows: usize| {
             let format = SavedFormat::id(id);
@@ -940,8 +966,8 @@ where
     // pairwise, then `first` and `second` neurons with the squared clipped
     // ReLU, then the output.
     macro_rules! stacked_output {
-        ($n:literal, $first:expr, $second:expr) => {{
-            let (first, second) = ($first, $second);
+        ($n:literal, $stacks:expr) => {{
+            let stacks: Stacks = $stacks;
             let shared = options.shared_stacks;
             let sparsity = options.sparsity;
             let mut trainer = ValueTrainerBuilder::default()
@@ -953,50 +979,50 @@ where
                 .build_custom(
                     move |builder, (stm_inputs, ntm_inputs, output_buckets), target| {
                         let l0 = Hidden::new(builder, options);
-                        // The stacks, layer by layer: an affine holding every
-                        // bucket's weights, its name, and one bucket's input and
-                        // output widths.
-                        let layers = [
-                            ("l1", hidden, first),
-                            ("l2", first, second),
-                            ("l3", second, 1),
-                        ]
-                        .map(|(id, inputs, rows)| {
-                            (builder.new_affine(id, inputs, $n * rows), id, inputs, rows)
-                        });
-                        // Each layer: the stack's own neurons, plus, with
-                        // --shared-stacks, a part every stack shares, which starts
-                        // at zero (a linear sum, so merged into every stack when
-                        // saved, it gives the same network).
-                        let shared_part = |id: &str, inputs: usize, rows: usize, input| {
-                            let weights = builder.new_weights(
-                                format!("{id}fw"),
-                                Shape::new(rows, inputs),
-                                InitSettings::Zeroed,
-                            );
-                            let bias = builder.new_weights(
-                                format!("{id}fb"),
-                                Shape::new(rows, 1),
-                                InitSettings::Zeroed,
-                            );
-                            weights.matmul(input) + bias
+                        // A layer of the position's stack, as what it makes of what
+                        // it reads: an affine holds every bucket's neurons, and
+                        // the position's bucket picks its own. With
+                        // --shared-stacks comes a part that every stack shares,
+                        // which starts at zero (a linear sum, so merged into every
+                        // stack when saved, it gives the same network).
+                        let layer = |id: &str, inputs: usize, rows: usize| {
+                            let own = builder.new_affine(id, inputs, $n * rows);
+                            let part = shared.then(|| {
+                                let zeros = |name: String, inputs: usize| {
+                                    let shape = Shape::new(rows, inputs);
+                                    builder.new_weights(name, shape, InitSettings::Zeroed)
+                                };
+                                (
+                                    zeros(format!("{id}fw"), inputs),
+                                    zeros(format!("{id}fb"), 1),
+                                )
+                            });
+                            move |read| {
+                                let sums = own.forward(read).select(output_buckets);
+                                match part {
+                                    Some((weights, bias)) => sums + (weights.matmul(read) + bias),
+                                    None => sums,
+                                }
+                            }
                         };
-                        // Through the bucket's stack, each layer but the first on
-                        // the squared clipped activation of the last.
+                        let first = layer("l1", hidden, stacks.first);
+                        let second = layer("l2", stacks.second_inputs(), stacks.second);
+                        let output = layer("l3", stacks.output_inputs(), 1);
                         let products = l0
                             .pairwise(0, stm_inputs)
                             .concat(l0.pairwise(1, ntm_inputs));
-                        let mut signal = products;
-                        for (depth, (layer, id, inputs, rows)) in layers.into_iter().enumerate() {
-                            if depth > 0 {
-                                signal = signal.screlu();
-                            }
-                            let mut out = layer.forward(signal).select(output_buckets);
-                            if shared {
-                                out = out + shared_part(id, inputs, rows, signal);
-                            }
-                            signal = out;
-                        }
+                        let sums = first(products);
+                        let read = if stacks.dual {
+                            sums.crelu().concat(sums.abs_pow(2.0).crelu())
+                        } else {
+                            sums.screlu()
+                        };
+                        let deeper = second(read).screlu();
+                        let signal = output(if stacks.skip {
+                            deeper.concat(read)
+                        } else {
+                            deeper
+                        });
                         let mut loss = loss(signal, target);
                         if sparsity > 0.0 {
                             loss = loss + sparsity * products.reduce_sum_rows() / hidden as f32;
@@ -1008,9 +1034,9 @@ where
         }};
     }
 
-    if let Some((first, second)) = options.stacks {
+    if let Some(stacks) = options.stacks {
         return match outputs {
-            8 => stacked_output!(8, first, second),
+            8 => stacked_output!(8, stacks),
             other => Err(format!("--stacks needs --outputs 8, not {other}")),
         };
     }

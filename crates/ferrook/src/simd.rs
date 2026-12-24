@@ -28,7 +28,7 @@
 //! so that its inner loops have fixed lengths. The sums keep [`UNROLL`]
 //! accumulators, so that a multiply-add need not wait for the one before.
 
-use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, THREAT_WIDTH};
+use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, QW, THREAT_WIDTH};
 
 /// The largest output term in size: an activation (at most [`QA`]) times an
 /// output weight (at most [`MAX_OUTPUT_WEIGHT`] in size), times the
@@ -310,76 +310,89 @@ fn products<const SHIFTED: bool>(
     }
 }
 
-/// The squared clipped ReLU of a stack layer's sum, at [`QS`] per 1.0, as
-/// a byte at 127 per 1.0, rounded to the nearest: `clamp(x, 0, QS)²` over
-/// [`UNIT`], at most 127. (No square of a clamped sum lies halfway: that
-/// would take a square with an odd power of two, 2^11, as a factor.)
-#[inline]
-pub fn activate(sum: i32) -> u8 {
+/// The clipped ReLU of a stack layer's sum, at [`QS`] per 1.0, as a byte at
+/// 127 per 1.0, rounded to the nearest.
+#[inline(always)]
+pub fn clipped(sum: i32) -> u8 {
+    ((sum.clamp(0, QS) + QW / 2) / QW) as u8
+}
+
+/// The squared clipped ReLU of a stack layer's sum, on the same scales:
+/// `clamp(x, 0, QS)²` over [`UNIT`], rounded to the nearest. (No square of a
+/// clamped sum lies halfway: that would take a square with an odd power of
+/// two, 2^11, as a factor.)
+///
+/// The division goes in steps that a vector of 32-bit values can take: a
+/// shift right by 12, then the division by 127 as a multiplication by 16,514
+/// and a shift right by 21, exact for every square of a clamped sum plus
+/// `UNIT / 2` (at most 16,192 after the first shift, so the product stays
+/// within 31 bits; a test checks every sum).
+#[inline(always)]
+pub fn squared(sum: i32) -> u8 {
     let x = sum.clamp(0, QS);
-    ((x * x + UNIT / 2) / UNIT) as u8
+    ((((x * x + UNIT / 2) >> 12) * 16_514) >> 21) as u8
 }
 
 /// What a squared sum is divided by to give a byte at 127 per 1.0:
-/// `QS² / 127`, which is `127 << 12`. The vector versions divide in steps
-/// of their own: a shift right by 12, then the division by 127 as a
-/// multiplication by 16,514 and a shift right by 21, exact for every square
-/// of a clamped sum plus `UNIT / 2` (at most 16,192 after the first shift,
-/// so the product stays within 31 bits; a test checks every sum).
+/// `QS² / 127`, which is `127 << 12`.
 const UNIT: i32 = QS / 127 * QS;
 const _: () = assert!(UNIT == 127 << 12);
 const _: () = assert!(((QS * QS + UNIT / 2) >> 12) * 16_514 < i32::MAX);
 
 /// A stack's first layer, of 16 neurons: for each, its bias plus the
-/// products of `input`'s bytes with its weights, through [`activate`]. See
-/// [`portable::dense`] for the order of `weights`. The vector versions skip
-/// the groups of four inputs that are all zero.
+/// products of `input`'s bytes with its weights. See [`portable::dense`] for
+/// the order of `weights`. The vector versions skip the groups of four
+/// inputs that are all zero.
 #[inline]
 pub fn first_layer(
     input: &[u8; HIDDEN],
     weights: &[i8; 16 * HIDDEN],
     bias: &[i32; 16],
-) -> [u8; 16] {
-    let mut out = [0u8; 16];
+) -> [i32; 16] {
+    let mut sums = [0; 16];
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    avx512::sparse(input, weights, bias, &mut out);
+    avx512::sparse(input, weights, bias, &mut sums);
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
         not(target_feature = "avx512bw")
     ))]
-    avx2::sparse(input, weights, bias, &mut out);
+    avx2::sparse(input, weights, bias, &mut sums);
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    neon::sparse(input, weights, bias, &mut out);
+    neon::sparse(input, weights, bias, &mut sums);
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "aarch64", target_feature = "dotprod")
     )))]
-    portable::dense(input, weights, bias, &mut out);
-    out
+    portable::dense(input, weights, bias, &mut sums);
+    sums
 }
 
-/// A stack's second layer, of 32 neurons on the first's 16 bytes: as
-/// [`first_layer`].
-#[inline]
-pub fn second_layer(input: &[u8; 16], weights: &[i8; 32 * 16], bias: &[i32; 32]) -> [u8; 32] {
-    let mut out = [0u8; 32];
+/// A stack's second layer, of 32 neurons on the 16 or 32 bytes that the
+/// first gives it: as [`first_layer`].
+#[inline(always)]
+pub fn second_layer<const READ: usize>(
+    input: &[u8; READ],
+    weights: &[i8],
+    bias: &[i32; 32],
+) -> [i32; 32] {
+    let mut sums = [0; 32];
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    avx512::dense::<2, 1>(input, weights, bias, &mut out);
+    avx512::dense::<2, 2>(input, weights, bias, &mut sums);
     #[cfg(all(
         target_arch = "x86_64",
         target_feature = "avx2",
         not(target_feature = "avx512bw")
     ))]
-    avx2::dense::<4, 1>(input, weights, bias, &mut out);
+    avx2::dense::<4, 1>(input, weights, bias, &mut sums);
     #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    neon::dense::<8, 1>(input, weights, bias, &mut out);
+    neon::dense::<8, 1>(input, weights, bias, &mut sums);
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "aarch64", target_feature = "dotprod")
     )))]
-    portable::dense(input, weights, bias, &mut out);
-    out
+    portable::dense(input, weights, bias, &mut sums);
+    sums
 }
 
 /// The versions for any CPU: the fallback, and the reference the tests hold
@@ -456,16 +469,13 @@ pub mod portable {
     }
 
     /// See [`super::first_layer`]: for each neuron, its bias plus the
-    /// products of `input`'s bytes with its weights, through
-    /// [`super::activate`] into `out`. `weights` holds, for each group of
-    /// four inputs in turn, the four weights of each neuron in turn, the
-    /// order in which a vector takes one group for several neurons at once.
-    pub fn dense(input: &[u8], weights: &[i8], bias: &[i32], out: &mut [u8]) {
-        let outputs = out.len();
-        assert!(outputs <= 64 && bias.len() == outputs);
+    /// products of `input`'s bytes with its weights, into `sums`. `weights`
+    /// holds, for each group of four inputs in turn, the four weights of each
+    /// neuron in turn, the order in which a vector takes one group for
+    /// several neurons at once.
+    pub fn dense(input: &[u8], weights: &[i8], bias: &[i32], sums: &mut [i32]) {
+        let outputs = sums.len();
         assert_eq!(weights.len(), input.len() * outputs);
-        let mut sums = [0i32; 64];
-        let sums = &mut sums[..outputs];
         sums.copy_from_slice(bias);
         let groups = input.as_chunks::<4>().0;
         for (group, block) in groups.iter().zip(weights.chunks_exact(4 * outputs)) {
@@ -474,9 +484,6 @@ pub mod portable {
                     *sum += i32::from(input) * i32::from(weight);
                 }
             }
-        }
-        for (out, &sum) in out.iter_mut().zip(&*sums) {
-            *out = super::activate(sum);
         }
     }
 
@@ -507,7 +514,7 @@ pub mod portable {
 mod avx512 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, QS, THREAT_WIDTH, UNROLL};
+    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, THREAT_WIDTH, UNROLL};
 
     const WIDTH: usize = 32;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -677,7 +684,7 @@ mod avx512 {
         input: &[u8],
         weights: &[i8],
         bias: &[i32],
-        out: &mut [u8],
+        sums: &mut [i32],
     ) {
         assert!(weights.len() == input.len() * 16 * V && input.len().is_multiple_of(4 * S));
         // SAFETY: as in `update`; VNNI's instruction is used only when the
@@ -707,7 +714,7 @@ mod avx512 {
                     }
                 }
             }
-            finish(&sets, bias, out);
+            finish(&sets, bias, sums);
         }
     }
 
@@ -718,7 +725,7 @@ mod avx512 {
         input: &[u8; HIDDEN],
         weights: &[i8; 16 * HIDDEN],
         bias: &[i32; 16],
-        out: &mut [u8; 16],
+        sums: &mut [i32; 16],
     ) {
         const _: () = assert!(HIDDEN.is_multiple_of(256));
         let mut masks = [0u64; HIDDEN / 256];
@@ -767,43 +774,28 @@ mod avx512 {
                     }
                 }
             }
-            finish(&sets, bias, out);
+            finish(&sets, bias, sums);
         }
     }
 
-    /// The sums of every set plus `bias`, through the squared clipped ReLU
-    /// (divided as `super::UNIT` says), into `out`'s bytes.
+    /// The sums of every set plus `bias`, into `sums`.
     #[inline(always)]
     fn finish<const V: usize, const S: usize>(
         sets: &[[__m512i; V]; S],
         bias: &[i32],
-        out: &mut [u8],
+        sums: &mut [i32],
     ) {
-        assert!(V * 16 <= 64 && bias.len() == 16 * V && out.len() == 16 * V);
-        let mut activations = [0i32; 64];
-        // SAFETY: as in `update`. By the assertion, each 16 biases or
-        // activations at 16·j lie inside `bias` or `activations`.
+        assert!(bias.len() == 16 * V && sums.len() == 16 * V);
+        // SAFETY: as in `accumulate`. By the assertion, each 16 biases or sums
+        // at 16·j lie inside `bias` or `sums`.
         unsafe {
-            let zero = _mm512_setzero_si512();
-            let top = _mm512_set1_epi32(QS);
-            let half = _mm512_set1_epi32(super::UNIT / 2);
-            let magic = _mm512_set1_epi32(16_514);
             for j in 0..V {
                 let mut total = _mm512_loadu_si512(bias.as_ptr().add(16 * j).cast());
                 for set in sets {
                     total = _mm512_add_epi32(total, set[j]);
                 }
-                let x = _mm512_min_epi32(_mm512_max_epi32(total, zero), top);
-                let square = _mm512_add_epi32(_mm512_mullo_epi32(x, x), half);
-                let byte = _mm512_srli_epi32::<21>(_mm512_mullo_epi32(
-                    _mm512_srli_epi32::<12>(square),
-                    magic,
-                ));
-                _mm512_storeu_si512(activations.as_mut_ptr().add(16 * j).cast(), byte);
+                _mm512_storeu_si512(sums.as_mut_ptr().add(16 * j).cast(), total);
             }
-        }
-        for (out, &value) in out.iter_mut().zip(&activations) {
-            *out = value as u8;
         }
     }
 }
@@ -818,7 +810,7 @@ mod avx512 {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, QS, THREAT_WIDTH, UNROLL};
+    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, THREAT_WIDTH, UNROLL};
 
     const WIDTH: usize = 16;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -989,7 +981,7 @@ mod avx2 {
         input: &[u8],
         weights: &[i8],
         bias: &[i32],
-        out: &mut [u8],
+        sums: &mut [i32],
     ) {
         assert!(weights.len() == input.len() * 8 * V && input.len().is_multiple_of(4 * S));
         // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
@@ -1019,7 +1011,7 @@ mod avx2 {
                     }
                 }
             }
-            finish(&sets, bias, out);
+            finish(&sets, bias, sums);
         }
     }
 
@@ -1030,7 +1022,7 @@ mod avx2 {
         input: &[u8; HIDDEN],
         weights: &[i8; 16 * HIDDEN],
         bias: &[i32; 16],
-        out: &mut [u8; 16],
+        sums: &mut [i32; 16],
     ) {
         const _: () = assert!(HIDDEN.is_multiple_of(256));
         let mut masks = [0u64; HIDDEN / 256];
@@ -1080,43 +1072,28 @@ mod avx2 {
                     }
                 }
             }
-            finish(&sets, bias, out);
+            finish(&sets, bias, sums);
         }
     }
 
-    /// The sums of every set plus `bias`, through the squared clipped ReLU
-    /// (divided as `super::UNIT` says), into `out`'s bytes.
+    /// The sums of every set plus `bias`, into `sums`.
     #[inline(always)]
     fn finish<const V: usize, const S: usize>(
         sets: &[[__m256i; V]; S],
         bias: &[i32],
-        out: &mut [u8],
+        sums: &mut [i32],
     ) {
-        assert!(V * 8 <= 64 && bias.len() == 8 * V && out.len() == 8 * V);
-        let mut activations = [0i32; 64];
-        // SAFETY: as in `update`. By the assertion, each 8 biases or
-        // activations at 8·j lie inside `bias` or `activations`.
+        assert!(bias.len() == 8 * V && sums.len() == 8 * V);
+        // SAFETY: as in `accumulate`. By the assertion, each 8 biases or sums
+        // at 8·j lie inside `bias` or `sums`.
         unsafe {
-            let zero = _mm256_setzero_si256();
-            let top = _mm256_set1_epi32(QS);
-            let half = _mm256_set1_epi32(super::UNIT / 2);
-            let magic = _mm256_set1_epi32(16_514);
             for j in 0..V {
                 let mut total = _mm256_loadu_si256(bias.as_ptr().add(8 * j).cast());
                 for set in sets {
                     total = _mm256_add_epi32(total, set[j]);
                 }
-                let x = _mm256_min_epi32(_mm256_max_epi32(total, zero), top);
-                let square = _mm256_add_epi32(_mm256_mullo_epi32(x, x), half);
-                let byte = _mm256_srli_epi32::<21>(_mm256_mullo_epi32(
-                    _mm256_srli_epi32::<12>(square),
-                    magic,
-                ));
-                _mm256_storeu_si256(activations.as_mut_ptr().add(8 * j).cast(), byte);
+                _mm256_storeu_si256(sums.as_mut_ptr().add(8 * j).cast(), total);
             }
-        }
-        for (out, &value) in out.iter_mut().zip(&activations) {
-            *out = value as u8;
         }
     }
 }
@@ -1280,7 +1257,7 @@ mod neon {
         input: &[u8],
         weights: &[i8],
         bias: &[i32],
-        out: &mut [u8],
+        sums: &mut [i32],
     ) {
         assert!(weights.len() == input.len() * 4 * V && input.len().is_multiple_of(4 * S));
         // SAFETY: as in `update`; the dot product needs `dotprod`, which this
@@ -1300,7 +1277,7 @@ mod neon {
                     }
                 }
             }
-            finish(&sets, bias, out);
+            finish(&sets, bias, sums);
         }
     }
 
@@ -1312,7 +1289,7 @@ mod neon {
         input: &[u8; HIDDEN],
         weights: &[i8; 16 * HIDDEN],
         bias: &[i32; 16],
-        out: &mut [u8; 16],
+        sums: &mut [i32; 16],
     ) {
         const _: () = assert!(HIDDEN.is_multiple_of(256));
         let mut masks = [0u64; HIDDEN / 256];
@@ -1352,41 +1329,29 @@ mod neon {
                     }
                 }
             }
-            finish(&sets, bias, out);
+            finish(&sets, bias, sums);
         }
     }
 
     #[cfg(target_feature = "dotprod")]
-    /// The sums of every set plus `bias`, through the squared clipped ReLU
-    /// (divided as `super::UNIT` says), into `out`'s bytes.
+    /// The sums of every set plus `bias`, into `sums`.
     #[inline(always)]
     fn finish<const V: usize, const S: usize>(
         sets: &[[int32x4_t; V]; S],
         bias: &[i32],
-        out: &mut [u8],
+        sums: &mut [i32],
     ) {
-        assert!(V * 4 <= 64 && bias.len() == 4 * V && out.len() == 4 * V);
-        let mut activations = [0i32; 64];
-        // SAFETY: as in `update`. By the assertion, each 4 biases or
-        // activations at 4·j lie inside `bias` or `activations`.
+        assert!(bias.len() == 4 * V && sums.len() == 4 * V);
+        // SAFETY: as in `accumulate`. By the assertion, each 4 biases or sums
+        // at 4·j lie inside `bias` or `sums`.
         unsafe {
-            let zero = vdupq_n_s32(0);
-            let top = vdupq_n_s32(super::QS);
-            let half = vdupq_n_s32(super::UNIT / 2);
-            let magic = vdupq_n_s32(16_514);
             for j in 0..V {
                 let mut total = vld1q_s32(bias.as_ptr().add(4 * j));
                 for set in sets {
                     total = vaddq_s32(total, set[j]);
                 }
-                let x = vminq_s32(vmaxq_s32(total, zero), top);
-                let square = vaddq_s32(vmulq_s32(x, x), half);
-                let byte = vshrq_n_s32::<21>(vmulq_s32(vshrq_n_s32::<12>(square), magic));
-                vst1q_s32(activations.as_mut_ptr().add(4 * j), byte);
+                vst1q_s32(sums.as_mut_ptr().add(4 * j), total);
             }
-        }
-        for (out, &value) in out.iter_mut().zip(&activations) {
-            *out = value as u8;
         }
     }
 }
@@ -1589,44 +1554,50 @@ mod tests {
         }
     }
 
+    fn second_layer_is_portable<const READ: usize>(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 32 * 32],
+        bias: &[i32; 32],
+    ) {
+        let input: &[u8; READ] = input.first_chunk().unwrap();
+        let weights = &weights[..32 * READ];
+        let mut expected = [0; 32];
+        portable::dense(input, weights, bias, &mut expected);
+        assert_eq!(second_layer(input, weights, bias), expected, "{READ}");
+    }
+
     #[test]
     fn dense_layers_match_the_portable_version() {
-        // Small weights put many sums inside the activation's range, where
-        // a wrong sum shows; full-size ones test the clamps.
         let mut rng = SplitMix64::new(4);
+        let weight = |rng: &mut SplitMix64| rng.below(256) as u8 as i8;
+        let bias = |rng: &mut SplitMix64| rng.below(8_001) as i32 - 3_000;
         for round in 0..600 {
-            let (first, second) = if round % 3 == 0 { (128, 128) } else { (4, 40) };
-            let weight =
-                |rng: &mut SplitMix64, size: u64| (rng.below(2 * size) as i64 - size as i64) as i8;
             let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng));
-            let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| weight(&mut rng, first)).collect();
+            let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| weight(&mut rng)).collect();
             let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
-            let bias: [i32; 16] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
-            let mut expected = [0u8; 16];
-            portable::dense(&input, weights, &bias, &mut expected);
+            let biases: [i32; 16] = core::array::from_fn(|_| bias(&mut rng));
+            let mut expected = [0; 16];
+            portable::dense(&input, weights, &biases, &mut expected);
             assert_eq!(
-                first_layer(&input, weights, &bias),
+                first_layer(&input, weights, &biases),
                 expected,
                 "first, round {round}"
             );
 
-            let input: [u8; 16] = core::array::from_fn(|_| stack_input(&mut rng));
-            let weights: [i8; 32 * 16] = core::array::from_fn(|_| weight(&mut rng, second));
-            let bias: [i32; 32] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
-            let mut expected = [0u8; 32];
-            portable::dense(&input, &weights, &bias, &mut expected);
-            assert_eq!(
-                second_layer(&input, &weights, &bias),
-                expected,
-                "second, round {round}"
-            );
+            // The first layer gives the second 16 values, or 32 in a network
+            // whose second layer reads each neuron twice.
+            let weights: [i8; 32 * 32] = core::array::from_fn(|_| weight(&mut rng));
+            let biases: [i32; 32] = core::array::from_fn(|_| bias(&mut rng));
+            second_layer_is_portable::<16>(&input, &weights, &biases);
+            second_layer_is_portable::<32>(&input, &weights, &biases);
         }
         // The extremes: every input 127, every weight -128 or 127.
         let input = [127u8; HIDDEN];
-        for (weight, byte) in [(i8::MIN, 0), (i8::MAX, 127)] {
+        for weight in [i8::MIN, i8::MAX] {
             let weights = vec![weight; 16 * HIDDEN];
             let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
-            assert_eq!(first_layer(&input, weights, &[0; 16]), [byte; 16]);
+            let sum = 127 * i32::from(weight) * HIDDEN as i32;
+            assert_eq!(first_layer(&input, weights, &[5; 16]), [sum + 5; 16]);
         }
     }
 
@@ -1646,7 +1617,7 @@ mod tests {
             let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
             let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
             let bias: [i32; 16] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
-            let mut expected = [0u8; 16];
+            let mut expected = [0; 16];
             portable::dense(&input, weights, &bias, &mut expected);
             assert_eq!(
                 first_layer(&input, weights, &bias),
@@ -1658,23 +1629,12 @@ mod tests {
 
     #[test]
     fn activations_are_exact() {
-        // Against the definition in floating point, and every vector
-        // version against `activate` for every sum in range and beyond, as
-        // biases with no weights.
-        for sum in -100..=QS + 100 {
+        // Against their definitions in floating point, for every sum in
+        // range and beyond.
+        for sum in (-100..=QS + 100).chain([i32::MIN / 2, i32::MAX / 2]) {
             let x = f64::from(sum.clamp(0, QS)) / f64::from(QS);
-            assert_eq!(f64::from(activate(sum)), (x * x * 127.0).round(), "{sum}");
-        }
-        let input = [0u8; HIDDEN];
-        let weights = vec![0i8; 16 * HIDDEN];
-        let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
-        let sums: Vec<i32> = (-64..=QS + 64)
-            .chain([i32::MIN / 2, i32::MAX / 2])
-            .collect();
-        for chunk in sums.chunks(16) {
-            let bias: [i32; 16] = core::array::from_fn(|i| chunk[i % chunk.len()]);
-            let expected = bias.map(activate);
-            assert_eq!(first_layer(&input, weights, &bias), expected, "{bias:?}");
+            assert_eq!(f64::from(clipped(sum)), (x * 127.0).round(), "{sum}");
+            assert_eq!(f64::from(squared(sum)), (x * x * 127.0).round(), "{sum}");
         }
     }
 
@@ -1688,10 +1648,10 @@ mod tests {
         let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng));
         let first: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
         let first: &[i8; 16 * HIDDEN] = first.as_slice().try_into().unwrap();
-        let second: [i8; 32 * 16] = core::array::from_fn(|_| (rng.below(81) as i8) - 40);
+        let second: [i8; 32 * 32] = core::array::from_fn(|_| (rng.below(81) as i8) - 40);
         let bias16 = [100i32; 16];
         let bias32 = [100i32; 32];
-        let small: [u8; 16] = core::array::from_fn(|_| stack_input(&mut rng));
+        let small: [u8; 32] = core::array::from_fn(|_| stack_input(&mut rng));
         let rounds = 2_000_000u32;
         let time = |name: &str, f: &mut dyn FnMut() -> u32| {
             let start = std::time::Instant::now();
@@ -1724,8 +1684,18 @@ mod tests {
             std::hint::black_box(first_layer(std::hint::black_box(&input), first, &bias16));
             0
         });
-        time("second layer", &mut || {
-            std::hint::black_box(second_layer(std::hint::black_box(&small), &second, &bias32));
+        time("second layer on 16 values", &mut || {
+            let input: &[u8; 16] = std::hint::black_box(&small).first_chunk().unwrap();
+            std::hint::black_box(second_layer(input, &second[..32 * 16], &bias32));
+            0
+        });
+        time("second layer on 32 values", &mut || {
+            let input = std::hint::black_box(&small);
+            std::hint::black_box(second_layer(input, &second, &bias32));
+            0
+        });
+        time("activation of 32 sums", &mut || {
+            std::hint::black_box(std::hint::black_box(bias32).map(squared));
             0
         });
         time("output dot (1,024)", &mut || {

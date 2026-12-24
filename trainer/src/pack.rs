@@ -18,7 +18,7 @@ mod netfile;
 
 use std::process::ExitCode;
 
-use netfile::Layout;
+use netfile::{Layout, Stacks};
 
 const USAGE: &str = "usage: pack --buckets <none|kb4|kb8|kb12> [--outputs <n>] [--stacks <a>x<b>] \
                      [--hidden <n>] <quantised.bin> <out>";
@@ -64,7 +64,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let file = netfile::pack(&layout, hidden, outputs, stacks, None, &bytes)?;
     std::fs::write(out, &file).map_err(|error| format!("{out}: {error}"))?;
     let stacked = match stacks {
-        Some((first, second)) => format!(", stacks of {first} and {second}"),
+        Some(Stacks { first, second, .. }) => format!(", stacks of {first} and {second}"),
         None => String::new(),
     };
     println!(

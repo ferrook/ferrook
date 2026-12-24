@@ -34,6 +34,8 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--buckets none` | `kb4` gives the inputs four king buckets, mirrored left to right, as bullet's `ChessBucketsMirrored` defines them, with a factoriser that the buckets share. `kb8` and `kb12` split them further (`src/netfile.rs` holds the layouts). |
 | `--outputs 1` | 2, 4 or 8 output layers, chosen by the number of pieces on the board, as bullet's `MaterialCount` does: positions with few pieces then have weights of their own. |
 | `--stacks 16x32` | With `--outputs 8`, a stack of two small layers (16 and 32 neurons) and an output in each output layer's place, on the pairwise products of each side's hidden units, as in bullet's `examples/progression/4_multi_layer.rs`. |
+| `--dual` | The second small layer reads each neuron of the first twice: its value and its square, both clipped. Without it, only the square of the clipped value. |
+| `--skip` | The output reads what the second small layer reads, too. |
 | `--shared-stacks` | Adds to each of these layers a part that all stacks share, merged into each when the network is saved. The stacks of few pieces, whose positions are rare, then start from what the others learn. |
 | `--threats` | With king buckets, adds the threat and pawn-pair inputs of `ferrook_core::threats`: one for each attacker and victim, and one for each pair of pawns on files at most one apart. They have weights of their own, saved in 8 bits, as in bullet's `examples/advanced`. |
 | `--threat-width <n>` | These inputs feed only the first `n` units of each side's hidden layer, a multiple of 64. |
