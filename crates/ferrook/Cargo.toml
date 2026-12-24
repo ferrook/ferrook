@@ -10,6 +10,10 @@ repository.workspace = true
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
+# crates.io limits a crate's size, so the networks are left out. The
+# repository and the releases hold both, and the build script downloads the
+# built-in one from the release if it does not find it.
+exclude = ["networks/clean.bin", "networks/default.bin"]
 
 [dependencies]
 ferrook-core.workspace = true

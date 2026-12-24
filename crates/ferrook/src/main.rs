@@ -20,9 +20,13 @@ mod datagen;
 mod eval;
 mod memory;
 mod nnue;
+#[cfg(test)]
+mod packed;
 mod perft;
 mod search;
 mod see;
+#[cfg(test)]
+mod sha256;
 mod simd;
 mod tablebase;
 mod time;

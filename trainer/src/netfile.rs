@@ -15,7 +15,7 @@
 //! | 6–7 | the number of input buckets |
 //! | 8–39 | the bucket layout: a bucket per king square on files a–d, rank 1 first |
 //! | 40 | 1 if a side's view is mirrored left to right when its king stands on files e–h |
-//! | 41 | reserved, 0 |
+//! | 41 | [`THREATS_INT8`] if threat and pawn-pair inputs follow the bucketed ones; 0 otherwise |
 //! | 42–43 | the hidden layer's width |
 //! | 44–45 | the number of output buckets |
 //! | 46–47 | QA |
@@ -25,7 +25,8 @@
 //! | 56–57 | the hidden units a side's threat inputs feed, the first of its layer, when fewer than all; 0 otherwise |
 //! | 58 | what each stack's layers read: 1 for [`Stacks::dual`], plus 2 for [`Stacks::skip`]; 0 otherwise |
 //! | 59 | 1 if every bucket comes twice, first for a side whose opponent has no queen, then for one whose opponent has; 0 otherwise |
-//! | 60–63 | reserved, 0 |
+//! | 60 | 1 in the form in which the engine's source holds the built-in network (`pack --small`, `crates/ferrook/src/packed.rs`), 0 in a network file |
+//! | 61–63 | reserved, 0 |
 
 /// The threat and pawn-pair inputs' columns, after the bucketed ones, in a
 /// network that has them (`train --threats`; header byte 41 is

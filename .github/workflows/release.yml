@@ -2,9 +2,9 @@ name: Release
 
 # Builds Ferrook for each platform and CPU level, guided by a profile of its
 # bench, and checks each build's bench where the runner's CPU can run it. A tag
-# v* also drafts a GitHub release with the archives, the clean lineage's network
-# and SHA256SUMS; a pull request that changes this file, or a manual run, only
-# builds and checks.
+# v* also drafts a GitHub release with the archives, both networks (the crate's
+# build script downloads the built-in one from there) and SHA256SUMS; a pull
+# request that changes this file, or a manual run, only builds and checks.
 
 on:
   push:
@@ -162,9 +162,11 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Add the clean network and the checksums
+      - name: Add the networks and the checksums
         run: |
-          cp crates/ferrook/networks/clean.bin "dist/ferrook-${GITHUB_REF_NAME#v}-clean.bin"
+          for network in default clean; do
+            cp crates/ferrook/networks/$network.bin "dist/ferrook-${GITHUB_REF_NAME#v}-$network.bin"
+          done
           cd dist
           sha256sum * > SHA256SUMS
           cat SHA256SUMS

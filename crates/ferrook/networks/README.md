@@ -1,6 +1,6 @@
 # Ferrook's networks
 
-`default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another). `clean.bin` is the clean lineage's latest network, for `EvalFile`. Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
+`default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another). `clean.bin` is the clean lineage's latest network, for `EvalFile`. `default.sha256` is the hash of `default.bin` as `shasum -a 256` prints it, by which the build script of the published crate knows the network that it downloads. Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
 
 A network file is a 64-byte header (the magic `FRKN`, the format version, the input buckets and their layout, mirroring, the widths and the quantisation; `trainer/src/netfile.rs` describes it and `nnue.rs` checks it) followed by the weights exactly as bullet saves them. Each entry gives the file's checksum and the weights' own (bullet's `quantised.bin`); the hash the engine logs for a network (FNV-1a) covers only the weights. Networks trained before the header existed were repacked with `pack --buckets none`, their weights unchanged.
 

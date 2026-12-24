@@ -5,6 +5,7 @@
 //! Talks UCI to the engine binary through pipes, as a GUI does.
 
 use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -305,8 +306,12 @@ fn ucinewgame_resets_the_search() {
 
 #[test]
 fn a_new_network_starts_afresh() {
-    let network = concat!(env!("CARGO_MANIFEST_DIR"), "/networks/clean.bin");
-    let choose = format!("setoption name EvalFile value {network}");
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let network = folder.join("networks/clean.bin");
+    if !network.exists() && folder.join("Cargo.toml.orig").exists() {
+        return; // The crate that Cargo publishes leaves the file out.
+    }
+    let choose = format!("setoption name EvalFile value {}", network.display());
     let search = |engine: &mut Engine| {
         engine.send("position startpos moves e2e4");
         engine.send("go depth 7");

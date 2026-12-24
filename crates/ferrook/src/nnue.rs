@@ -93,8 +93,9 @@ pub(crate) const QS: i32 = QI * QW;
 /// The most neurons a stack layer may have.
 const MAX_STACK_WIDTH: usize = 64;
 
-/// The network built into the engine.
-static BUILT_IN: &[u8] = include_bytes!("../networks/default.bin");
+/// The network built into the engine: `networks/default.bin`, as the build
+/// script unpacks it.
+static BUILT_IN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.nnue"));
 
 /// The built-in network, read on first use.
 static BUILT_IN_NETWORK: LazyLock<Arc<Network>> = LazyLock::new(|| {
@@ -426,6 +427,13 @@ impl Network {
         let (dual, skip) = (bytes[58] & 1 != 0, bytes[58] & 2 != 0);
         if bytes[58] > 3 || (bytes[58] != 0 && format != FORMAT_STACKS) {
             return Err(format!("a stacks flag of {}", bytes[58]));
+        }
+        if bytes[60] == 1 {
+            return Err(
+                "packed as the source code holds the built-in network: the trainer's \
+                        `pack --plain` makes a network file of it"
+                    .into(),
+            );
         }
         if bytes[60..HEADER].iter().any(|&byte| byte != 0) {
             return Err("header bytes 60 to 63, which are unused, are not all zero".into());
@@ -1689,13 +1697,29 @@ mod tests {
         }
     }
 
+    /// The file of the clean lineage's network. The repository holds it; the
+    /// crate that Cargo publishes does not, as crates.io limits a crate's
+    /// size, so its tests pass without it.
+    fn clean_network() -> Option<Vec<u8>> {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let file = std::fs::read(folder.join("networks/clean.bin")).ok();
+        let published = folder.join("Cargo.toml.orig").exists();
+        assert!(file.is_some() || published, "networks/clean.bin is missing");
+        file
+    }
+
+    /// The networks that Ferrook ships: the built-in one and the clean one.
+    fn shipped_networks() -> Vec<Arc<Network>> {
+        let clean =
+            clean_network().map(|bytes| Arc::new(Network::from_bytes(&bytes, "clean").unwrap()));
+        std::iter::once(Arc::clone(&NETWORK)).chain(clean).collect()
+    }
+
     #[test]
     fn updates_match_a_fresh_sum() {
-        // The built-in network has no buckets, so it never asks for a
-        // refresh; the clean one has king buckets, so it does.
-        check_updates(&NETWORK);
-        let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        check_updates(&clean);
+        for network in shipped_networks() {
+            check_updates(&network);
+        }
     }
 
     #[test]
@@ -2056,9 +2080,9 @@ mod tests {
         // The clean network as shipped, and with random stacks on its
         // accumulator: real accumulators, so the stacks' inputs are as
         // sparse as such an accumulator makes them.
-        let clean: &[u8] = include_bytes!("../networks/clean.bin");
-        let layers = Network::from_bytes(clean, "clean").unwrap();
-        let stacks = Network::from_bytes(&with_stacks(clean, (16, 32), 16, 51), "stacks").unwrap();
+        let clean = clean_network().expect("the repository's clean network");
+        let layers = Network::from_bytes(&clean, "clean").unwrap();
+        let stacks = Network::from_bytes(&with_stacks(&clean, (16, 32), 16, 51), "stacks").unwrap();
         for (name, network) in [("output layers", &layers), ("stacks 16x32", &stacks)] {
             for count in [positions.len(), 16] {
                 let ready: Vec<_> = positions[..count]
@@ -2137,43 +2161,6 @@ mod tests {
             100.0 * zero_groups as f64 / (total * HIDDEN / 8) as f64,
             100.0 * sorted / (HIDDEN / 8) as f64
         );
-    }
-
-    #[test]
-    #[ignore = "a measurement, run by hand: --release --ignored --nocapture"]
-    fn pairwise_sparsity_of_the_shipped_networks() {
-        // How many of the pairwise bytes, and of their groups of four,
-        // would be zero if a shipped network's accumulator fed stacks: a
-        // proxy for a stacks network's sparsity (its hidden layer is trained
-        // for another activation).
-        let positions = random_positions(&[FENS, KING_FENS].concat(), 16, 3, 200);
-        let clean: &[u8] = include_bytes!("../networks/clean.bin");
-        for (name, bytes) in [("built-in", BUILT_IN), ("clean", clean)] {
-            let network = Network::from_bytes(bytes, name).unwrap();
-            let (mut zero_bytes, mut zero_groups, mut total) = (0usize, 0usize, 0usize);
-            for position in &positions {
-                let accumulator = Accumulator::new(&network, position);
-                for side in [Color::White, Color::Black] {
-                    let mut out = [0u8; HIDDEN / 2];
-                    simd::pairwise(&accumulator.sides[side.index()], &mut out);
-                    zero_bytes += out.iter().filter(|&&b| b == 0).count();
-                    zero_groups += out
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .filter(|g| **g == [0; 4])
-                        .count();
-                    total += 1;
-                }
-            }
-            let bytes = zero_bytes as f64 / (total * HIDDEN / 2) as f64;
-            let groups = zero_groups as f64 / (total * HIDDEN / 8) as f64;
-            eprintln!(
-                "{name}: {:.1}% of bytes and {:.1}% of groups zero",
-                100.0 * bytes,
-                100.0 * groups
-            );
-        }
     }
 
     #[test]
@@ -2592,9 +2579,8 @@ mod tests {
         // better. Positions like these are rare in the training data, and
         // a four-bucket network (fast-kb4-001) judged them the wrong way
         // round when the kings stood on their first ranks. Every network
-        // Ferrook ships must pass: the built-in one and the clean one.
-        let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        let networks = [Arc::clone(&NETWORK), Arc::new(clean)];
+        // Ferrook ships must pass.
+        let networks = shipped_networks();
         for fen in [
             "4k3/8/8/8/8/8/8/R3K3 w - - 0 1",
             "6k1/8/8/8/8/8/8/R5K1 w - - 0 1",
@@ -2697,8 +2683,10 @@ mod tests {
         // with or without a header: the built-in one's, and the hash that
         // crates/ferrook/networks/README.md records for clean-kb4-ob8-r1r10-sb320.
         assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
-        let clean = Network::from_bytes(include_bytes!("../networks/clean.bin"), "clean").unwrap();
-        assert_eq!(clean.hash, 0x4a1a_ff54_829c_7dea);
+        if let Some(clean) = clean_network() {
+            let clean = Network::from_bytes(&clean, "clean").unwrap();
+            assert_eq!(clean.hash, 0x4a1a_ff54_829c_7dea);
+        }
     }
 
     #[test]
@@ -2707,24 +2695,14 @@ mod tests {
         // activation at its ceiling: 2 * HIDDEN terms of QA² * 128, more
         // than 32 bits hold once HIDDEN reaches 256.
         // In every output bucket, so whichever the pieces choose.
-        let mut bytes = BUILT_IN.to_vec();
-        let buckets = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-        let outputs = usize::from(u16::from_le_bytes([bytes[44], bytes[45]]));
-        // The output layer follows the first layer's 16-bit values and, when
-        // the built-in network has threat inputs, their int8 block.
-        let threat_bytes = if NETWORK.has_threats() {
-            (threats::THREATS + threats::PAIRS) * THREAT_WIDTH
-        } else {
-            0
-        };
-        let start = HEADER + 2 * (768 * buckets * HIDDEN + HIDDEN) + threat_bytes;
+        let outputs = 8;
+        let mut bytes = synthetic_bytes(&KB4, 4, true, outputs as u16, 9);
+        let start = HEADER + 2 * (768 * 4 * HIDDEN + HIDDEN);
         let biases = start + outputs * 4 * HIDDEN;
         for pair in bytes[start..biases].as_chunks_mut::<2>().0 {
             *pair = (MAX_OUTPUT_WEIGHT as i16).to_le_bytes();
         }
-        for pair in bytes[biases..biases + 2 * outputs].as_chunks_mut::<2>().0 {
-            *pair = 0i16.to_le_bytes();
-        }
+        bytes[biases..biases + 2 * outputs].fill(0);
         let network = Network::from_bytes(&bytes, "largest").unwrap();
         let accumulator = Accumulator {
             sides: [Layer([QA as i16; HIDDEN]); 2],
