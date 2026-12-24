@@ -35,6 +35,14 @@ use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, THREAT_WIDTH
 /// activation again.
 const MAX_TERM: i64 = QA as i64 * MAX_OUTPUT_WEIGHT as i64 * QA as i64;
 
+/// Hints that a threat input's weights will be read soon (see [`prefetch`]).
+#[inline(always)]
+pub fn prefetch_column(column: &Layer8) {
+    for line in column.0.as_chunks::<64>().0 {
+        prefetch(line.as_ptr().cast());
+    }
+}
+
 /// Hints that the cache line at `address` will be read soon. The processor
 /// may load it early or ignore the hint; no result depends on it, and any
 /// address is allowed, as a prefetch never faults.

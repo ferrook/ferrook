@@ -921,8 +921,10 @@ impl ThreatSums {
     /// The sums after a move, from `parent`, those before it. `board`, the
     /// board before the move, is played forward by `change`, and what that
     /// breaks and makes goes into `list` (see
-    /// [`threats::Board::list_move`]); then each side's columns go onto the
-    /// parent's sums in one pass (see [`simd::accumulate`]). A side whose
+    /// [`threats::Board::list_move`]). It is numbered for both sides first,
+    /// so that the columns come from memory while the numbering goes on;
+    /// then each side's go onto the parent's sums in one pass (see
+    /// [`simd::accumulate`]). A side whose
     /// king crosses the middle sees the board the other way round, every
     /// input changed: its sums are taken afresh from the board after the
     /// move.
@@ -943,14 +945,20 @@ impl ThreatSums {
         self.mirrors = mirrors;
         change.play(board, list);
         for side in Color::ALL {
+            list.number(side, mirrors[side.index()], |input| {
+                simd::prefetch_column(&network.threat_weights[input]);
+            });
+        }
+        for side in Color::ALL {
             let s = side.index();
             if mirrors[s] == parent.mirrors[s] {
+                let [broken, made] = list.inputs(side);
                 simd::accumulate(
                     &mut self.sides[s],
                     &parent.sides[s],
                     &network.threat_weights,
-                    list.broken(side, mirrors[s]),
-                    list.made(side, mirrors[s]),
+                    broken.iter().map(|&input| input as usize),
+                    made.iter().map(|&input| input as usize),
                 );
             } else {
                 self.sum(network, board, side);
@@ -1837,8 +1845,8 @@ mod tests {
                 change.play(&mut board, &mut list);
                 for side in Color::ALL {
                     let mirror = sums.mirrors[side.index()];
-                    std::hint::black_box(list.broken(side, mirror).sum::<usize>());
-                    std::hint::black_box(list.made(side, mirror).sum::<usize>());
+                    list.number(side, mirror, |_| {});
+                    std::hint::black_box(list.inputs(side));
                 }
             }
         }

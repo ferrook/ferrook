@@ -640,27 +640,39 @@ pub struct ThreatList {
     tables: &'static ListTables,
     broken: Listed,
     made: Listed,
+    /// By side, the inputs broken and those made, as
+    /// [`ThreatList::number`] left them.
+    inputs: [[Listed; 2]; 2],
 }
 
 /// Threats and pawn pairs, each in one number: from the top the attacker and
 /// the victim (four bits each, see [`Piece::index`]) and their squares (six
-/// bits each).
+/// bits each); or the numbers of inputs.
 struct Listed {
     entries: [u32; LISTED],
     count: usize,
 }
 
+impl Listed {
+    const EMPTY: Listed = Listed {
+        entries: [0; LISTED],
+        count: 0,
+    };
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[u32] {
+        &self.entries[..self.count.min(LISTED)]
+    }
+}
+
 impl ThreatList {
-    /// An empty list, on the heap, as it is two kilobytes long.
+    /// An empty list, on the heap, as it is six kilobytes long.
     pub fn new() -> Box<ThreatList> {
-        let empty = || Listed {
-            entries: [0; LISTED],
-            count: 0,
-        };
         Box::new(ThreatList {
             tables: &LIST_TABLES,
-            broken: empty(),
-            made: empty(),
+            broken: Listed::EMPTY,
+            made: Listed::EMPTY,
+            inputs: [const { [Listed::EMPTY; 2] }; 2],
         })
     }
 
@@ -670,42 +682,45 @@ impl ThreatList {
         self.made.count = 0;
     }
 
-    /// The inputs that the listed moves break for `side`, which sees the
-    /// board with `mirror` (see [`mirror_of`]) before and after them: threats
-    /// as [`threat_input`] numbers them, pawn pairs as [`pair_input`] does,
-    /// after the threats, and [`NO_INPUT`] for what is none.
+    /// Numbers what the listed moves break and make for `side`, which sees
+    /// the board with `mirror` (see [`mirror_of`]) before and after them:
+    /// threats as [`threat_input`] numbers them, pawn pairs as
+    /// [`pair_input`] does, after the threats. [`ThreatList::inputs`] then
+    /// gives the numbers, without what is no input.
+    ///
+    /// `ahead` is called with each number as soon as it is known, and with
+    /// [`NO_INPUT`] for what is none, so that a caller can have the inputs'
+    /// weights fetched while the rest is numbered.
     #[inline(always)]
-    pub fn broken(&self, side: Color, mirror: usize) -> impl Iterator<Item = usize> + Clone {
-        self.numbers(&self.broken, side, mirror)
-    }
-
-    /// The inputs that the listed moves make for `side`, as
-    /// [`ThreatList::broken`] gives those they break.
-    #[inline(always)]
-    pub fn made(&self, side: Color, mirror: usize) -> impl Iterator<Item = usize> + Clone {
-        self.numbers(&self.made, side, mirror)
-    }
-
-    #[inline(always)]
-    fn numbers<'a>(
-        &'a self,
-        listed: &'a Listed,
-        side: Color,
-        mirror: usize,
-    ) -> impl Iterator<Item = usize> + Clone + use<'a> {
+    pub fn number(&mut self, side: Color, mirror: usize, ahead: impl Fn(usize)) {
         let blocks = &self.tables.blocks[side.index()];
         let places = &*self.tables.places;
         // How the side sees the first square, 0: exclusive or with it turns
         // any square into how the side sees that one.
         let view = view(side, mirror, Square::A1);
         let views = (view << 6 | view) as u32;
-        listed.entries[..listed.count.min(LISTED)]
-            .iter()
-            .map(move |&entry| {
+        let [broken, made] = &mut self.inputs[side.index()];
+        for (listed, inputs) in [(&self.broken, broken), (&self.made, made)] {
+            let mut count = 0;
+            for &entry in listed.as_slice() {
                 let block = blocks[(entry >> 12) as usize & 255];
                 let place = places[(block >> 16 & 0xf000 | (entry ^ views) & 0xfff) as usize];
-                ((block & 0xffff) as usize + usize::from(place)).min(NO_INPUT)
-            })
+                let input = ((block & 0xffff) as usize + usize::from(place)).min(NO_INPUT);
+                // Always written, but the next one takes its place if it is
+                // none: no branch that would be hard to foresee.
+                inputs.entries[count & (LISTED - 1)] = input as u32;
+                count += usize::from(input != NO_INPUT);
+                ahead(input);
+            }
+            inputs.count = count;
+        }
+    }
+
+    /// The inputs broken and those made for `side`, as
+    /// [`ThreatList::number`] last numbered them.
+    #[inline(always)]
+    pub fn inputs(&self, side: Color) -> [&[u32]; 2] {
+        self.inputs[side.index()].each_ref().map(Listed::as_slice)
     }
 }
 
@@ -757,6 +772,7 @@ mod tests {
     use super::*;
     use crate::Move;
     use crate::rng::SplitMix64;
+    use std::cell::Cell;
     use std::collections::{HashMap, HashSet};
 
     #[test]
@@ -927,15 +943,17 @@ mod tests {
     /// How often each input of `side` comes up on its way from the listed
     /// moves' broken threats and pairs to their made ones, without those that
     /// cancel out.
-    fn listed(list: &ThreatList, side: Color, mirror: usize) -> HashMap<usize, i32> {
+    fn listed(list: &mut ThreatList, side: Color, mirror: usize) -> HashMap<usize, i32> {
+        list.number(side, mirror, |_| {});
+        let [broken, made] = list.inputs(side);
         let mut counts = HashMap::new();
-        for input in list.made(side, mirror) {
-            *counts.entry(input).or_insert(0) += 1;
+        for (inputs, change) in [(made, 1), (broken, -1)] {
+            for &input in inputs {
+                assert!((input as usize) < NO_INPUT);
+                *counts.entry(input as usize).or_insert(0) += change;
+            }
         }
-        for input in list.broken(side, mirror) {
-            *counts.entry(input).or_insert(0) -= 1;
-        }
-        counts.retain(|&input, count| input != NO_INPUT && *count != 0);
+        counts.retain(|_, count| *count != 0);
         counts
     }
 
@@ -1102,9 +1120,16 @@ mod tests {
                                     threat_input(side, mirror, attacker, from, victim, to)
                                         .unwrap_or(NO_INPUT)
                                 };
-                                let got: Vec<usize> = list.made(side, mirror).collect();
-                                assert_eq!(got, [expected], "{attacker:?} {from} {victim:?} {to}");
-                                inputs += usize::from(expected != NO_INPUT);
+                                let ahead = Cell::new(None);
+                                list.number(side, mirror, |input| ahead.set(Some(input)));
+                                let is_input = expected != NO_INPUT;
+                                let kept = [expected as u32];
+                                assert_eq!(
+                                    (ahead.get(), list.inputs(side)),
+                                    (Some(expected), [&[][..], &kept[..usize::from(is_input)]]),
+                                    "{attacker:?} {from} {victim:?} {to}"
+                                );
+                                inputs += usize::from(is_input);
                             }
                         }
                     }
