@@ -548,7 +548,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|histories| !histories.is_empty())
+                .any(|histories| *histories != Histories::new())
         };
         assert!(learnt(&engine));
         // The next move of the game keeps them; a new game starts afresh.

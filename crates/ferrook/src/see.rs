@@ -287,15 +287,33 @@ mod tests {
         assert!(reached > 0 && reached < asked);
     }
 
+    /// The pieces' values, which a tune may change.
+    const P: Score = 100;
+    fn knight() -> Score {
+        value(PieceKind::Knight)
+    }
+    fn bishop() -> Score {
+        value(PieceKind::Bishop)
+    }
+    fn rook() -> Score {
+        value(PieceKind::Rook)
+    }
+    fn queen() -> Score {
+        value(PieceKind::Queen)
+    }
+
     #[test]
     fn captures_win_what_they_take_when_nothing_recaptures() {
-        assert_eq!(see_of("4k3/8/8/3p4/8/8/8/3QK3 w - - 0 1", "d1d5"), 100);
+        assert_eq!(see_of("4k3/8/8/3p4/8/8/8/3QK3 w - - 0 1", "d1d5"), P);
     }
 
     #[test]
     fn a_recapture_costs_the_capturing_piece() {
         // Qxd5 exd5 loses the queen for a pawn.
-        assert_eq!(see_of("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1", "d1d5"), -800);
+        assert_eq!(
+            see_of("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 1", "d1d5"),
+            P - queen()
+        );
         // exd5 exd5: a pawn for a pawn.
         assert_eq!(see_of("4k3/8/4p3/3p4/4P3/8/8/4K3 w - - 0 1", "e4d5"), 0);
     }
@@ -306,24 +324,30 @@ mod tests {
         // pawn and a rook for two rooks.
         assert_eq!(
             see_of("3r3k/3r4/8/3p4/8/8/3R4/3RK3 w - - 0 1", "d2d5"),
-            -400
+            P - rook()
         );
         // exd5 opens the bishop's diagonal, so cxd5 Bxd5 would cost Black a
         // second pawn: Black does better not to recapture.
-        assert_eq!(see_of("4k3/8/2p5/3n4/4P3/8/6B1/4K3 w - - 0 1", "e4d5"), 300);
+        assert_eq!(
+            see_of("4k3/8/2p5/3n4/4P3/8/6B1/4K3 w - - 0 1", "e4d5"),
+            knight()
+        );
     }
 
     #[test]
     fn a_pinned_piece_recaptures_only_along_its_pin() {
         // The rook pins the knight, which cannot take the bishop back.
         assert_eq!(see_of("4k3/8/4n3/2p5/5B2/8/8/4RK2 w - - 0 1", "f4c7"), 0);
-        assert_eq!(see_of("4k3/8/4n3/2b5/3B4/8/8/4RK2 w - - 0 1", "d4c5"), 300);
+        assert_eq!(
+            see_of("4k3/8/4n3/2b5/3B4/8/8/4RK2 w - - 0 1", "d4c5"),
+            bishop()
+        );
         // Without the rook it can, and with the pinning rook gone too.
         assert_eq!(see_of("4k3/8/4n3/2b5/3B4/8/8/5K2 w - - 0 1", "d4c5"), 0);
         // The bishop is pinned on the diagonal it takes back on.
         assert_eq!(
             see_of("k7/1b6/8/3p4/4N3/5B2/8/3RK3 w - - 0 1", "d1d5"),
-            -400
+            P - rook()
         );
         // A second piece on the line: no pin.
         assert_eq!(see_of("4k3/4p3/4n3/2b5/3B4/8/8/4RK2 w - - 0 1", "d4c5"), 0);
@@ -333,23 +357,35 @@ mod tests {
     fn a_king_recaptures_only_when_the_square_is_safe() {
         // Qxe2+: the king cannot take back, since the rook behind the queen
         // would then attack e2.
-        assert_eq!(see_of("4r1k1/4q3/8/8/8/8/4P3/4K3 b - - 0 1", "e7e2"), 100);
+        assert_eq!(see_of("4r1k1/4q3/8/8/8/8/4P3/4K3 b - - 0 1", "e7e2"), P);
         // Without the rook it can.
-        assert_eq!(see_of("6k1/4q3/8/8/8/8/4P3/4K3 b - - 0 1", "e7e2"), -800);
+        assert_eq!(
+            see_of("6k1/4q3/8/8/8/8/4P3/4K3 b - - 0 1", "e7e2"),
+            P - queen()
+        );
     }
 
     #[test]
     fn en_passant_and_promotions_count() {
-        assert_eq!(see_of("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"), 100);
+        assert_eq!(see_of("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", "e5d6"), P);
         // axb8=Q wins a rook and promotes; the king takes the queen back.
-        assert_eq!(see_of("1rk5/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"), 400);
-        assert_eq!(see_of("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"), 1300);
-        assert_eq!(see_of("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8n"), 200);
+        assert_eq!(
+            see_of("1rk5/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"),
+            rook() - P
+        );
+        assert_eq!(
+            see_of("1r2k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7b8q"),
+            rook() + queen() - P
+        );
+        assert_eq!(
+            see_of("4k3/P7/8/8/8/8/8/4K3 w - - 0 1", "a7a8n"),
+            knight() - P
+        );
     }
 
     #[test]
     fn quiet_moves_lose_what_can_be_taken_for_free() {
-        assert_eq!(see_of("4k3/8/8/2p5/8/8/8/3QK3 w - - 0 1", "d1d4"), -900);
+        assert_eq!(see_of("4k3/8/8/2p5/8/8/8/3QK3 w - - 0 1", "d1d4"), -queen());
         assert_eq!(see_of("4k3/8/8/2p5/8/8/8/3QK3 w - - 0 1", "d1d3"), 0);
         assert_eq!(see_of("4k3/8/8/8/8/8/8/R3K3 w Q - 0 1", "e1c1"), 0);
     }

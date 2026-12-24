@@ -57,8 +57,8 @@
 //! History").
 //!
 //! The histories, quiet, capture, continuation and correction, carry over from one
-//! search to the next in the same game, those of moves losing a quarter of
-//! their weight, and start empty in a new one: see [`Histories`].
+//! search to the next in the same game, those of moves losing a part of their
+//! weight, and start empty in a new one: see [`Histories`].
 //!
 //! A node without a move from the transposition table is searched one ply
 //! shallower (CPW, "Internal Iterative Reductions"). Far from the horizon,
@@ -205,8 +205,9 @@ pub struct Search<'a> {
 /// What searches learn about moves and static evaluations, kept from one
 /// search to the next in the same game. Each search takes over the scores
 /// the last one left, as the transposition table's entries are, those of
-/// moves at three quarters (see [`Histories::age`]); a new game starts from
-/// empty histories.
+/// moves with a part taken off (see [`Histories::age`]); a new game starts
+/// from fresh histories.
+#[cfg_attr(test, derive(PartialEq))]
 pub struct Histories {
     /// How well each quiet move, by side to move, whether the opponent
     /// attacks its from and its to square, and those squares, has done: see
@@ -235,7 +236,7 @@ pub struct Histories {
 }
 
 impl Histories {
-    /// Empty histories, for a new game.
+    /// Fresh histories, for a new game.
     pub fn new() -> Histories {
         Histories {
             quiet: vec![tune::quiet_start() as i16; 2 * 4 * 64 * 64].into_boxed_slice(),
@@ -249,7 +250,7 @@ impl Histories {
         }
     }
 
-    /// Takes a quarter off the scores of moves before the next search, whose
+    /// Takes a part off the scores of moves before the next search, whose
     /// own results then count for more than the last one's (the second
     /// clean-room report of M7 found such ageing in Caissa and Stormphrax).
     /// What is learnt about evaluations stays.
@@ -265,29 +266,6 @@ impl Histories {
 impl Default for Histories {
     fn default() -> Histories {
         Histories::new()
-    }
-}
-
-#[cfg(test)]
-impl Histories {
-    /// Whether nothing has been learnt yet.
-    pub fn is_empty(&self) -> bool {
-        self.quiet.iter().all(|&score| score == 0)
-            && self.continuation.iter().all(|&score| score == 0)
-            && self.capture.iter().all(|&score| score == 0)
-            && self.correction.iter().flatten().all(|&score| score == 0)
-            && self
-                .nonpawn_correction
-                .iter()
-                .flatten()
-                .flatten()
-                .all(|&score| score == 0)
-            && self
-                .minor_correction
-                .iter()
-                .flatten()
-                .all(|&score| score == 0)
-            && self.move_correction.iter().all(|&score| score == 0)
     }
 }
 
@@ -829,19 +807,18 @@ impl<'a> Search<'a> {
         // Reverse futility pruning: near the horizon, an evaluation that
         // beats beta by more than a margin growing with the depth is taken
         // to hold, and the node fails high without a search. The margin is
-        // one ply smaller for a side that is improving, and again where the
-        // opponent's last move made its own evaluation worse, as in Stockfish.
-        // The score returned lies halfway to beta, as the evaluation may not
-        // hold in full.
+        // smaller for a side that is improving, as in Stockfish.
+        // The score returned lies between beta and the evaluation, which may
+        // not hold in full.
         if let Some(eval) = node_eval
             && excluded.is_none()
             && depth <= RFP_MAX_DEPTH
             && beta.abs() < MATE_BOUND
         {
             let margin = tune::rfp_margin() * depth + tune::rfp_quadratic() * depth * depth / 8
-                - tune::rfp_improving() * i32::from(improving)
-                - tune::rfp_worsening() * i32::from(worsening);
-            if eval - margin >= beta {
+                - tune::rfp_improving() * i32::from(improving);
+            // Below zero, a node could fail high with less than beta.
+            if eval - margin.max(0) >= beta {
                 return beta + (eval - beta) * tune::rfp_blend() / 64;
             }
         }
@@ -992,7 +969,7 @@ impl<'a> Search<'a> {
 
         // Singular extension: when the table's move scored at least so much
         // from nearly this depth, the node is searched again without it, at
-        // half the depth, on a null window a margin below that score. If
+        // a share of the depth, on a null window a margin below that score. If
         // every other move fails low there, the table's move is singular and
         // is searched one ply deeper (CPW, "Singular Extensions"), or two off
         // the principal variation if the others fall short by a further
@@ -1045,8 +1022,8 @@ impl<'a> Search<'a> {
         }
 
         // The squares the opponent attacks: moving away from one, or onto
-        // one, a quiet move is a different move for its history. Found when
-        // the first quiet move needs them.
+        // one, a move is a different one for its history. Found when the first
+        // history needs them.
         let attacked = OnceCell::new();
         let attacked = || attacked.get_or_init(|| position.attacked(!position.side_to_move()));
         let mut picker = Picker::new(generated.as_ref(), table_move_here);
@@ -1058,8 +1035,6 @@ impl<'a> Search<'a> {
         let mut raises = 0;
         let deep_hit = hit.is_some_and(|hit| i32::from(hit.depth) >= depth);
         let table_capture = table_move.is_some_and(|mv| mv.is_capture());
-        let after_capture =
-            ply > 0 && self.played[ply - 1].is_some() && self.quiet_played[ply - 1].is_none();
         // How many moves the order has before the next one.
         let mut next = 0;
         while let Some((mv, order)) = picker.pick(position, &self.histories.capture, || {
@@ -1077,13 +1052,12 @@ impl<'a> Search<'a> {
             // check it gives takes off: less on the principal variation, and
             // there less still the more of the root's window is left; less in
             // check, where every move answers the same threat; more when the
-            // side to move is not improving and at an expected cut node; less
-            // the more the evaluation has had to be corrected, as it says
-            // less there; more the further it lies below alpha (see
-            // [`reduction_by_eval`]); less or more as a move's history is
-            // good or bad, a quiet one's being its ordering score; and less
-            // for a capture that does not lose material. Rounded only once
-            // summed, small parts of it count together.
+            // side to move is not improving and at an expected cut node; more
+            // the further it lies below alpha (see [`reduction_by_eval`]);
+            // less or more as a move's history is good or bad, a quiet one's
+            // being its ordering score; and less for a capture that does not
+            // lose material. Rounded only once summed, small parts of it count
+            // together.
             let on_pv = if pv_node {
                 tune::lmr_pv() + tune::lmr_window() * (beta - alpha) / self.root_width
             } else {
@@ -1093,16 +1067,12 @@ impl<'a> Search<'a> {
                 + tune::lmr_not_improving() * i32::from(!improving)
                 + tune::lmr_cut_node() * i32::from(cut_node)
                 - tune::lmr_in_check() * i32::from(in_check)
-                - tune::lmr_correction() * correction.abs()
                 + tune::lmr_worsening() * i32::from(worsening)
-                + tune::lmr_root() * i32::from(root)
                 + tune::lmr_hit_depth() * i32::from(deep_hit)
-                + tune::lmr_last_capture() * i32::from(after_capture)
                 + tune::lmr_table_capture() * i32::from(table_capture && is_quiet(mv))
                 + tune::lmr_no_move() * i32::from(cut_node && table_move.is_none())
                 + tune::lmr_raise() * raises
                 + tune::lmr_cutoffs() * i32::from(self.cutoffs[ply + 1] > MANY_CUTOFFS)
-                - tune::lmr_was_pv() * i32::from(was_pv && !pv_node)
                 - tune::lmr_passed() * i32::from(is_quiet(mv) && passes(position, mv))
                 - tune::lmr_escape()
                     * if is_quiet(mv) {
@@ -1111,9 +1081,7 @@ impl<'a> Search<'a> {
                         0
                     }
                 - tune::lmr_improvement() * gain.clamp(-256, 256) / 16
-                + eval_here.map_or(0, |eval| {
-                    reduction_by_eval(alpha - eval, pv_node, is_quiet(mv))
-                })
+                + static_eval.map_or(0, |eval| reduction_by_eval(alpha - eval))
                 - if is_quiet(mv) {
                     order * 1024 / tune::lmr_history_divisor()
                 } else {
@@ -1202,7 +1170,7 @@ impl<'a> Search<'a> {
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
                 // Late-move reductions: less for a move that gives check, and
-                // half as much for a capture as for a quiet move.
+                // for a capture only a share of what a quiet move would get.
                 let reduction = if depth >= LMR_MIN_DEPTH && i >= LMR_MIN_INDEX {
                     let reduction =
                         reduction - tune::lmr_gives_check() * i32::from(child.in_check());
@@ -1993,23 +1961,11 @@ fn late_move_reduction(depth: i32, index: usize) -> i32 {
     tune::lmr_base() + ((depth * number * 100 / tune::lmr_divisor()) >> 10)
 }
 
-/// How much more a late move is reduced, in 1/1024 ply, where the static
-/// evaluation lies `gap` centipawns below alpha: off the principal variation,
-/// the more the wider the gap, up to ten pawns, as no move is then likely to
-/// close it; and for a quiet move, more for a gap and less for a lead of up to
-/// about a pawn, as near alpha the evaluation says most about the outcome.
-fn reduction_by_eval(gap: Score, pv_node: bool, quiet: bool) -> Score {
-    let far = if pv_node {
-        0
-    } else {
-        tune::lmr_far() * gap.clamp(0, 1024) / 1024
-    };
-    let near = if quiet {
-        tune::lmr_near() * gap.clamp(-128, 128) / 128
-    } else {
-        0
-    };
-    far + near
+/// How much more a late move is reduced off the principal variation, in 1/1024
+/// ply, where the static evaluation lies `gap` centipawns below alpha: the more
+/// the wider the gap, up to ten pawns, as no move is then likely to close it.
+fn reduction_by_eval(gap: Score) -> Score {
+    tune::lmr_far() * gap.clamp(0, 1024) / 1024
 }
 
 /// The greatest depth at which history pruning applies, for the depth a move
@@ -2043,8 +1999,8 @@ fn see_pruning_margin(depth: i32, quiet: bool) -> Score {
 const LMP_MAX_DEPTH: i32 = 6;
 
 /// How many quiet moves are searched at `depth` before late-move pruning
-/// skips the rest: a few plus so many times the square of the depth, or
-/// about half as many when the side to move is not `improving`.
+/// skips the rest: a few plus so many times the square of the depth, or a
+/// share of that when the side to move is not `improving`.
 fn late_move_count(depth: i32, improving: bool) -> usize {
     let count = tune::lmp_base() + depth * depth * tune::lmp_per_depth() / 16;
     let share = if improving {
@@ -2145,8 +2101,8 @@ const SE_MAX_DOUBLES: i32 = 6;
 const IIR_MIN_DEPTH: i32 = 4;
 
 /// How much shallower the search after a null move is than a normal one:
-/// four plies, and one more for every three of depth (CPW, "Null Move
-/// Pruning", on adaptive reductions).
+/// a few plies, and more with the depth (CPW, "Null Move Pruning", on
+/// adaptive reductions).
 fn null_move_reduction(depth: i32) -> i32 {
     (tune::null_move_base() + tune::null_move_per_depth() * depth) >> 10
 }
@@ -2286,8 +2242,10 @@ fn capture_bonus(depth: i32) -> Score {
 
 /// Adds `bonus` (or a malus, if negative) to a history score, scaled down
 /// as the score nears [`HISTORY_MAX`] in the same direction, so that scores
-/// stay within it and recent results keep their weight.
+/// stay within it and recent results keep their weight. A larger bonus than
+/// that, which a tune can try, counts as much.
 fn update_history(entry: &mut i16, bonus: Score) {
+    let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
     let score = Score::from(*entry);
     *entry = (score + bonus - score * bonus.abs() / HISTORY_MAX) as i16;
 }
@@ -2561,6 +2519,56 @@ mod tests {
         .run(&position)
     }
 
+    /// Searches the position after a move to `depth`, as a node expected to
+    /// fail high at ply 1, in the window from `alpha` to `beta`: what it
+    /// returns does not hang on the network, as a whole search's result may.
+    /// The table can know a lower bound for it: a move, its score and depth.
+    fn search_node(
+        (fen, mv): (&str, &str),
+        depth: i32,
+        (alpha, beta): (Score, Score),
+        known: Option<(&str, Score, u8)>,
+    ) -> Score {
+        let named = |position: &Position, name: &str| {
+            let moves = position.legal_moves();
+            moves.iter().copied().find(|mv| mv.to_string() == name)
+        };
+        let root = Position::from_fen(fen).unwrap();
+        let mv = named(&root, mv).unwrap();
+        let mut position = root.clone();
+        position.play(mv);
+        let table = TranspositionTable::new(1);
+        if let Some((best, score, depth)) = known {
+            let found = Hit {
+                best_move: Some(named(&position, best).unwrap()),
+                score,
+                depth,
+                bound: Bound::Lower,
+                eval: None,
+                was_pv: false,
+            };
+            table.store(position.key(), 1, found);
+        }
+        let mut histories = Histories::new();
+        let stop = AtomicBool::new(false);
+        let limits = Limits::default();
+        let start = Instant::now();
+        let mut search = Search::new(
+            &table,
+            &mut histories,
+            &stop,
+            &limits,
+            &root,
+            &[],
+            start,
+            false,
+        );
+        search.root_depth = depth;
+        search.record_change(1, Change::of(&root, mv));
+        search.keys.push(position.key());
+        search.negamax(&position, depth, 1, alpha, beta, true)
+    }
+
     #[test]
     fn threat_sums_stay_right_through_a_search() {
         // Searches with a network that has threat inputs: in tests, every
@@ -2672,10 +2680,29 @@ mod tests {
             ("8/6k1/3R4/8/6K1/8/8/8 w - - 0 1", 14),
             ("8/8/8/6R1/8/k2K4/3p4/8 w - - 0 1", 11),
             ("8/8/8/6R1/8/k2K4/3p4/8 w - - 0 1", 14),
+            ("8/8/8/6R1/8/k2K4/3p4/8 w - - 0 1", 17),
+            ("8/8/8/3k4/8/8/4K3/Q7 w - - 0 1", 19),
         ] {
             let score = search(fen, depth).score;
             assert!(!(20_000..MATE_BOUND).contains(&score), "{fen}: {score}");
         }
+    }
+
+    #[test]
+    fn multi_cut_ends_a_node_with_the_score_it_found() {
+        // Either rook mates. The table knows one of the moves, with a score
+        // above every evaluation but short of a mate's; the search without it
+        // finds the other move's mate, and that is the node's score. Lowered
+        // to the largest score below every mate's, it would be no fail-high.
+        let known = ("a1a8", MATE_BOUND - 1, 9);
+        let mate = MATE - 2;
+        let score = search_node(
+            ("6k1/8/6K1/8/8/8/8/RR6 b - - 0 1", "g8h8"),
+            10,
+            (mate - 1, mate),
+            Some(known),
+        );
+        assert_eq!(score, mate);
     }
 
     #[test]
@@ -2691,9 +2718,9 @@ mod tests {
 
     #[test]
     fn sees_being_mated() {
-        // Black's only move, Kb8, allows Rh8 mate. Up to depth 5, late-move
+        // Black's only move, Kb8, allows Rh8 mate. Near the horizon, late-move
         // pruning skips that quiet move among White's others.
-        let outcome = search("k7/8/1K6/8/8/8/8/7R b - - 0 1", 6);
+        let outcome = search("k7/8/1K6/8/8/8/8/7R b - - 0 1", 10);
         assert_eq!(outcome.score, -(MATE - 2));
         assert_eq!(uci_score(outcome.score), "mate -1");
     }
@@ -2995,24 +3022,25 @@ mod tests {
         }
         assert_eq!(corrected_eval(&mut search, &start), raw + 50);
         // Knights moved out, with the same pawns, share what the pawn table
-        // learnt, a quarter of it; the other side to move has its own.
+        // learnt, its part of the weights; the other side to move has its own.
         let knights_out =
             Position::from_fen("r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
                 .unwrap();
-        assert_eq!(search.correction(&knights_out, 0), 12);
+        let weights =
+            tune::correction_pawns() + 2 * tune::correction_pieces() + tune::correction_minor();
+        let shared = 50 * tune::correction_pawns() / weights;
+        assert!((search.correction(&knights_out, 0) - shared).abs() <= 1);
         let black =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
         assert_eq!(search.correction(&black, 0), 0);
-        // Each table's entry stops at 128 centipawns.
+        // Each table's entry stops at a limit.
         for _ in 0..200 {
             let eval = corrected_eval(&mut search, &start);
             search.update_correction(&start, 0, raw + 1_000 - eval, 15);
         }
-        let weights =
-            tune::correction_pawns() + 2 * tune::correction_pieces() + tune::correction_minor();
         assert_eq!(
             corrected_eval(&mut search, &start),
-            raw + 128 * weights / 64
+            raw + tune::correction_limit() * weights / 64
         );
     }
 

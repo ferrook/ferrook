@@ -45,250 +45,234 @@ macro_rules! tunables {
 tunables! {
     /// By how many plies a new result may be shallower than the table's for
     /// the same position and still replace it.
-    table_keep = "TableKeep": 3 in 0..=16;
+    table_keep = "TableKeep": 5 in 0..=16;
     /// Half the width of the first aspiration window, in centipawns.
-    aspiration_window = "AspirationWindow": 13 in 5..=80;
+    aspiration_window = "AspirationWindow": 17 in 5..=80;
     /// How much wider it is for larger scores: this times the score's square,
     /// in 1/2^20 centipawns.
-    aspiration_width = "AspirationWidth": 64 in 0..=512;
+    aspiration_width = "AspirationWidth": 45 in 0..=512;
     /// How much each failure widens the next step of the window, in 1/64.
-    aspiration_growth = "AspirationGrowth": 32 in 4..=128;
+    aspiration_growth = "AspirationGrowth": 24 in 4..=128;
     /// Reverse futility pruning's margin per ply of depth, in centipawns.
-    rfp_margin = "RfpMargin": 92 in 20..=200;
+    rfp_margin = "RfpMargin": 86 in 20..=200;
     /// How much smaller reverse futility pruning's margin is for a side that is
     /// improving, in centipawns.
-    rfp_improving = "RfpImproving": 92 in 0..=400;
-    /// How much smaller it is where the opponent's evaluation has got worse.
-    rfp_worsening = "RfpWorsening": 92 in 0..=400;
-    /// How much larger it is where a lesser piece attacks one of the side's.
+    rfp_improving = "RfpImproving": 58 in 0..=400;
     /// How much it grows with the square of the depth, in 1/8 centipawn.
-    rfp_quadratic = "RfpQuadratic": 0 in -64..=64;
+    rfp_quadratic = "RfpQuadratic": 14 in -64..=64;
     /// How far reverse futility pruning's score lies from beta towards the
     /// evaluation, in 1/64.
-    rfp_blend = "RfpBlend": 32 in 0..=64;
+    rfp_blend = "RfpBlend": 27 in 0..=64;
     /// How much of a fail-high score's part above beta is taken off at depth 1,
     /// less at greater ones, in 1/64 of the score's own weight.
-    temper_main = "TemperMain": 64 in 0..=256;
+    temper_main = "TemperMain": 93 in 0..=256;
     /// How far the evaluation lies above beta for each ply that ProbCut's
     /// search is shallower, in centipawns.
-    probcut_surplus = "ProbcutSurplus": 300 in 50..=1500;
+    probcut_surplus = "ProbcutSurplus": 211 in 50..=1500;
     /// How much shallower the search after a null move is, in 1/1024 ply.
-    null_move_base = "NullMoveBase": 4096 in 1024..=8192;
+    null_move_base = "NullMoveBase": 4657 in 1024..=8192;
     /// The same per ply of depth.
-    null_move_per_depth = "NullMovePerDepth": 342 in 64..=768;
+    null_move_per_depth = "NullMovePerDepth": 307 in 64..=768;
     /// How far below beta the evaluation may lie for a null move, in
     /// centipawns.
-    null_move_margin = "NullMoveMargin": 0 in -200..=200;
+    null_move_margin = "NullMoveMargin": -32 in -200..=200;
     /// How little the search after a null move may fall short of beta for the
     /// node to be searched one ply shallower, in centipawns.
-    null_move_near_miss = "NullMoveNearMiss": 40 in 0..=200;
+    null_move_near_miss = "NullMoveNearMiss": 67 in 0..=200;
     /// Razoring's margin per ply of depth, in centipawns.
-    razor_margin = "RazorMargin": 193 in 50..=600;
+    razor_margin = "RazorMargin": 195 in 50..=600;
     /// The constant term of the late-move reduction, in 1/1024 ply.
-    lmr_base = "LmrBase": 576 in 0..=1536;
+    lmr_base = "LmrBase": 796 in 0..=1536;
     /// The late-move reduction is ln(depth) * ln(move number) divided by
     /// this, in hundredths.
-    lmr_divisor = "LmrDivisor": 188 in 100..=600;
+    lmr_divisor = "LmrDivisor": 208 in 100..=600;
     /// A late quiet move is reduced one ply less for each this much of its
     /// ordering score.
-    lmr_history_divisor = "LmrHistoryDivisor": 5345 in 2048..=32768;
+    lmr_history_divisor = "LmrHistoryDivisor": 9256 in 2048..=32768;
     /// How much less a late move is reduced on the principal variation, in
     /// 1/1024 ply.
-    lmr_pv = "LmrPv": 1024 in 0..=3072;
+    lmr_pv = "LmrPv": 1453 in 0..=3072;
     /// The same there again, in proportion to the part of the root's window
     /// that is left.
-    lmr_window = "LmrWindow": 1024 in 0..=3072;
+    lmr_window = "LmrWindow": 1809 in 0..=3072;
     /// The same for a move that gives check.
-    lmr_gives_check = "LmrGivesCheck": 1024 in 0..=3072;
+    lmr_gives_check = "LmrGivesCheck": 1893 in 0..=3072;
     /// The same for one that answers a check.
-    lmr_in_check = "LmrInCheck": 1024 in 0..=3072;
+    lmr_in_check = "LmrInCheck": 911 in 0..=3072;
     /// The same for a capture that does not lose material.
-    lmr_good_capture = "LmrGoodCapture": 1024 in 0..=3072;
+    lmr_good_capture = "LmrGoodCapture": 729 in 0..=3072;
     /// The history score that changes a late capture's reduction by one ply.
-    lmr_capture_divisor = "LmrCaptureDivisor": 5345 in 1024..=32768;
+    lmr_capture_divisor = "LmrCaptureDivisor": 4399 in 1024..=32768;
     /// How much more a late move is reduced when the side to move is not
     /// improving, in 1/1024 ply.
-    lmr_not_improving = "LmrNotImproving": 1024 in 0..=3072;
+    lmr_not_improving = "LmrNotImproving": 373 in 0..=3072;
     /// How much more a late move is reduced at an expected cut node, in
     /// 1/1024 ply.
-    lmr_cut_node = "LmrCutNode": 1024 in 0..=3072;
-    /// How much less a late move is reduced per centipawn of the evaluation's
-    /// correction, in 1/1024 ply.
-    lmr_correction = "LmrCorrection": 16 in 0..=64;
+    lmr_cut_node = "LmrCutNode": 939 in 0..=3072;
     /// How much more a late move is reduced off the principal variation where
     /// the static evaluation lies ten pawns below alpha, in 1/1024 ply.
-    lmr_far = "LmrFar": 1024 in 0..=3072;
-    /// How much more a late quiet move is reduced where it lies about a pawn
-    /// below alpha, and how much less where it lies as far above.
-    lmr_near = "LmrNear": 512 in 0..=3072;
+    lmr_far = "LmrFar": 1295 in 0..=3072;
     /// How much less a late capture is reduced than a quiet move would be: the
     /// share left, in 1/64.
-    lmr_capture_share = "LmrCaptureShare": 32 in 0..=64;
+    lmr_capture_share = "LmrCaptureShare": 28 in 0..=64;
     /// How much more a late move is reduced where the opponent's last move left
     /// it worse off, in 1/1024 ply, as are the next.
-    lmr_worsening = "LmrWorsening": 0 in -2048..=2048;
-    /// The same at the root.
-    lmr_root = "LmrRoot": 0 in -2048..=2048;
+    lmr_worsening = "LmrWorsening": 273 in -2048..=2048;
     /// The same where the table's result is as deep as the search.
-    lmr_hit_depth = "LmrHitDepth": 0 in -2048..=2048;
-    /// The same after a capture.
-    lmr_last_capture = "LmrLastCapture": 0 in -2048..=2048;
+    lmr_hit_depth = "LmrHitDepth": 157 in -2048..=2048;
     /// The same of a quiet move where the table's move is a capture.
-    lmr_table_capture = "LmrTableCapture": 0 in -2048..=3072;
+    lmr_table_capture = "LmrTableCapture": 421 in -2048..=3072;
     /// The same at an expected cut node without a move from the table.
-    lmr_no_move = "LmrNoMove": 0 in -2048..=3072;
+    lmr_no_move = "LmrNoMove": 626 in -2048..=3072;
     /// The same for each time that alpha has risen at the node.
-    lmr_raise = "LmrRaise": 0 in -2048..=3072;
+    lmr_raise = "LmrRaise": 546 in -2048..=3072;
     /// The same where the nodes one ply on keep failing high.
-    lmr_cutoffs = "LmrCutoffs": 0 in -2048..=3072;
-    /// How much less a late move is reduced where the position was once on the
-    /// principal variation, but is not now.
-    lmr_was_pv = "LmrWasPv": 0 in -2048..=3072;
+    lmr_cutoffs = "LmrCutoffs": 357 in -2048..=3072;
     /// How much less a pawn's move to the sixth or seventh rank is reduced.
-    lmr_passed = "LmrPassed": 0 in -2048..=2048;
+    lmr_passed = "LmrPassed": 783 in -2048..=2048;
     /// How much less a move is reduced that takes a piece off a lesser one's
     /// squares, and how much more one that puts it there.
-    lmr_escape = "LmrEscape": 0 in -2048..=2048;
+    lmr_escape = "LmrEscape": 644 in -2048..=2048;
     /// How much less a late move is reduced per 16 centipawns that the
     /// evaluation gained since the side's last move.
-    lmr_improvement = "LmrImprovement": 0 in -256..=256;
+    lmr_improvement = "LmrImprovement": 49 in -256..=256;
     /// A late move that beats the best score by less than this is searched
     /// again one ply shallower, in centipawns.
-    lmr_shallower_margin = "LmrShallowerMargin": 8 in 0..=40;
+    lmr_shallower_margin = "LmrShallowerMargin": 25 in 0..=40;
     /// The weight of threats by lesser pieces in a quiet move's ordering
     /// score, in 1/64.
-    threat_order_weight = "ThreatOrderWeight": 64 in 0..=256;
+    threat_order_weight = "ThreatOrderWeight": 59 in 0..=256;
     /// What a knight or bishop gains in the ordering by leaving a square that a
     /// lesser piece attacks.
-    escape_minor = "EscapeMinor": 6000 in 0..=24000;
+    escape_minor = "EscapeMinor": 1596 in 0..=24000;
     /// The same of a rook.
-    escape_rook = "EscapeRook": 9000 in 0..=36000;
+    escape_rook = "EscapeRook": 8015 in 0..=36000;
     /// The same of a queen.
-    escape_queen = "EscapeQueen": 14000 in 0..=48000;
+    escape_queen = "EscapeQueen": 9706 in 0..=48000;
     /// History pruning skips a quiet move whose ordering score lies this far
     /// below zero per ply of depth.
-    history_pruning_margin = "HistoryPruningMargin": 3500 in 500..=16384;
+    history_pruning_margin = "HistoryPruningMargin": 3097 in 500..=16384;
     /// How much further below zero that bound lies at every depth.
-    history_pruning_base = "HistoryPruningBase": 0 in -8192..=8192;
+    history_pruning_base = "HistoryPruningBase": 2763 in -8192..=8192;
     /// Futility pruning's margin at depth 0, in centipawns.
-    futility_base = "FutilityBase": 88 in 0..=300;
+    futility_base = "FutilityBase": 123 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.
-    futility_per_depth = "FutilityPerDepth": 70 in 20..=200;
+    futility_per_depth = "FutilityPerDepth": 96 in 20..=200;
     /// Late-move pruning keeps this many quiet moves,
-    lmp_base = "LmpBase": 5 in 0..=12;
+    lmp_base = "LmpBase": 6 in 0..=12;
     /// plus this many sixteenths of the square of the depth,
-    lmp_per_depth = "LmpPerDepth": 16 in 4..=64;
+    lmp_per_depth = "LmpPerDepth": 8 in 4..=64;
     /// and so much of both, in 1/64, when the side to move is not improving.
-    lmp_not_improving = "LmpNotImproving": 32 in 8..=64;
+    lmp_not_improving = "LmpNotImproving": 41 in 8..=64;
     /// A quiet move may lose this many centipawns per ply of depth by static
     /// exchange evaluation before SEE pruning skips it.
-    see_quiet_margin = "SeeQuietMargin": 76 in 10..=200;
+    see_quiet_margin = "SeeQuietMargin": 48 in 10..=200;
     /// A capture may lose this many centipawns per ply of depth squared by
     /// static exchange evaluation before SEE pruning skips it.
-    see_capture_margin = "SeeCaptureMargin": 22 in 5..=100;
+    see_capture_margin = "SeeCaptureMargin": 37 in 5..=100;
     /// The value of a knight in an exchange, where a pawn's is 100.
-    see_knight = "SeeKnight": 300 in 150..=600;
+    see_knight = "SeeKnight": 294 in 150..=600;
     /// The same of a bishop.
-    see_bishop = "SeeBishop": 300 in 150..=600;
+    see_bishop = "SeeBishop": 340 in 150..=600;
     /// The same of a rook.
-    see_rook = "SeeRook": 500 in 250..=1000;
+    see_rook = "SeeRook": 589 in 250..=1000;
     /// The same of a queen.
-    see_queen = "SeeQueen": 900 in 400..=2000;
+    see_queen = "SeeQueen": 1237 in 400..=2000;
     /// The history bonus of a cutoff per ply of depth.
-    history_bonus_per_ply = "HistoryBonusPerPly": 165 in 16..=640;
+    history_bonus_per_ply = "HistoryBonusPerPly": 184 in 16..=640;
     /// The largest history bonus of a cutoff.
-    history_bonus_max = "HistoryBonusMax": 1324 in 200..=4000;
+    history_bonus_max = "HistoryBonusMax": 1349 in 200..=4000;
     /// What is taken off the bonus at every depth.
-    history_bonus_offset = "HistoryBonusOffset": 0 in -500..=1000;
+    history_bonus_offset = "HistoryBonusOffset": -42 in -500..=1000;
     /// What a quiet move tried before a cutoff loses in its history per ply of
     /// depth.
-    history_malus_per_ply = "HistoryMalusPerPly": 165 in 16..=640;
+    history_malus_per_ply = "HistoryMalusPerPly": 332 in 16..=640;
     /// The most it loses.
-    history_malus_max = "HistoryMalusMax": 1324 in 200..=4000;
+    history_malus_max = "HistoryMalusMax": 959 in 200..=4000;
     /// What is taken off the malus at every depth.
-    history_malus_offset = "HistoryMalusOffset": 0 in -500..=1000;
+    history_malus_offset = "HistoryMalusOffset": -53 in -500..=1000;
     /// The size of the changes to the continuation histories against those to
     /// the quiet history, in 1/64.
-    continuation_bonus = "ContinuationBonus": 64 in 0..=256;
+    continuation_bonus = "ContinuationBonus": 79 in 0..=256;
     /// What a quiet move's history starts from in a new game.
-    quiet_start = "QuietStart": 0 in -4096..=4096;
+    quiet_start = "QuietStart": -852 in -4096..=4096;
     /// The same of its continuation histories.
-    continuation_start = "ContinuationStart": 0 in -4096..=4096;
+    continuation_start = "ContinuationStart": -114 in -4096..=4096;
     /// How much of the moves' histories is kept from one search to the next, in
     /// 1/64.
-    history_keep = "HistoryKeep": 48 in 0..=64;
+    history_keep = "HistoryKeep": 57 in 0..=64;
     /// What a capture gains by a cutoff, or loses by one after it, per ply of
     /// depth.
     capture_bonus_per_ply = "CaptureBonusPerPly": 165 in 16..=640;
     /// The most it gains or loses.
     capture_bonus_max = "CaptureBonusMax": 1324 in 200..=4000;
     /// The weight of a capture's history in its ordering score, in 1/1024.
-    capture_history_weight = "CaptureHistoryWeight": 128 in 0..=1024;
+    capture_history_weight = "CaptureHistoryWeight": 195 in 0..=1024;
     /// The weight in a quiet move's ordering score, in 1/64, of its history,
-    order_quiet = "OrderQuiet": 64 in 0..=256;
+    order_quiet = "OrderQuiet": 62 in 0..=256;
     /// of its continuation history after the opponent's last move,
-    order_last = "OrderLast": 64 in 0..=256;
+    order_last = "OrderLast": 57 in 0..=256;
     /// and of the one after the side to move's own last move.
-    order_second = "OrderSecond": 64 in 0..=256;
+    order_second = "OrderSecond": 52 in 0..=256;
     /// The bonus of the move that led to a node that failed low, in 1/64 of a
     /// cutoff's.
-    prior_bonus = "PriorBonus": 64 in 0..=256;
+    prior_bonus = "PriorBonus": 54 in 0..=256;
     /// The largest weight, in 1/256, with which a search's result moves the
     /// correction history.
-    correction_weight_max = "CorrectionWeightMax": 17 in 2..=64;
+    correction_weight_max = "CorrectionWeightMax": 15 in 2..=64;
     /// Larger errors of the static evaluation than this count as this much for
     /// the correction history, in centipawns: they come from tactics more than
     /// from the arrangement of the pieces.
-    correction_error_limit = "CorrectionErrorLimit": 256 in 32..=1024;
+    correction_error_limit = "CorrectionErrorLimit": 395 in 32..=1024;
     /// The largest correction that each of its tables holds, in centipawns.
-    correction_limit = "CorrectionLimit": 128 in 16..=1024;
+    correction_limit = "CorrectionLimit": 129 in 16..=1024;
     /// The weight of each table of the correction history, in 1/64: pawns.
-    correction_pawns = "CorrectionPawns": 21 in 0..=128;
+    correction_pawns = "CorrectionPawns": 40 in 0..=128;
     /// See `correction_pawns`: each side's pieces.
-    correction_pieces = "CorrectionPieces": 21 in 0..=128;
+    correction_pieces = "CorrectionPieces": 43 in 0..=128;
     /// See `correction_pawns`: both sides' knights and bishops.
-    correction_minor = "CorrectionMinor": 21 in 0..=128;
+    correction_minor = "CorrectionMinor": 35 in 0..=128;
     /// See `correction_pawns`: the last two moves.
-    correction_moves = "CorrectionMoves": 21 in 0..=128;
+    correction_moves = "CorrectionMoves": 29 in 0..=128;
     /// How far below the table's score, per ply of depth, the singular
     /// extension's window lies, in 1/16 centipawn.
-    se_margin = "SeMargin": 16 in 0..=160;
+    se_margin = "SeMargin": 20 in 0..=160;
     /// How far below the singular extension's window every other move must
     /// fail for the table's move to be searched two plies deeper, in
     /// centipawns.
-    se_double_margin = "SeDoubleMargin": 20 in 0..=100;
+    se_double_margin = "SeDoubleMargin": 18 in 0..=100;
     /// The depth of the singular extension's search, in 1/64 of the node's.
     /// Below 13 it is none at the least depth of such a node, and the
     /// quiescence search does not leave the table's move out.
-    se_depth = "SeDepth": 32 in 13..=52;
+    se_depth = "SeDepth": 29 in 13..=52;
     /// How far above beta ProbCut's raised beta lies, in centipawns.
-    probcut_margin = "ProbcutMargin": 206 in 50..=500;
+    probcut_margin = "ProbcutMargin": 197 in 50..=500;
     /// How many moves the clock is planned to last, if the GUI does not say.
-    time_horizon = "TimeHorizon": 24 in 12..=60;
+    time_horizon = "TimeHorizon": 26 in 12..=60;
     /// The hard limit, in hundredths of the soft one.
-    time_hard = "TimeHard": 400 in 150..=800;
+    time_hard = "TimeHard": 776 in 150..=800;
     /// An iteration starts only if it should end within this many hundredths
     /// of the scaled soft limit.
-    time_most = "TimeMost": 300 in 100..=600;
+    time_most = "TimeMost": 456 in 100..=600;
     /// How much of the soft limit a best move that has just changed gets, in
     /// hundredths.
-    time_changed = "TimeChanged": 150 in 80..=300;
+    time_changed = "TimeChanged": 185 in 80..=300;
     /// The same for one kept once.
-    time_kept_once = "TimeKeptOnce": 120 in 60..=250;
+    time_kept_once = "TimeKeptOnce": 144 in 60..=250;
     /// The same for one kept twice.
-    time_kept_twice = "TimeKeptTwice": 100 in 50..=200;
+    time_kept_twice = "TimeKeptTwice": 110 in 50..=200;
     /// The same for one kept three times.
-    time_kept_thrice = "TimeKeptThrice": 85 in 40..=180;
+    time_kept_thrice = "TimeKeptThrice": 117 in 40..=180;
     /// The same for one kept longer.
-    time_settled = "TimeSettled": 70 in 30..=150;
+    time_settled = "TimeSettled": 77 in 30..=150;
     /// How much each centipawn that the score fell adds to the time, in
     /// 1/15,000.
-    time_drop = "TimeDrop": 100 in 0..=400;
+    time_drop = "TimeDrop": 118 in 0..=400;
     /// How strongly the best move's share of the nodes changes the time, in
     /// hundredths.
-    time_effort = "TimeEffort": 150 in 0..=400;
+    time_effort = "TimeEffort": 171 in 0..=400;
     /// The share at which it does not, in hundredths.
-    time_usual_effort = "TimeUsualEffort": 70 in 30..=100;
+    time_usual_effort = "TimeUsualEffort": 62 in 30..=100;
     /// How much a score two pawns away from the root's evaluation adds to the
     /// time against one that agrees with it, in hundredths.
     time_doubt = "TimeDoubt": 25 in 0..=150;
