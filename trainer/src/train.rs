@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! train --id <name> --out <dir>
-//!       (--data <file> | --binpack <file> | --games <folder>)... [--decoders 4]
+//!       (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)...
+//!       [--decoders 4]
 //!       [--scored <file>... [--scored-share <x>]]
 //!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks]
 //!       [--sparsity 0] [--hidden 512]
@@ -25,9 +26,12 @@
 //!
 //! `--buckets kb4` gives the inputs king buckets, as bullet's
 //! `ChessBucketsMirrored` defines them: each side's king square picks one
-//! of four sets of 768 inputs (or of eight with `kb8`, twelve with `kb12`;
-//! see `netfile.rs` for the layouts), and a side whose king stands on files
-//! e–h sees the board mirrored left to right.
+//! of four sets of 768 inputs (or of eight with `kb8`, twelve with `kb12`,
+//! 32 with `kb32`; see `netfile.rs` for the layouts), and a side whose king
+//! stands on files e–h sees the board mirrored left to right. `kb12q` has
+//! the twelve sets of `kb12` twice, the second time for a side whose
+//! opponent has a queen, as the M7 clean-room report on networks found in
+//! Stockfish: what a king's square is worth depends on it.
 //! As in bullet's `examples/progression/3_input_buckets.rs`, a factoriser,
 //! 768 columns shared by every bucket, trains alongside the buckets and is
 //! added into each when the network is saved, so that rare king squares
@@ -113,11 +117,13 @@
 //! Stockfish-format binpacks of games such as the Lc0 data of the fast
 //! lineage (`--binpack`), and from folders of the games that `ferrook
 //! datagen` records (`--games`); `--decoders` threads replay the games of the
-//! last two on the way (see `unpack.rs`). All are mixed in proportion to their positions (see
-//! `mixed.rs`). Files of positions that no game led to, but a search
-//! (`binpack --tree`), go into the same mixture as `--scored`: `result` is
-//! then what their score lets expect, and `--scored-share` sets how much of
-//! the samples they are.
+//! last two on the way (see `unpack.rs`). `--binpack-bt6` takes a binpack
+//! whose scores come from Lc0's network BT6 and puts them on the scale of
+//! those of its network BT4 (`scores.rs`).
+//! All are mixed in proportion to their positions (see `mixed.rs`). Files of
+//! positions that no game led to, but a search (`binpack --tree`), go into
+//! the same mixture as `--scored`: `result` is then what their score lets
+//! expect, and `--scored-share` sets how much of the samples they are.
 //! Checkpoints go to
 //! `<out>/<id>-<superbatch>/`, every ten superbatches, or every
 //! `--save-every`, and at the end. `--resume <checkpoint>`, with the options
@@ -136,6 +142,7 @@ mod games;
 mod mixed;
 mod netfile;
 mod packs;
+mod scores;
 mod symmetry;
 mod threat_inputs;
 mod unpack;
@@ -192,8 +199,8 @@ const QW: i16 = 64;
 /// byte inputs' 127 per 1.0, as the engine computes them.
 const QS: i32 = 127 * QW as i32;
 
-const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
+const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
+                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
                      [--lr-step <n> | --lr-end <x> [--lr-last <n>]] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
@@ -208,6 +215,8 @@ struct Options {
     /// Binpacks (`--binpack`) and folders of records (`--games`) whose games
     /// are decoded on the way, and by how many threads.
     binpacks: Vec<String>,
+    /// Binpacks with the scores of Lc0's network BT6 (`--binpack-bt6`).
+    by_bt6: Vec<String>,
     games: Vec<String>,
     decoders: usize,
     layout: Layout,
@@ -264,6 +273,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         scored: Vec::new(),
         scored_share: None,
         binpacks: Vec::new(),
+        by_bt6: Vec::new(),
         games: Vec::new(),
         decoders: 4,
         layout: Layout::NONE,
@@ -317,6 +327,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--scored" => options.scored.push(value.clone()),
             "--scored-share" => options.scored_share = Some(value.parse().map_err(|_| bad())?),
             "--binpack" => options.binpacks.push(value.clone()),
+            "--binpack-bt6" => options.by_bt6.push(value.clone()),
             "--games" => options.games.push(value.clone()),
             "--decoders" => options.decoders = value.parse().map_err(|_| bad())?,
             "--buckets" => options.layout = Layout::by_name(value).ok_or_else(bad)?,
@@ -405,7 +416,8 @@ fn parse(args: &[String]) -> Result<Options, String> {
     if options.id.is_empty() || options.out.is_empty() {
         return Err("--id and --out are required".into());
     }
-    if options.data.is_empty() && options.binpacks.is_empty() && options.games.is_empty() {
+    let packed = [&options.binpacks, &options.by_bt6, &options.games];
+    if options.data.is_empty() && packed.iter().all(|files| files.is_empty()) {
         return Err("give --data or --binpack files, or --games folders".into());
     }
     if options.decoders == 0 {
@@ -764,12 +776,62 @@ fn evaluate_with_threats(
 fn train(options: &Options) -> Result<(), String> {
     POWER.get_or_init(|| options.power);
     if options.threats && options.layout == Layout::NONE {
-        return Err("--threats needs king buckets (--buckets kb4, kb8 or kb12)".into());
+        return Err(
+            "--threats needs king buckets (--buckets kb4, kb8, kb12, kb12q or kb32)".into(),
+        );
     }
     if options.layout == Layout::NONE {
-        run(options, Chess768)
+        return run(options, Chess768);
+    }
+    let kings = ChessBucketsMirrored::new(options.layout.squares);
+    if options.layout.queens {
+        run(options, ByQueen(kings))
     } else {
-        run(options, ChessBucketsMirrored::new(options.layout.squares))
+        run(options, kings)
+    }
+}
+
+/// King buckets twice over: the first columns for a side whose opponent has
+/// no queen, as many again for one whose opponent has.
+#[derive(Clone, Copy, Debug)]
+struct ByQueen(ChessBucketsMirrored);
+
+impl ByQueen {
+    /// Whether the side to move, and whether the other side, has a queen.
+    fn queens(position: &ChessBoard) -> [bool; 2] {
+        // bulletformat's pieces: the kind in the low three bits, 8 for the
+        // side that is not to move.
+        let has = |queen| position.into_iter().any(|(piece, _)| piece == queen);
+        [has(4), has(12)]
+    }
+}
+
+impl SparseInputType for ByQueen {
+    type RequiredDataType = ChessBoard;
+
+    fn num_inputs(&self) -> usize {
+        2 * self.0.num_inputs()
+    }
+
+    fn max_active(&self) -> usize {
+        self.0.max_active()
+    }
+
+    fn map_features<F: FnMut(usize, usize)>(&self, position: &ChessBoard, mut add: F) {
+        let columns = self.0.num_inputs();
+        let [ours, theirs] = ByQueen::queens(position).map(usize::from);
+        // What counts for a side is the other side's queen.
+        self.0.map_features(position, |stm, ntm| {
+            add(stm + theirs * columns, ntm + ours * columns);
+        });
+    }
+
+    fn shorthand(&self) -> String {
+        format!("{} by queen", self.0.shorthand())
+    }
+
+    fn description(&self) -> String {
+        "King buckets by whether the opponent has a queen".to_string()
     }
 }
 
@@ -918,10 +980,11 @@ where
                 batch_queue_size: 64,
             };
             let (binpacks, folders) = (&options.binpacks, &options.games);
-            let packed = if binpacks.is_empty() && folders.is_empty() {
+            let by_bt6 = &options.by_bt6;
+            let packed = if binpacks.is_empty() && by_bt6.is_empty() && folders.is_empty() {
                 None
             } else {
-                Some(Unpacked::new(binpacks, folders, options.decoders)?)
+                Some(Unpacked::new(binpacks, by_bt6, folders, options.decoders)?)
             };
             if let Some(games) = &packed {
                 println!("about {} positions in games to replay", games.positions());
@@ -1110,7 +1173,37 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{LrScheduler, Rate, merge_shared, parse, superbatch_of};
+    use super::{
+        ByQueen, ChessBoard, ChessBucketsMirrored, Layout, LrScheduler, Rate, SparseInputType,
+        merge_shared, parse, superbatch_of,
+    };
+
+    #[test]
+    fn a_queen_picks_the_other_sides_columns() {
+        // White's queen counts for Black's side, Black's for White's. The
+        // side to move comes first.
+        let kings = ChessBucketsMirrored::new(Layout::KB12Q.squares);
+        let columns = 768 * 12;
+        assert_eq!(kings.num_inputs(), columns);
+        assert_eq!(ByQueen(kings).num_inputs(), 768 * Layout::KB12Q.buckets);
+        for (fen, stm, ntm) in [
+            ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", 0, 0),
+            ("3qk3/8/8/8/8/8/4P3/4K3 w - - 0 1", columns, 0),
+            ("3qk3/8/8/8/8/8/4P3/4K3 b - - 0 1", 0, columns),
+            ("4k3/8/8/8/8/8/4P3/3QK3 w - - 0 1", 0, columns),
+            ("4k3/8/8/8/8/8/4P3/3QK3 b - - 0 1", columns, 0),
+            ("3qk3/8/8/8/8/2Q5/4P3/3QK3 b - - 0 1", columns, columns),
+            ("r3k3/8/8/8/8/8/4P3/R3K3 b - - 0 1", 0, 0),
+        ] {
+            let board: ChessBoard = format!("{fen} | 0 | 0.5").parse().unwrap();
+            let mut plain = Vec::new();
+            kings.map_features(&board, |a, b| plain.push((a + stm, b + ntm)));
+            let mut by_queen = Vec::new();
+            ByQueen(kings).map_features(&board, |a, b| by_queen.push((a, b)));
+            assert_eq!(by_queen, plain, "{fen}");
+            assert!(plain.len() >= 3);
+        }
+    }
 
     #[test]
     fn checkpoints_say_their_superbatch() {

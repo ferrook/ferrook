@@ -24,7 +24,8 @@
 //! | 52–55 | in format 2, the widths of each stack's two dense layers; 0 otherwise |
 //! | 56–57 | the hidden units a side's threat inputs feed, the first of its layer, when fewer than all; 0 otherwise |
 //! | 58 | what each stack's layers read: 1 for [`Stacks::dual`], plus 2 for [`Stacks::skip`]; 0 otherwise |
-//! | 59–63 | reserved, 0 |
+//! | 59 | 1 if every bucket comes twice, first for a side whose opponent has no queen, then for one whose opponent has; 0 otherwise |
+//! | 60–63 | reserved, 0 |
 
 /// The threat and pawn-pair inputs' columns, after the bucketed ones, in a
 /// network that has them (`train --threats`; header byte 41 is
@@ -59,6 +60,9 @@ pub struct Layout {
     pub buckets: usize,
     pub squares: [usize; 32],
     pub mirrored: bool,
+    /// Whether the second half of the buckets is for a side whose opponent
+    /// has a queen. `squares` names the first half's.
+    pub queens: bool,
 }
 
 impl Layout {
@@ -68,6 +72,7 @@ impl Layout {
         buckets: 1,
         squares: [0; 32],
         mirrored: false,
+        queens: false,
     };
 
     /// Four buckets for the king on its own first rank, on the a- and
@@ -88,6 +93,7 @@ impl Layout {
             3, 3, 3, 3,
         ],
         mirrored: true,
+        queens: false,
     };
 
     /// Eight buckets, by how often kings stand where (in Lc0's games of
@@ -108,6 +114,7 @@ impl Layout {
             7, 7, 7, 7,
         ],
         mirrored: true,
+        queens: false,
     };
 
     /// Twelve buckets, in PlentyChess's layout (the M7 clean-room report on
@@ -127,10 +134,47 @@ impl Layout {
             11, 11, 11, 11,
         ],
         mirrored: true,
+        queens: false,
+    };
+
+    /// Thirty-two buckets: every square has its own.
+    #[rustfmt::skip]
+    pub const KB32: Layout = Layout {
+        name: "kb32",
+        buckets: 32,
+        squares: [
+             0,  1,  2,  3,
+             4,  5,  6,  7,
+             8,  9, 10, 11,
+            12, 13, 14, 15,
+            16, 17, 18, 19,
+            20, 21, 22, 23,
+            24, 25, 26, 27,
+            28, 29, 30, 31,
+        ],
+        mirrored: true,
+        queens: false,
+    };
+
+    /// The twelve of [`Layout::KB12`] twice: for a side whose opponent has
+    /// no queen, and for one whose opponent has (as in Stockfish, by the M7
+    /// clean-room report on networks).
+    pub const KB12Q: Layout = Layout {
+        name: "kb12q",
+        buckets: 24,
+        queens: true,
+        ..Layout::KB12
     };
 
     /// Every layout, for the command line.
-    pub const ALL: [Layout; 4] = [Layout::NONE, Layout::KB4, Layout::KB8, Layout::KB12];
+    pub const ALL: [Layout; 6] = [
+        Layout::NONE,
+        Layout::KB4,
+        Layout::KB8,
+        Layout::KB12,
+        Layout::KB32,
+        Layout::KB12Q,
+    ];
 
     pub fn by_name(name: &str) -> Option<Layout> {
         Layout::ALL.into_iter().find(|layout| layout.name == name)
@@ -194,6 +238,7 @@ impl Layout {
             *slot = bucket as u8;
         }
         header[40] = u8::from(self.mirrored);
+        header[59] = u8::from(self.queens);
         header[41] = if threats.is_some() { THREATS_INT8 } else { 0 };
         if let Some(width) = threats
             && width < hidden
@@ -312,8 +357,9 @@ mod tests {
     fn the_layouts_are_consistent() {
         for layout in Layout::ALL {
             let used = layout.squares.iter().max().unwrap() + 1;
-            assert_eq!(used, layout.buckets, "{}", layout.name);
-            for bucket in 0..layout.buckets {
+            let sets = 1 + usize::from(layout.queens);
+            assert_eq!(sets * used, layout.buckets, "{}", layout.name);
+            for bucket in 0..used {
                 assert!(layout.squares.contains(&bucket), "{}", layout.name);
             }
         }

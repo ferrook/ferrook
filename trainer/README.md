@@ -31,7 +31,7 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | Option | What it does |
 |---|---|
 | `--hidden 512` | The units of each side's hidden layer. |
-| `--buckets none` | `kb4` gives the inputs four king buckets, mirrored left to right, as bullet's `ChessBucketsMirrored` defines them, with a factoriser that the buckets share. `kb8` and `kb12` split them further (`src/netfile.rs` holds the layouts). |
+| `--buckets none` | `kb4` gives the inputs four king buckets, mirrored left to right, as bullet's `ChessBucketsMirrored` defines them, with a factoriser that the buckets share. `kb8`, `kb12` and `kb32` split them further (`src/netfile.rs` holds the layouts), and `kb12q` has the twelve of `kb12` twice, the second time for a side whose opponent has a queen, as Stockfish tells such positions apart. |
 | `--outputs 1` | 2, 4 or 8 output layers, chosen by the number of pieces on the board, as bullet's `MaterialCount` does: positions with few pieces then have weights of their own. |
 | `--stacks 16x32` | With `--outputs 8`, a stack of two small layers (16 and 32 neurons) and an output in each output layer's place, on the pairwise products of each side's hidden units, as in bullet's `examples/progression/4_multi_layer.rs`. |
 | `--dual` | The second small layer reads each neuron of the first twice: its value and its square, both clipped. Without it, only the square of the clipped value. |
@@ -47,6 +47,7 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 |---|---|
 | `--data <file>...` | Files that `convert`, `binpack`, `pool` or `interleave` wrote, each shuffled. Several are mixed: every batch holds its share of each, and all end together (`src/mixed.rs`). |
 | `--binpack <file>...` | Stockfish-format binpacks of games, decoded on the way into what `binpack --clamp --augment` makes of them, and mixed with the other files. A position to train on takes about 4 bytes there, and 32 as a record, so many times as many fit a disk (`src/unpack.rs`). |
+| `--binpack-bt6 <file>...` | The same for games that Lc0's network BT6 has scored, such as those of [xushawn/train-binpacks-bt6](https://huggingface.co/datasets/xushawn/train-binpacks-bt6). BT6 and BT4 rank positions almost alike, but on different scales: the scores are put on BT4's, which [xushawn/test80-bt4-relabel](https://huggingface.co/datasets/xushawn/test80-bt4-relabel) and [xushawn/sf-searchtree-bt4](https://huggingface.co/datasets/xushawn/sf-searchtree-bt4) have (`src/scores.rs`). |
 | `--games <folder>...` | Folders of the games that `ferrook datagen` recorded, replayed on the way into what `convert --augment` makes of them, and mixed with the other files. They take 6 bytes a position to train on. |
 | `--decoders 4` | The processor threads that decode them. |
 | `--scored <file>...` | Positions that no game led to (`binpack --tree`), trained on the result that their score lets expect. Needs `--threats`. |

@@ -36,6 +36,7 @@ use sfbinpack::ChunkReader;
 use crate::filter::{DECISIVE, Verdict, verdict};
 use crate::games::{Counts, Keep, replay};
 use crate::packs::{HEADER, payload, random_symmetry, to_chess_board};
+use crate::scores::bt6_as_bt4;
 
 /// The positions that wait in the pools of all threads together, 4 GiB.
 const POOL: usize = 1 << 27;
@@ -50,6 +51,9 @@ const STRETCH: usize = 1 << 20;
 enum Format {
     /// A Stockfish-format binpack.
     Binpack,
+    /// The same with the scores of Lc0's network BT6, which are put on the
+    /// scale of BT4's (`scores.rs`).
+    ScoredByBt6,
     /// Ferrook's records (`ferrook_core::record`).
     Records,
 }
@@ -91,8 +95,11 @@ fn decode(
     }
     let mut reader = ChunkReader::default();
     while reader.has_next(chunk) {
-        let entry = reader.next(chunk);
+        let mut entry = reader.next(chunk);
         if matches!(verdict(&entry), Verdict::Kept | Verdict::Decisive) {
+            if *format == Format::ScoredByBt6 {
+                entry.score = bt6_as_bt4(entry.score);
+            }
             let record = to_chess_board(&entry, random_symmetry(&entry, rng));
             take(record, rng);
         }
@@ -161,7 +168,7 @@ fn index(files: &[(String, Format)], first: u32) -> io::Result<(Vec<Chunk>, f64)
     let mut chunks = Vec::new();
     for (file, (path, format)) in (first..).zip(files) {
         let found = match format {
-            Format::Binpack => packed_chunks(path)?,
+            Format::Binpack | Format::ScoredByBt6 => packed_chunks(path)?,
             Format::Records => stretches(&std::fs::read(path)?, STRETCH),
         };
         let chunk = |(at, size)| Chunk { file, size, at };
@@ -199,15 +206,23 @@ fn records(folder: &str) -> io::Result<Vec<(String, Format)>> {
 }
 
 impl Unpacked {
-    /// The games in `binpacks` and in the folders of records `folders`,
-    /// decoded by `threads` threads.
-    pub fn new(binpacks: &[String], folders: &[String], threads: usize) -> Result<Self, String> {
+    /// The games in `binpacks`, in the binpacks `by_bt6` that Lc0's network BT6
+    /// has scored and in the folders of records `folders`, decoded by `threads`
+    /// threads.
+    pub fn new(
+        binpacks: &[String],
+        by_bt6: &[String],
+        folders: &[String],
+        threads: usize,
+    ) -> Result<Self, String> {
         // The files, and for each binpack and folder which of them it is.
         let mut files: Vec<(String, Format)> = Vec::new();
         let mut sources = Vec::new();
-        for path in binpacks {
-            sources.push((path, files.len()..files.len() + 1));
-            files.push((path.clone(), Format::Binpack));
+        for (paths, format) in [(binpacks, Format::Binpack), (by_bt6, Format::ScoredByBt6)] {
+            for path in paths {
+                sources.push((path, files.len()..files.len() + 1));
+                files.push((path.clone(), format));
+            }
         }
         for path in folders {
             let found = records(path).map_err(|error| format!("{path}: {error}"))?;
@@ -363,7 +378,7 @@ pub mod tests {
 
     /// [`Unpacked`] with small pools.
     pub fn with_pool(files: &[String], threads: usize, pool: usize) -> Unpacked {
-        let games = Unpacked::new(files, &[], threads).unwrap();
+        let games = Unpacked::new(files, &[], &[], threads).unwrap();
         Unpacked { pool, ..games }
     }
 
@@ -408,6 +423,21 @@ pub mod tests {
     }
 
     #[test]
+    fn scores_of_bt6_are_put_on_bt4s_scale() {
+        let (folder, files) = binpacks("unpack-bt6", &[7, 5]);
+        let both = Unpacked::new(&files[..1], &files[1..], &[], 1).unwrap();
+        let both = Unpacked { pool: 0, ..both };
+        let mut seen = scores(&both, 0, 12 * EACH);
+        seen.sort_unstable();
+        let first = 7 * EACH as i16;
+        let turned = (first..12 * EACH as i16).map(bt6_as_bt4);
+        let mut expected: Vec<usize> = (0..first).chain(turned).map(|s| s as usize).collect();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn pools_mix_the_positions_and_lose_none() {
         let (folder, files) = binpacks("unpack-pools", &[7, 5]);
         for threads in [1, 2, 4] {
@@ -434,9 +464,9 @@ pub mod tests {
         let whole = std::fs::read(&files[0]).unwrap();
         for broken in [&whole[..0], &whole[..whole.len() - 1], &whole[1..]] {
             std::fs::write(&files[0], broken).unwrap();
-            assert!(Unpacked::new(&files, &[], 2).is_err());
+            assert!(Unpacked::new(&files, &[], &[], 2).is_err());
         }
-        assert!(Unpacked::new(&["nowhere".to_owned()], &[], 2).is_err());
+        assert!(Unpacked::new(&["nowhere".to_owned()], &[], &[], 2).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -512,7 +542,7 @@ pub mod tests {
         }
         std::fs::write(folder.join("1.txt"), "what datagen logs").unwrap();
         let folders = [folder.to_str().unwrap().to_owned()];
-        let games = Unpacked::new(&[], &folders, 1).unwrap();
+        let games = Unpacked::new(&[], &[], &folders, 1).unwrap();
         let games = Unpacked { pool: 0, ..games };
         let all = score as usize;
         assert_eq!((games.positions(), games.chunks.len()), (all, 3));
@@ -526,11 +556,11 @@ pub mod tests {
             sorted.sort_unstable();
             assert!(sorted == Vec::from_iter(0..all));
         }
-        assert!(Unpacked::new(&[], &["nowhere".to_owned()], 1).is_err());
+        assert!(Unpacked::new(&[], &[], &["nowhere".to_owned()], 1).is_err());
         for number in 0..3 {
             std::fs::remove_file(folder.join(format!("{number}.games"))).unwrap();
         }
-        assert!(Unpacked::new(&[], &folders, 1).is_err());
+        assert!(Unpacked::new(&[], &[], &folders, 1).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

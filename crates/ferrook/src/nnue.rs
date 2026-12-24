@@ -149,6 +149,10 @@ pub struct Network {
     /// How many buckets there are: the hidden weights have 768 columns for
     /// each.
     bucket_count: usize,
+    /// Whether the second half of the buckets is for a side whose opponent
+    /// has a queen, and the first half, laid out the same, for one whose
+    /// opponent has none.
+    queens: bool,
     /// Whether a side whose king stands on files e–h sees the board
     /// mirrored left to right.
     mirrored: bool,
@@ -335,7 +339,9 @@ impl Network {
     /// unit of the output stands for (u16 at 50, one of [`SCALES`]); in
     /// format 2, the widths of the stacks' two dense layers (u16s at 52 and
     /// 54), and what the layers read (byte 58: 1 for [`Stacks::dual`] plus 2
-    /// for [`Stacks::skip`]). Every field must be one this engine runs.
+    /// for [`Stacks::skip`]); 1 at byte 59 if every input bucket comes twice,
+    /// first for a side whose opponent has no queen, then for one whose
+    /// opponent has. Every field must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
@@ -365,13 +371,23 @@ impl Network {
             return Err(format!("stack layers of {first} and {second}"));
         }
         let bucket_count = usize::from(word(6));
-        if !(1..=MAX_BUCKETS).contains(&bucket_count) {
+        let queens = match bytes[59] {
+            0 => false,
+            1 => true,
+            other => return Err(format!("a queens flag of {other}")),
+        };
+        let sets = if queens { 2 } else { 1 };
+        if bucket_count == 0 || bucket_count % sets != 0 || bucket_count / sets > MAX_BUCKETS {
             return Err(format!("{bucket_count} input buckets"));
         }
         let layout = &bytes[8..40];
-        if let Some(bucket) = layout.iter().find(|&&b| usize::from(b) >= bucket_count) {
+        if let Some(bucket) = layout
+            .iter()
+            .find(|&&b| usize::from(b) >= bucket_count / sets)
+        {
             return Err(format!(
-                "the layout names bucket {bucket}, of {bucket_count}"
+                "the layout names bucket {bucket}, of {}",
+                bucket_count / sets
             ));
         }
         let mirrored = match bytes[40] {
@@ -411,8 +427,8 @@ impl Network {
         if bytes[58] > 3 || (bytes[58] != 0 && format != FORMAT_STACKS) {
             return Err(format!("a stacks flag of {}", bytes[58]));
         }
-        if bytes[59..HEADER].iter().any(|&byte| byte != 0) {
-            return Err("header bytes 59 to 63, which are unused, are not all zero".into());
+        if bytes[60..HEADER].iter().any(|&byte| byte != 0) {
+            return Err("header bytes 60 to 63, which are unused, are not all zero".into());
         }
         let outputs = usize::from(word(44));
         if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
@@ -526,6 +542,7 @@ impl Network {
             hash: fnv1a(weights),
             buckets,
             bucket_count,
+            queens,
             mirrored,
             refreshes: bucket_count > 1 || mirrored,
             hidden_weights: Pages::copy_of(&hidden_weights),
@@ -635,12 +652,30 @@ impl Network {
         (output * i64::from(self.scale) / i64::from(QA * QB)) as Score
     }
 
-    /// What `perspective`'s king on `king` makes of that side's inputs.
-    fn key(&self, perspective: Color, king: Square) -> Key {
+    /// What `perspective`'s king on `king`, and whether the opponent has a
+    /// queen, make of that side's inputs.
+    fn key(&self, perspective: Color, king: Square, queen: bool) -> Key {
         let own = seen_by(perspective, king.index());
+        let set = if queen { self.queen_offset() } else { 0 };
         Key {
-            offset: 768 * usize::from(self.buckets[own]),
+            offset: 768 * usize::from(self.buckets[own]) + set,
             flip: if self.mirrored && own % 8 > 3 { 7 } else { 0 },
+        }
+    }
+
+    /// [`Network::key`] for `perspective` in `position`.
+    fn key_in(&self, perspective: Color, position: &Position) -> Key {
+        let queens = position.pieces(!perspective, PieceKind::Queen);
+        self.key(perspective, position.king(perspective), queens.0 != 0)
+    }
+
+    /// How far a side's columns lie further on while its opponent has a
+    /// queen; 0 in a network without the distinction.
+    fn queen_offset(&self) -> usize {
+        if self.queens {
+            768 * (self.bucket_count / 2)
+        } else {
+            0
         }
     }
 
@@ -668,9 +703,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// What a side's king square makes of that side's inputs: the first column
-/// of its bucket, and the XOR that mirrors a square left to right (7), or
-/// leaves it as it is (0).
+/// How a side's inputs are numbered, as its king's square says and, in a
+/// network with sets of inputs by the queens, whether its opponent has one:
+/// the first column of its bucket, and the XOR that mirrors a square left to
+/// right (7), or leaves it as it is (0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     offset: usize,
@@ -692,8 +728,7 @@ fn seen_by(perspective: Color, square: usize) -> usize {
     }
 }
 
-/// The input for `piece` on `square`, as `perspective` sees it while its
-/// king gives `key`.
+/// The input for `piece` on `square`, as `perspective` numbers it by `key`.
 fn input(perspective: Color, piece: Piece, square: Square, key: Key) -> usize {
     let theirs = usize::from(piece.color() != perspective);
     key.offset
@@ -713,19 +748,18 @@ pub fn pieces(position: &Position) -> [u64; 12] {
 pub struct Accumulator {
     /// White's, then Black's.
     sides: [Layer; 2],
-    /// What each side's king makes of its inputs, White's then Black's.
+    /// How each side's inputs are numbered, White's then Black's.
     keys: [Key; 2],
 }
 
 /// Which sides an update left for [`Accumulator::refresh`], White's then
-/// Black's: those whose king moved to another bucket or mirroring.
+/// Black's: those whose `Key` the move changed.
 pub type Refresh = [bool; 2];
 
 impl Accumulator {
     /// Sums the accumulators of `position` afresh.
     pub fn new(network: &Network, position: &Position) -> Accumulator {
-        let keys =
-            Color::ALL.map(|perspective| network.key(perspective, position.king(perspective)));
+        let keys = Color::ALL.map(|perspective| network.key_in(perspective, position));
         let mut sides = [network.hidden_bias; 2];
         for perspective in Color::ALL {
             let key = keys[perspective.index()];
@@ -748,10 +782,11 @@ impl Accumulator {
     /// the pieces the move removes, plus those of the pieces it adds, in
     /// one pass over the layer.
     ///
-    /// A side whose king moved to another bucket or mirroring sees every
-    /// input change: its layer is left alone and the result says so, and
-    /// the caller sums it again with [`Accumulator::refresh`], from the
-    /// board after the move.
+    /// A side whose king moved to another bucket or mirroring, or, with sets
+    /// of inputs by the queens, whose opponent lost its last queen or won its
+    /// first, sees every input change: its layer is left alone and the result
+    /// says so, and the caller sums it again with [`Accumulator::refresh`],
+    /// from the board after the move.
     #[must_use]
     pub fn apply_from(
         &mut self,
@@ -769,11 +804,29 @@ impl Accumulator {
         }
         self.keys = parent.keys;
         let mut refresh = [false; 2];
+        let queen_offset = network.queen_offset();
         for &(piece, square) in change.added() {
             if piece.kind() == PieceKind::King {
                 let side = piece.color().index();
-                self.keys[side] = network.key(piece.color(), square);
+                let queen = network.queens && parent.keys[side].offset >= queen_offset;
+                self.keys[side] = network.key(piece.color(), square, queen);
                 refresh[side] = self.keys[side] != parent.keys[side];
+            }
+        }
+        if network.queens && change.queens != 0 {
+            // The mover took the opponent's last queen, or made its own
+            // first one, and either changes the set of the side that had to
+            // reckon with it.
+            for (bit, side) in [(1, 0), (2, 1)] {
+                if change.queens & bit != 0 {
+                    let offset = &mut self.keys[side].offset;
+                    *offset = if *offset >= queen_offset {
+                        *offset - queen_offset
+                    } else {
+                        *offset + queen_offset
+                    };
+                    refresh[side] = true;
+                }
             }
         }
         for perspective in Color::ALL {
@@ -785,8 +838,8 @@ impl Accumulator {
         refresh
     }
 
-    /// `perspective`'s layer after `change`, from `parent`'s, its king
-    /// giving `key` before and after the move.
+    /// `perspective`'s layer after `change`, from `parent`'s, its inputs
+    /// numbered by `key` before and after the move.
     #[inline(always)]
     fn update(
         &mut self,
@@ -1036,10 +1089,10 @@ impl ThreatSums {
 
 /// The accumulator cache of a search thread, the "Finny tables" of Cosmo
 /// Bobak's "NNUE performance improvements" (1 June 2024): for each side and
-/// each bucket and mirroring of its king, the layer last summed there and
-/// the board it was summed for. Summing a side again then adds and removes
-/// only the pieces that differ between that board and the new one. Each
-/// entry starts as the bias over an empty board.
+/// each `Key` it can have, the layer last summed there and the board it was
+/// summed for. Summing a side again then adds and removes only the pieces
+/// that differ between that board and the new one. Each entry starts as the
+/// bias over an empty board.
 pub struct Cache {
     entries: Box<[CacheEntry]>,
 }
@@ -1062,8 +1115,8 @@ impl Cache {
         }
     }
 
-    /// Sets `out` to `perspective`'s layer for the board of `pieces`, where
-    /// its king gives `key`.
+    /// Sets `out` to `perspective`'s layer for the board of `pieces`, its
+    /// inputs numbered by `key`.
     fn refresh(
         &mut self,
         network: &Network,
@@ -1103,6 +1156,9 @@ pub struct Change {
     added: [(Piece, Square); 2],
     /// How many of the removed and of the added ones count.
     counts: [u8; 2],
+    /// The sides whose opponent loses its last queen by the move or gains
+    /// its first: 1 for White, 2 for Black.
+    queens: u8,
 }
 
 impl Change {
@@ -1111,6 +1167,7 @@ impl Change {
         removed: [Change::NOTHING; 2],
         added: [Change::NOTHING; 2],
         counts: [0; 2],
+        queens: 0,
     };
 
     /// What stands in a place that does not count.
@@ -1139,6 +1196,7 @@ impl Change {
                     (rook, on_rank(rook_file, from.rank())),
                 ],
                 counts: [2, 2],
+                queens: 0,
             };
         }
         let captured = if mv.is_en_passant() {
@@ -1156,10 +1214,15 @@ impl Change {
             Some(kind) => Piece::new(us, kind),
             None => moving,
         };
+        let queens_of = |side: Color| position.pieces(side, PieceKind::Queen).0;
+        let last = captured.is_some_and(|(piece, _)| piece.kind() == PieceKind::Queen)
+            && queens_of(!us).count_ones() == 1;
+        let first = mv.promotion() == Some(PieceKind::Queen) && queens_of(us) == 0;
         Change {
             removed: [(moving, from), captured.unwrap_or(Change::NOTHING)],
             added: [(arriving, to), Change::NOTHING],
             counts: [1 + u8::from(captured.is_some()), 1],
+            queens: (u8::from(last) << us.index()) | (u8::from(first) << (!us).index()),
         }
     }
 
@@ -1641,42 +1704,56 @@ mod tests {
         // update asks for a refresh exactly when a king does, and every
         // ply's accumulators, updated incrementally or summed again through
         // the cache, equal a fresh sum.
-        let network = synthetic(&KB4, 4, true, 1);
+        // The same with every bucket twice, by the opponent's queen.
+        check_refreshes(&synthetic(&KB4, 4, true, 1));
+        let mut bytes = synthetic_bytes(&KB4, 8, true, 1, 1);
+        bytes[59] = 1;
+        check_refreshes(&Network::from_bytes(&bytes, "queens").unwrap());
+    }
+
+    fn check_refreshes(network: &Network) {
         let mut rng = SplitMix64::new(7);
         let mut refreshes = 0;
+        let mut by_queens = 0;
         for fen in FENS.iter().chain(KING_FENS) {
             for _ in 0..6 {
-                let mut cache = Cache::new(&network);
+                let mut cache = Cache::new(network);
                 let mut position = Position::from_fen(fen).unwrap();
-                let mut accumulator = Accumulator::new(&network, &position);
+                let mut accumulator = Accumulator::new(network, &position);
                 for _ in 0..120 {
                     let moves = position.legal_moves();
                     if moves.is_empty() {
                         break;
                     }
                     let mv = moves[rng.below(moves.len() as u64) as usize];
-                    let mover = position.side_to_move();
-                    let before = network.key(mover, position.king(mover));
+                    let keys =
+                        |position: &Position| Color::ALL.map(|side| network.key_in(side, position));
+                    let before = keys(&position);
                     let mut next = accumulator.clone();
-                    let refresh =
-                        next.apply_from(&accumulator, &network, &Change::of(&position, mv));
+                    let change = Change::of(&position, mv);
+                    let refresh = next.apply_from(&accumulator, network, &change);
                     position.play(mv);
-                    let moved = network.key(mover, position.king(mover)) != before;
-                    let expected = Color::ALL.map(|side| side == mover && moved);
+                    let after = keys(&position);
+                    let expected = [before[0] != after[0], before[1] != after[1]];
                     assert_eq!(refresh, expected, "{fen} {mv}");
+                    by_queens += usize::from(network.queens && change.queens != 0);
                     let board = pieces(&position);
                     for perspective in Color::ALL {
                         if refresh[perspective.index()] {
-                            next.refresh(&network, &mut cache, perspective, &board);
+                            next.refresh(network, &mut cache, perspective, &board);
                             refreshes += 1;
                         }
                     }
-                    assert_eq!(next, Accumulator::new(&network, &position), "{fen} {mv}");
+                    assert_eq!(next, Accumulator::new(network, &position), "{fen} {mv}");
                     accumulator = next;
                 }
             }
         }
         assert!(refreshes > 100, "only {refreshes} refreshes");
+        assert!(
+            by_queens > 20 || !network.queens,
+            "only {by_queens} by a queen"
+        );
     }
 
     #[test]
@@ -1745,7 +1822,7 @@ mod tests {
         let network = synthetic(&KB4, 4, true, 4);
         for position in random_positions(&[FENS, KING_FENS].concat(), 5, 4, 60) {
             let engine = |perspective: Color| {
-                let key = network.key(perspective, position.king(perspective));
+                let key = network.key_in(perspective, &position);
                 let mut inputs: Vec<usize> = position
                     .occupied()
                     .into_iter()
@@ -2306,7 +2383,7 @@ mod tests {
                 for (sum, &bias) in sums.iter_mut().zip(&random.hidden_bias.0) {
                     *sum = i32::from(bias);
                 }
-                let key = random.key(perspective, position.king(perspective));
+                let key = random.key_in(perspective, &position);
                 let mut columns = Vec::new();
                 for square in position.occupied() {
                     let piece = position.piece_at(square).unwrap();
@@ -2580,6 +2657,10 @@ mod tests {
         assert!(broken(50, &410u16.to_le_bytes()).is_ok(), "scale 410");
         assert!(broken(50, &99u16.to_le_bytes()).is_err(), "scale 99");
         assert!(broken(50, &1001u16.to_le_bytes()).is_err(), "scale 1001");
+        assert!(broken(59, &[1]).is_err(), "bucket 3 of twice 2");
+        assert!(broken(59, &[2]).is_err(), "queens");
+        assert!(broken(60, &[2]).is_err(), "byte 60");
+        assert!(broken(63, &[1]).is_err(), "byte 63");
         assert!(Network::from_bytes(&good[..good.len() - 64], "short").is_err());
     }
 
