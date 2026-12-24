@@ -23,8 +23,8 @@
 //! network: hidden weights and biases times [`QA`], output weights times
 //! [`QB`], the output bias times `QA * QB`. An activation is then
 //! `clamp(x, 0, QA)²`, scaled by `QA²`; dividing the output sum by `QA`
-//! leaves `QA * QB`, the bias's scale, and [`SCALE`] turns the result into
-//! centipawns.
+//! leaves `QA * QB`, the bias's scale, and the scale that the network's file
+//! names turns the result into centipawns.
 //!
 //! A network may have several output buckets, chosen by the number of
 //! pieces on the board as bullet's `MaterialCount` does. In a network of
@@ -60,9 +60,10 @@ const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(simd
 pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
 const QB: i32 = 64;
-/// Centipawns per unit of the network's output: the trainer fits
-/// `sigmoid(output)` to `sigmoid(score / SCALE)`.
-const SCALE: i32 = 400;
+/// How many centipawns a unit of a network's output may stand for. The
+/// trainer fits `sigmoid(output)` to `sigmoid(score / 400)` and writes 400;
+/// a file may name another scale, which the search's margins then meet.
+const SCALES: std::ops::RangeInclusive<u16> = 100..=1000;
 /// The most pieces on a board, so the most inputs one side sees at once.
 const MAX_PIECES: i32 = 32;
 /// The largest output weight for which an activation times the weight fits
@@ -168,6 +169,8 @@ pub struct Network {
     material_divisor: u32,
     /// How many output buckets there are.
     outputs: usize,
+    /// Centipawns per unit of the output.
+    scale: i32,
     /// In a network of format 2, the dense layers after the accumulator,
     /// which then take the place of the output layers.
     stacks: Option<Stacks>,
@@ -240,7 +243,8 @@ impl Network {
     /// bytes at 8), files e–h taking the bucket of their mirror image; 1 at
     /// byte 40 if a side's view is mirrored when its king stands on files
     /// e–h; the hidden layer's width (u16 at 42); the number of output
-    /// buckets (u16 at 44); QA, QB and SCALE (u16s at 46, 48 and 50); in
+    /// buckets (u16 at 44); QA and QB (u16s at 46 and 48); the centipawns a
+    /// unit of the output stands for (u16 at 50, one of [`SCALES`]); in
     /// format 2, the widths of the stacks' two dense layers (u16s at 52 and
     /// 54). Every field must be one this engine runs.
     ///
@@ -294,9 +298,6 @@ impl Network {
             THREATS_INT8 => true,
             other => return Err(format!("an inputs flag of {other}")),
         };
-        if threat_inputs && format == FORMAT_STACKS {
-            return Err("threat inputs with stacks".into());
-        }
         let hidden = usize::from(word(42));
         if hidden != HIDDEN {
             return Err(format!(
@@ -325,11 +326,15 @@ impl Network {
         if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
             return Err(format!("{outputs} output buckets"));
         }
-        let quantisation = (word(46), word(48), word(50));
-        if quantisation != (QA as u16, QB as u16, SCALE as u16) {
+        let quantisation = (word(46), word(48));
+        if quantisation != (QA as u16, QB as u16) {
             return Err(format!(
-                "quantisation {quantisation:?}, where this engine has ({QA}, {QB}, {SCALE})"
+                "quantisation {quantisation:?}, where this engine has ({QA}, {QB})"
             ));
+        }
+        let scale = word(50);
+        if !SCALES.contains(&scale) {
+            return Err(format!("a scale of {scale}, not one of {SCALES:?}"));
         }
         let bucketed = 768 * bucket_count;
         let threat_bytes = if threat_inputs {
@@ -384,7 +389,7 @@ impl Network {
             .chain(no_input)
             .collect();
         let (output_weights, output_bias, stacks) = if format == FORMAT_STACKS {
-            let mut rest = &weights[2 * (bucketed * HIDDEN + HIDDEN)..];
+            let mut rest = &rest[2 * HIDDEN..];
             let mut bytes = |count: usize| -> Box<[i8]> {
                 let (taken, left) = rest.split_at(count);
                 rest = left;
@@ -433,6 +438,7 @@ impl Network {
             output_bias,
             material_divisor: 32u32.div_ceil(outputs as u32),
             outputs,
+            scale: i32::from(scale),
             stacks,
             threat_weights: Pages::copy_of(&threat_weights),
         };
@@ -530,7 +536,7 @@ impl Network {
     /// layer's terms.
     fn output(&self, bucket: usize, sum: i64) -> Score {
         let output = sum / i64::from(QA) + i64::from(self.output_bias[bucket]);
-        (output * i64::from(SCALE) / i64::from(QA * QB)) as Score
+        (output * i64::from(self.scale) / i64::from(QA * QB)) as Score
     }
 
     /// What `perspective`'s king on `king` makes of that side's inputs.
@@ -760,8 +766,10 @@ impl Accumulator {
         side: Color,
         pieces: u32,
     ) -> Score {
-        debug_assert!(network.stacks.is_none(), "threat inputs with stacks");
         let bucket = network.bucket(pieces);
+        if let Some(stacks) = &network.stacks {
+            return self.evaluate_stacks(network, stacks, Some(sums), side, bucket);
+        }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let sum_for = |side: Color, weights: &Layer| -> i64 {
             let (threatened, rest) = self.sides[side.index()].0.split_at(THREAT_WIDTH);
@@ -783,7 +791,7 @@ impl Accumulator {
     pub fn evaluate(&self, network: &Network, side: Color, pieces: u32) -> Score {
         let bucket = network.bucket(pieces);
         if let Some(stacks) = &network.stacks {
-            return self.evaluate_stacks(stacks, side, bucket);
+            return self.evaluate_stacks(network, stacks, None, side, bucket);
         }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let ours = &self.sides[side.index()];
@@ -792,16 +800,28 @@ impl Accumulator {
         network.output(bucket, sum)
     }
 
-    /// The output of `bucket`'s stack (see [`Stacks`]), in centipawns, for
-    /// `side` to move.
-    fn evaluate_stacks(&self, stacks: &Stacks, side: Color, bucket: usize) -> Score {
+    /// The output of `bucket`'s stack among `stacks`, `network`'s own (see
+    /// [`Stacks`]), in centipawns, for `side` to move, `sums` added to the
+    /// first [`THREAT_WIDTH`] units of each side's layer in a network with
+    /// threat inputs. The products clip every unit to [0, [`QA`]], so a sum
+    /// may stop at the ends of 16 bits.
+    fn evaluate_stacks(
+        &self,
+        network: &Network,
+        stacks: &Stacks,
+        sums: Option<&ThreatSums>,
+        side: Color,
+        bucket: usize,
+    ) -> Score {
         let mut input = [0u8; HIDDEN];
-        let (ours, theirs) = input.split_at_mut(HIDDEN / 2);
-        simd::pairwise(&self.sides[side.index()], ours.try_into().expect("a half"));
-        simd::pairwise(
-            &self.sides[(!side).index()],
-            theirs.try_into().expect("a half"),
-        );
+        let (halves, _) = input.as_chunks_mut::<{ HIDDEN / 2 }>();
+        for (half, side) in halves.iter_mut().zip([side, !side]) {
+            let layer = &self.sides[side.index()];
+            match sums {
+                Some(sums) => simd::pairwise_shifted(layer, &sums.sides[side.index()], half),
+                None => simd::pairwise(layer, half),
+            }
+        }
         let dot = |weights: &[i8], inputs: &[u8]| -> i32 {
             weights
                 .iter()
@@ -836,7 +856,7 @@ impl Accumulator {
         };
         let weights = &stacks.output_weights[bucket * stacks.second..(bucket + 1) * stacks.second];
         let output = stacks.output_bias[bucket] + dot(weights, second);
-        (i64::from(output) * i64::from(SCALE) / i64::from(QS)) as Score
+        (i64::from(output) * i64::from(network.scale) / i64::from(QS)) as Score
     }
 }
 
@@ -1235,7 +1255,7 @@ mod tests {
         bytes[44..46].copy_from_slice(&outputs.to_le_bytes());
         bytes[46..48].copy_from_slice(&(QA as u16).to_le_bytes());
         bytes[48..50].copy_from_slice(&(QB as u16).to_le_bytes());
-        bytes[50..52].copy_from_slice(&(SCALE as u16).to_le_bytes());
+        bytes[50..52].copy_from_slice(&400u16.to_le_bytes());
         let mut weights = Vec::with_capacity(values);
         for _ in 0..columns * HIDDEN + HIDDEN {
             weights.push(rng.below(401) as i16 - 200);
@@ -1293,7 +1313,13 @@ mod tests {
         let word = |at: usize| usize::from(u16::from_le_bytes([base[at], base[at + 1]]));
         let columns = 768 * word(6);
         let outputs = word(44);
-        let mut bytes = base[..HEADER + 2 * (columns * HIDDEN + HIDDEN)].to_vec();
+        let threat_bytes = if base[41] == THREATS_INT8 {
+            (threats::THREATS + threats::PAIRS) * THREAT_WIDTH
+        } else {
+            0
+        };
+        let accumulator = 2 * (columns * HIDDEN + HIDDEN) + threat_bytes;
+        let mut bytes = base[..HEADER + accumulator].to_vec();
         bytes[4..6].copy_from_slice(&FORMAT_STACKS.to_le_bytes());
         bytes[52..54].copy_from_slice(&(first as u16).to_le_bytes());
         bytes[54..56].copy_from_slice(&(second as u16).to_le_bytes());
@@ -1336,11 +1362,19 @@ mod tests {
         let half = HIDDEN / 2;
         let mut bytes = Vec::new();
         let mut floats = Vec::new();
+        let sums = network
+            .has_threats()
+            .then(|| ThreatSums::new(network, &threats::Board::from_position(position)));
         for perspective in [side, !side] {
-            let values = &accumulator.sides[perspective.index()].0;
+            let mut values = accumulator.sides[perspective.index()].0.map(i64::from);
+            if let Some(sums) = &sums {
+                for (value, &sum) in values.iter_mut().zip(&sums.sides[perspective.index()]) {
+                    *value += i64::from(sum);
+                }
+            }
             for i in 0..half {
-                let a = i64::from(values[i]).clamp(0, 255);
-                let b = i64::from(values[i + half]).clamp(0, 255);
+                let a = values[i].clamp(0, 255);
+                let b = values[i + half].clamp(0, 255);
                 bytes.push((a * b + 256) / 512);
                 floats.push((a as f64 / 255.0) * (b as f64 / 255.0));
             }
@@ -1642,7 +1676,7 @@ mod tests {
                 let pieces = position.occupied().count();
                 let bucket = (pieces as usize - 2) / 32usize.div_ceil(outputs);
                 seen[bucket] = true;
-                let expected = 1_000 * (bucket as i64 + 1) * i64::from(SCALE) / i64::from(QA * QB);
+                let expected = 1_000 * (bucket as i64 + 1) * 400 / i64::from(QA * QB);
                 let accumulator = Accumulator::new(&network, position);
                 let score = accumulator.evaluate(&network, position.side_to_move(), pieces);
                 assert_eq!(
@@ -1665,22 +1699,30 @@ mod tests {
         // stay small and must be unbiased.
         let positions = random_positions(&[FENS, KING_FENS].concat(), 13, 3, 60);
         let (mut worst, mut total, mut count) = (0.0f64, 0.0f64, 0.0f64);
-        for (seed, widths, largest) in [
-            (21, (16, 32), 127),
-            (22, (8, 4), 127),
-            (23, (1, 1), 127),
-            (24, (16, 32), 16),
-            (25, (32, 16), 16),
+        for (seed, widths, largest, with_threats) in [
+            (21, (16, 32), 127, false),
+            (22, (8, 4), 127, false),
+            (23, (1, 1), 127, false),
+            (24, (16, 32), 16, false),
+            (25, (32, 16), 16, false),
+            (26, (16, 32), 127, true),
+            (27, (8, 4), 127, true),
+            (28, (16, 32), 16, true),
         ] {
-            let bytes = synthetic_stack_bytes(&KB4, 4, true, 8, widths, largest, seed);
+            let mut base = synthetic_bytes(&KB4, 4, true, 8, seed);
+            if with_threats {
+                base = with_threat_columns(&base, |column, row| {
+                    let mut rng = SplitMix64::new(seed + (column * HIDDEN + row) as u64);
+                    (rng.below(183) as i64 - 91) as i8
+                });
+            }
+            let bytes = with_stacks(&base, widths, largest, seed);
             let network = Network::from_bytes(&bytes, "stacks").unwrap();
+            assert_eq!(network.has_threats(), with_threats);
             for position in &positions {
                 let (exact, float) = stack_reference(&network, position);
-                let engine = Accumulator::new(&network, position).evaluate(
-                    &network,
-                    position.side_to_move(),
-                    position.occupied().count(),
-                );
+                let engine =
+                    Accumulator::new(&network, position).evaluate_position(&network, position);
                 assert_eq!(engine, exact, "{widths:?} {}", position.to_fen());
                 if largest == 16 {
                     let difference = f64::from(engine) - float;
@@ -1848,6 +1890,58 @@ mod tests {
                 eprintln!("{name}, {count} positions: {each:.1} ns an evaluation ({total})");
             }
         }
+    }
+
+    #[test]
+    #[ignore = "a measurement, run by hand with FERROOK_NET set: --release --ignored --nocapture"]
+    fn pairwise_sparsity_of_a_network() {
+        // How many of the bytes that feed a network's stacks, and of their
+        // groups of four, are zero, over random games' positions.
+        let path = std::env::var("FERROOK_NET").expect("FERROOK_NET names a network");
+        let network = Network::from_file(std::path::Path::new(&path)).unwrap();
+        let positions = random_positions(&[FENS, KING_FENS].concat(), 16, 3, 200);
+        let (mut zero_bytes, mut zero_groups, mut total) = (0usize, 0usize, 0usize);
+        let mut used = vec![0u32; HIDDEN / 2];
+        for position in &positions {
+            let accumulator = Accumulator::new(&network, position);
+            let sums = network
+                .has_threats()
+                .then(|| ThreatSums::new(&network, &threats::Board::from_position(position)));
+            for side in [Color::White, Color::Black] {
+                let mut layer = accumulator.sides[side.index()];
+                if let Some(sums) = &sums {
+                    for (value, &shift) in layer.0.iter_mut().zip(&sums.sides[side.index()]) {
+                        *value = value.saturating_add(shift);
+                    }
+                }
+                let mut out = [0u8; HIDDEN / 2];
+                simd::pairwise(&layer, &mut out);
+                zero_bytes += out.iter().filter(|&&b| b == 0).count();
+                let groups = out.as_chunks::<4>().0;
+                zero_groups += groups.iter().filter(|g| **g == [0; 4]).count();
+                for (used, &byte) in used.iter_mut().zip(&out) {
+                    *used += u32::from(byte != 0);
+                }
+                total += 1;
+            }
+        }
+        // The groups that would be zero if units used about as often stood
+        // together: the chance that all four of a group are zero, were they
+        // independent, sorted by use (a bound to compare with, no more).
+        used.sort_unstable();
+        let share = |count: u32| 1.0 - f64::from(count) / total as f64;
+        let sorted: f64 = used
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|group| group.iter().map(|&count| share(count)).product::<f64>())
+            .sum();
+        eprintln!(
+            "{path}: {:.1}% of bytes and {:.1}% of groups zero; sorted by use, if independent, {:.1}%",
+            100.0 * zero_bytes as f64 / (total * HIDDEN / 2) as f64,
+            100.0 * zero_groups as f64 / (total * HIDDEN / 8) as f64,
+            100.0 * sorted / (HIDDEN / 8) as f64
+        );
     }
 
     #[test]
@@ -2360,8 +2454,37 @@ mod tests {
         );
         assert!(broken(46, &256u16.to_le_bytes()).is_err(), "QA");
         assert!(broken(48, &32u16.to_le_bytes()).is_err(), "QB");
-        assert!(broken(50, &410u16.to_le_bytes()).is_err(), "SCALE");
+        assert!(broken(50, &410u16.to_le_bytes()).is_ok(), "scale 410");
+        assert!(broken(50, &99u16.to_le_bytes()).is_err(), "scale 99");
+        assert!(broken(50, &1001u16.to_le_bytes()).is_err(), "scale 1001");
         assert!(Network::from_bytes(&good[..good.len() - 64], "short").is_err());
+    }
+
+    #[test]
+    fn the_file_names_the_scale() {
+        // The same weights at 1,000 centipawns a unit and at 100, with an
+        // output layer and with stacks: both scores are cut towards zero, so
+        // a tenth of the first is the second.
+        let base = synthetic_bytes(&KB4, 4, true, 8, 31);
+        let stacks = with_stacks(&base, (16, 32), 127, 32);
+        let positions = random_positions(FENS, 14, 2, 40);
+        for bytes in [base, stacks] {
+            let scaled = |scale: u16| {
+                let mut file = bytes.clone();
+                file[50..52].copy_from_slice(&scale.to_le_bytes());
+                Network::from_bytes(&file, "scaled").unwrap()
+            };
+            let (large, small) = (scaled(1000), scaled(100));
+            let mut seen = 0;
+            for position in &positions {
+                let score = |network: &Network| {
+                    Accumulator::new(network, position).evaluate_position(network, position)
+                };
+                assert_eq!(score(&large) / 10, score(&small), "{}", position.to_fen());
+                seen += usize::from(score(&small) != 0);
+            }
+            assert!(seen > positions.len() / 2, "{seen}");
+        }
     }
 
     #[test]
@@ -2403,7 +2526,7 @@ mod tests {
             sides: [Layer([QA as i16; HIDDEN]); 2],
             keys: [Key::NONE; 2],
         };
-        // (2 * HIDDEN * QA² * 128 / QA) * SCALE / (QA * QB) = 1,600 * HIDDEN.
+        // (2 * HIDDEN * QA² * 128 / QA) * 400 / (QA * QB) = 1,600 * HIDDEN.
         assert_eq!(
             accumulator.evaluate(&network, Color::White, 32),
             1_600 * HIDDEN as Score

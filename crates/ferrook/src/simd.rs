@@ -259,9 +259,27 @@ fn dispatch<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]
 /// the product at 127 per 1.0 rounded to the nearest, at most 127.
 #[inline]
 pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+    products::<false>(layer, &[0; THREAT_WIDTH], out);
+}
+
+/// [`pairwise`] with `shifts` added to the first [`THREAT_WIDTH`] units, the
+/// sums stopping at the ends of 16 bits.
+#[inline]
+pub fn pairwise_shifted(layer: &Layer, shifts: &[i16; THREAT_WIDTH], out: &mut [u8; HIDDEN / 2]) {
+    products::<true>(layer, shifts, out);
+}
+
+/// [`pairwise`], or [`pairwise_shifted`] if `SHIFTED`, by the best version
+/// for the CPU the build is for.
+#[inline]
+fn products<const SHIFTED: bool>(
+    layer: &Layer,
+    shifts: &[i16; THREAT_WIDTH],
+    out: &mut [u8; HIDDEN / 2],
+) {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
     {
-        avx512::pairwise(layer, out)
+        avx512::pairwise::<SHIFTED>(layer, shifts, out)
     }
     #[cfg(all(
         target_arch = "x86_64",
@@ -269,18 +287,18 @@ pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
         not(target_feature = "avx512bw")
     ))]
     {
-        avx2::pairwise(layer, out)
+        avx2::pairwise::<SHIFTED>(layer, shifts, out)
     }
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        neon::pairwise(layer, out)
+        neon::pairwise::<SHIFTED>(layer, shifts, out)
     }
     #[cfg(not(any(
         all(target_arch = "x86_64", target_feature = "avx2"),
         all(target_arch = "aarch64", target_feature = "neon")
     )))]
     {
-        portable::pairwise(layer, out)
+        portable::pairwise::<SHIFTED>(layer, shifts, out)
     }
 }
 
@@ -410,7 +428,17 @@ pub mod portable {
     }
 
     /// See [`super::pairwise`].
-    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+    pub fn pairwise<const SHIFTED: bool>(
+        layer: &Layer,
+        shifts: &[i16; THREAT_WIDTH],
+        out: &mut [u8; HIDDEN / 2],
+    ) {
+        let mut layer = *layer;
+        if SHIFTED {
+            for (value, &shift) in layer.0.iter_mut().zip(shifts) {
+                *value = value.saturating_add(shift);
+            }
+        }
         let (low, high) = layer.0.split_at(HIDDEN / 2);
         for ((slot, &a), &b) in out.iter_mut().zip(low).zip(high) {
             let a = i32::from(a.clamp(0, QA as i16));
@@ -596,11 +624,16 @@ mod avx512 {
             .map(|&lane| i64::from(lane))
             .sum()
     }
-    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+    pub fn pairwise<const SHIFTED: bool>(
+        layer: &Layer,
+        shifts: &[i16; THREAT_WIDTH],
+        out: &mut [u8; HIDDEN / 2],
+    ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
         // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, and each
+        // offset that leaves room for them in the layer's array, or in
+        // `shifts` from a multiple of WIDTH below its length, and each
         // store 64 bytes from a multiple of 64 below HALF.
         unsafe {
             let zero = _mm512_setzero_si512();
@@ -609,7 +642,11 @@ mod avx512 {
             // put its 64-bit halves of lanes back in order.
             let order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
             let clamped = |at: usize| {
-                let value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
+                let mut value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
+                if SHIFTED && at < THREAT_WIDTH {
+                    let shift = _mm512_loadu_si512(shifts.as_ptr().add(at).cast());
+                    value = _mm512_adds_epi16(value, shift);
+                }
                 _mm512_min_epi16(_mm512_max_epi16(value, zero), top)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
@@ -898,17 +935,26 @@ mod avx2 {
             .map(|&lane| i64::from(lane))
             .sum()
     }
-    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+    pub fn pairwise<const SHIFTED: bool>(
+        layer: &Layer,
+        shifts: &[i16; THREAT_WIDTH],
+        out: &mut [u8; HIDDEN / 2],
+    ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
         // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, and each
+        // offset that leaves room for them in the layer's array, or in
+        // `shifts` from a multiple of WIDTH below its length, and each
         // store 32 bytes from a multiple of 32 below HALF.
         unsafe {
             let zero = _mm256_setzero_si256();
             let top = _mm256_set1_epi16(QA as i16);
             let clamped = |at: usize| {
-                let value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
+                let mut value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
+                if SHIFTED && at < THREAT_WIDTH {
+                    let shift = _mm256_loadu_si256(shifts.as_ptr().add(at).cast());
+                    value = _mm256_adds_epi16(value, shift);
+                }
                 _mm256_min_epi16(_mm256_max_epi16(value, zero), top)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
@@ -1179,17 +1225,25 @@ mod neon {
             low.iter().chain(&high).map(|&sum| vaddlvq_s32(sum)).sum()
         }
     }
-    pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
+    pub fn pairwise<const SHIFTED: bool>(
+        layer: &Layer,
+        shifts: &[i16; THREAT_WIDTH],
+        out: &mut [u8; HIDDEN / 2],
+    ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
         // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, and each
+        // offset that leaves room for them in the layer's array, or in
+        // `shifts` from a multiple of WIDTH below its length, and each
         // store 16 bytes from a multiple of 16 below HALF.
         unsafe {
             let zero = vdupq_n_s16(0);
             let top = vdupq_n_s16(QA as i16);
             let clamped = |at: usize| {
-                let value = vld1q_s16(layer.0.as_ptr().add(at));
+                let mut value = vld1q_s16(layer.0.as_ptr().add(at));
+                if SHIFTED && at < THREAT_WIDTH {
+                    value = vqaddq_s16(value, vld1q_s16(shifts.as_ptr().add(at)));
+                }
                 vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(value, zero), top))
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
@@ -1483,10 +1537,14 @@ mod tests {
         for round in 0..2_000 {
             let values = if round % 2 == 0 { any } else { near_activation };
             let layer_ = layer(&mut rng, values);
+            let shifts: [i16; THREAT_WIDTH] = std::array::from_fn(|_| values(&mut rng));
             let mut expected = [0u8; HIDDEN / 2];
-            portable::pairwise(&layer_, &mut expected);
+            portable::pairwise::<false>(&layer_, &shifts, &mut expected);
             let mut actual = [0u8; HIDDEN / 2];
             pairwise(&layer_, &mut actual);
+            assert_eq!(actual, expected);
+            portable::pairwise::<true>(&layer_, &shifts, &mut expected);
+            pairwise_shifted(&layer_, &shifts, &mut actual);
             assert_eq!(actual, expected);
         }
     }
