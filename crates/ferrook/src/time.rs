@@ -88,6 +88,9 @@ pub struct Limits {
     /// Whether the fifty-move rule turns a tablebase win or loss it would
     /// cut short into a draw: the Syzygy50MoveRule option.
     pub syzygy_rule50: bool,
+    /// Whether the info lines also say how often such a score wins, draws
+    /// and loses: the UCI_ShowWDL option.
+    pub show_wdl: bool,
 }
 
 /// How long the search may run.

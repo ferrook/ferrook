@@ -85,6 +85,7 @@ use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, Position};
 use ferrook_core::{cycles, threats};
 
+use crate::chances;
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
 use crate::see;
@@ -197,6 +198,9 @@ pub struct Search<'a> {
     /// The tables' score for the root, when they ranked its moves: the info
     /// lines report it instead of the search's own, unless that is a mate.
     root_tb_score: Option<Score>,
+    /// The points on the board at the root, which decide what a score is
+    /// worth.
+    root_points: u32,
     /// A helper thread of a main search (see [`Search::helper`]).
     helper: bool,
     /// The nodes the helper threads have searched: a helper adds to it,
@@ -389,6 +393,7 @@ impl<'a> Search<'a> {
             root_in_tablebases: root_ranking.is_some(),
             tb_hits: root_ranking.map_or(0, |(probes, _)| probes),
             root_tb_score: root_ranking.map(|(_, score)| score),
+            root_points: chances::points(root),
             helper: false,
             shared_nodes: None,
             published_nodes: 0,
@@ -1982,12 +1987,20 @@ impl<'a> Search<'a> {
         };
         // With the root in the tables, their verdict, unless the search has
         // found a mate, which says more.
-        let shown = match self.root_tb_score {
-            Some(tables) if score.abs() < MATE_BOUND => tables,
-            _ => score,
+        let (shown, [win, draw, loss]) = match self.root_tb_score {
+            Some(tables) if score.abs() < MATE_BOUND => (tables, chances::of_verdict(tables)),
+            _ => (
+                chances::centipawns(score, self.root_points),
+                chances::win_draw_loss(score, self.root_points),
+            ),
+        };
+        let wdl = if self.limits.show_wdl {
+            format!(" wdl {win} {draw} {loss}")
+        } else {
+            String::new()
         };
         println!(
-            "info depth {depth} seldepth {} score {} nodes {} nps {nps} hashfull {}{tb_hits} time {millis} pv {}",
+            "info depth {depth} seldepth {} score {}{wdl} nodes {} nps {nps} hashfull {}{tb_hits} time {millis} pv {}",
             self.seldepth.max(depth as usize),
             uci_score(shown),
             nodes,

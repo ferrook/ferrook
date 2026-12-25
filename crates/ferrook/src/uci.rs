@@ -94,6 +94,8 @@ struct Engine {
     syzygy_probe_limit: u32,
     syzygy_probe_depth: u32,
     syzygy_rule50: bool,
+    /// The UCI_ShowWDL option.
+    show_wdl: bool,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
 }
@@ -118,6 +120,7 @@ impl Engine {
             syzygy_probe_limit: MAX_SYZYGY_PIECES,
             syzygy_probe_depth: 1,
             syzygy_rule50: true,
+            show_wdl: false,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -240,6 +243,7 @@ impl Engine {
         limits.syzygy_probe_limit = self.syzygy_probe_limit;
         limits.syzygy_probe_depth = self.syzygy_probe_depth;
         limits.syzygy_rule50 = self.syzygy_rule50;
+        limits.show_wdl = self.show_wdl;
         let table = self
             .table
             .take()
@@ -364,6 +368,11 @@ impl Engine {
                     println!("info string ignoring Syzygy50MoveRule: {value} is not true or false")
                 }
             },
+            "uci_showwdl" => match value.trim().to_ascii_lowercase().as_str() {
+                "true" => self.show_wdl = true,
+                "false" => self.show_wdl = false,
+                _ => println!("info string ignoring UCI_ShowWDL: {value} is not true or false"),
+            },
             #[cfg(feature = "tune")]
             other if crate::tune::set(other, &value) => {}
             _ => println!("info string ignoring the unknown option {name}"),
@@ -389,6 +398,7 @@ fn identify() {
     );
     println!("option name SyzygyProbeDepth type spin default 1 min 1 max {MAX_SYZYGY_DEPTH}");
     println!("option name Syzygy50MoveRule type check default true");
+    println!("option name UCI_ShowWDL type check default false");
     #[cfg(feature = "tune")]
     for &(name, default, min, max) in crate::tune::OPTIONS {
         println!("option name {name} type spin default {default} min {min} max {max}");
@@ -575,6 +585,13 @@ mod tests {
         assert!(!engine.syzygy_rule50);
         engine.set_option(&["name", "Syzygy50MoveRule", "value", "True"]);
         assert!(engine.syzygy_rule50);
+        assert!(!engine.show_wdl);
+        engine.set_option(&["name", "UCI_ShowWDL", "value", "true"]);
+        assert!(engine.show_wdl);
+        engine.set_option(&["name", "UCI_ShowWDL", "value", "1"]);
+        assert!(engine.show_wdl);
+        engine.set_option(&["name", "UCI_ShowWDL", "value", "false"]);
+        assert!(!engine.show_wdl);
     }
 
     #[test]

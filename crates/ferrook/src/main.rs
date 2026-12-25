@@ -16,6 +16,7 @@
 //!   the starting position by default, in centipawns for the side to move.
 
 mod bench;
+mod chances;
 mod datagen;
 mod eval;
 mod memory;
