@@ -6,22 +6,25 @@
 //! quiescence search at the leaves and a transposition table (CPW,
 //! "Iterative Deepening", "Alpha-Beta", "Quiescence Search"). From depth
 //! [`ASPIRATION_MIN_DEPTH`] on, each iteration starts with a narrow window
-//! around the previous score, widened on the side that fails until the
-//! score falls inside (CPW, "Aspiration Windows").
+//! around the previous score, widened on the side that fails until the score
+//! falls inside (CPW, "Aspiration Windows").
 //!
-//! Moves are tried in this order: the transposition table's move, then
-//! captures that do not lose material by static exchange evaluation, by most
-//! valuable victim and least valuable attacker (CPW, "MVV-LVA") and by how
-//! often the same capture cut off elsewhere (CPW, "History Heuristic", section
-//! "Capture History"), then queen promotions, then the quiet moves by how often their from and to squares
-//! cut off elsewhere in the search, where the opponent attacked the same ones
-//! of the two, and how often their piece and destination did right after each
-//! of the last two moves (CPW, "History Heuristic", sections "History
-//! Heuristic" and "Continuation History"), and last the captures that lose
-//! material. Every move after the first is searched with a null window first,
-//! and again with the full window only if it beats the best so far at a node
-//! of the principal variation (CPW, "Principal Variation Search"). Scores are
-//! fail-soft: a node may return a value outside its window.
+//! Moves are generated, scored and tried in stages. The transposition
+//! table's move comes first, then the captures that do not lose material by
+//! static exchange evaluation, by most valuable victim and least valuable
+//! attacker (CPW, "MVV-LVA") and by how often the same capture cut off
+//! elsewhere (CPW, "History Heuristic", section "Capture History"), then
+//! queen promotions. The quiet moves follow, by how often their from and to
+//! squares cut off elsewhere in the search, where the opponent attacked the
+//! same ones of the two, by how often their piece and destination did where
+//! the pawns stood the same, and right after each of the last two moves
+//! (CPW, "History Heuristic", sections "History Heuristic" and "Continuation
+//! History"), and by the threats of lesser pieces that they answer or walk
+//! into. Last come the captures that lose material. Every move after the
+//! first is searched with a null window first, and again with the full
+//! window only if it beats the best so far at a node of the principal
+//! variation (CPW, "Principal Variation Search"). Scores are fail-soft: a
+//! node may return a value outside its window.
 //!
 //! Draws follow the rules of chess, with one exception that is usual in
 //! search (CPW, "Repetitions"): a position that repeats one reached after
@@ -33,19 +36,22 @@
 //! takes precedence) and insufficient material apply everywhere, quiescence
 //! search included: its evasions of check can repeat positions too.
 //!
-//! Quiet moves late in the order are searched less deep at first, and at
-//! full depth only if they beat alpha (CPW, "Late Move Reductions"); near
-//! the horizon, those beyond a number growing with the depth are not
-//! searched at all (late-move pruning, CPW, "Futility Pruning", section "Move
-//! Count Based Pruning"). Nor are quiet moves near the horizon, other than
-//! checks, when the static evaluation lies too far below alpha for one to
-//! make up the difference (CPW, "Futility Pruning"), nor moves that lose
-//! more material by static exchange evaluation than a margin growing with
-//! the depth (SEE pruning). Near
-//! the horizon, a node whose static evaluation beats beta by a wide enough
-//! margin fails high at once (CPW, "Reverse Futility Pruning"). Both reverse
-//! futility and late-move pruning depend on whether the side to move is
-//! improving: whether its static evaluation has risen since its last move
+//! Late moves are searched less deep at first, and at full depth only if
+//! they beat alpha (CPW, "Late Move Reductions"): quiet moves the less the
+//! better their histories, captures by a share of that. The depth that is
+//! left to a quiet move decides whether it is searched at all. Near the
+//! horizon, those beyond a number growing with that depth are not (late-move
+//! pruning, CPW, "Futility Pruning", section "Move Count Based Pruning"),
+//! nor those, other than checks, for which the static evaluation lies too
+//! far below alpha for one move to make up the difference (CPW, "Futility
+//! Pruning"), nor those that lose more material by static exchange
+//! evaluation than a margin growing with the depth (SEE pruning), nor those
+//! whose histories are bad.
+//!
+//! Near the horizon, a node whose static evaluation beats beta by a wide
+//! enough margin fails high at once (CPW, "Reverse Futility Pruning"). Both
+//! reverse futility and late-move pruning depend on whether the side to move
+//! is improving: whether its static evaluation has risen since its last move
 //! (CPW, "Improving"). A node whose static evaluation lies far below alpha
 //! leaves the decision to the quiescence search (CPW, "Razoring").
 //!
@@ -56,16 +62,16 @@
 //! after the same last two moves (CPW, "Static Evaluation Correction
 //! History").
 //!
-//! The histories, quiet, capture, continuation and correction, carry over from one
-//! search to the next in the same game, those of moves losing a part of their
-//! weight, and start empty in a new one: see [`Histories`].
+//! The histories, quiet, capture, continuation and correction, carry over
+//! from one search to the next in the same game, those of moves losing a
+//! part of their weight, and start afresh in a new one: see [`Histories`].
 //!
 //! A node without a move from the transposition table is searched one ply
 //! shallower (CPW, "Internal Iterative Reductions"). Far from the horizon,
-//! the table's move is searched one ply deeper when a reduced search without
-//! it shows every other move clearly worse (CPW, "Singular Extensions");
-//! when that search instead shows another move reaching beta, the node fails
-//! high at once (CPW, "Multi-Cut").
+//! the table's move is searched deeper when a reduced search without it
+//! shows every other move clearly worse (CPW, "Singular Extensions"), by two
+//! plies where they are much worse; when that search instead shows another
+//! move reaching beta, the node fails high at once (CPW, "Multi-Cut").
 //!
 //! Off the principal variation, a capture that a reduced search shows
 //! beating beta by a margin makes the node fail high (CPW, "ProbCut").
@@ -73,8 +79,8 @@
 //! Away from the principal variation, a side that stands well enough may
 //! pass: if the opponent, moving twice in a row, still cannot bring the
 //! score below beta in a reduced search, the node fails high at once (CPW,
-//! "Null Move Pruning"). Each technique is added on its own, and kept only
-//! if it passes an SPRT test.
+//! "Null Move Pruning"). Techniques are added on their own or in groups, and
+//! kept only if an SPRT test passes.
 
 use std::cell::OnceCell;
 use std::sync::Arc;
@@ -1460,10 +1466,11 @@ impl<'a> Search<'a> {
         } else {
             Bound::Upper
         };
-        // The result corrects the static evaluation of positions with these
-        // pawns and these other pieces when it says something about it: out of check, with
-        // neither a capture nor a promotion as the best move, without a
-        // mate score, and only in the direction its bound allows.
+        // The result corrects the static evaluation of positions that share
+        // the pawns, pieces or last moves when it says something about it:
+        // out of check, with neither a capture nor a promotion as the best
+        // move, without a mate score, and only in the direction its bound
+        // allows.
         if let Some(eval) = eval_here
             && !restricted
             && best_move.is_none_or(is_quiet)
