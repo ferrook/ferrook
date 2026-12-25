@@ -50,11 +50,11 @@ use crate::simd;
 pub const HIDDEN: usize = 512;
 
 /// The hidden units of each side's layer that the threat and pawn-pair
-/// inputs feed: the first 128 (`train --threat-width 128`; header bytes
-/// 56-57 give a network's width, 0 when its threats feed every unit). A
-/// network's threat block must have this engine's width, so a network whose
-/// threats feed all 512 units does not load; one without threats does.
-pub const THREAT_WIDTH: usize = 128;
+/// inputs feed: the first ones, as many as `train --threat-width` says
+/// (header bytes 56-57 give a network's width, 0 when its threats feed every
+/// unit). A network's threat block must have this engine's width; one
+/// without threats loads too.
+pub const THREAT_WIDTH: usize = 256;
 const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(simd::DOT_STEP));
 /// The scale of the hidden layer's weights and biases.
 pub(crate) const QA: i32 = 255;
@@ -2681,11 +2681,11 @@ mod tests {
     fn network_hashes_cover_the_weights() {
         // A network's hash is that of its weights alone, so it is the same
         // with or without a header: the built-in one's, and the hash that
-        // crates/ferrook/networks/README.md records for clean-kb4-ob8-r1r10-sb320.
+        // crates/ferrook/networks/README.md records for clean-kb12-ls8-thr-k256-sb640-fin.
         assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
         if let Some(clean) = clean_network() {
             let clean = Network::from_bytes(&clean, "clean").unwrap();
-            assert_eq!(clean.hash, 0x4a1a_ff54_829c_7dea);
+            assert_eq!(clean.hash, 0x9bd6_b1ad_686f_b9b5);
         }
     }
 
