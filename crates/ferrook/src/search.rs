@@ -141,7 +141,16 @@ pub struct Search<'a> {
     stop: &'a AtomicBool,
     limits: &'a Limits,
     budget: Option<Budget>,
+    /// Set while the opponent is still thinking and this search ponders on
+    /// the reply it expects: the clock does not stop it then.
+    pondering: Option<&'a AtomicBool>,
+    /// The clock would not have started the iteration under way, so a
+    /// pondering search ends as soon as the opponent has moved.
+    overdue: bool,
     start: Instant,
+    /// The moment from which the budget counts: `start`, but for a fixed time
+    /// after pondering.
+    clock: Instant,
     /// Print `info` lines.
     verbose: bool,
     nodes: u64,
@@ -386,7 +395,10 @@ impl<'a> Search<'a> {
             stop,
             limits,
             budget: limits.budget(root.side_to_move()),
+            pondering: None,
+            overdue: false,
             start,
+            clock: start,
             verbose,
             nodes: 0,
             seldepth: 0,
@@ -439,6 +451,37 @@ impl<'a> Search<'a> {
         self.budget = None;
         self.shared_nodes = Some(nodes);
         self
+    }
+
+    /// Makes this main search, if it is to ponder, do so until `flag` is
+    /// cleared because the opponent has played the expected move. No limit of
+    /// time ends it before that. From then on it does what a search on the
+    /// clock would do that had started when the pondering did: with the time
+    /// that a move got while the opponent was thinking taken off its own,
+    /// every move gets about as much in all, and what is saved goes to the
+    /// moves to come. Only a fixed time for the move starts anew.
+    pub fn pondering(mut self, flag: &'a AtomicBool) -> Search<'a> {
+        if self.limits.ponder {
+            self.pondering = Some(flag);
+            // Without any limit nothing tells how long to go on after that.
+            self.overdue = self.limits.unlimited();
+        }
+        self
+    }
+
+    /// Whether the opponent is still thinking.
+    fn is_pondering(&mut self) -> bool {
+        let pondering = self
+            .pondering
+            .is_some_and(|flag| flag.load(Ordering::Relaxed));
+        if self.pondering.is_some() && !pondering {
+            self.pondering = None;
+            if self.budget.is_some_and(|budget| budget.fixed) {
+                self.clock = Instant::now();
+                self.overdue = false;
+            }
+        }
+        pondering
     }
 
     /// Makes this main search report the nodes its helpers count in
@@ -584,9 +627,11 @@ impl<'a> Search<'a> {
                 break;
             }
             if let Some(budget) = self.budget {
-                let elapsed = self.start.elapsed();
+                let pondering = self.is_pondering();
+                let elapsed = self.clock.elapsed();
                 let length = elapsed.saturating_sub(last_end);
-                if !budget.starts_another(elapsed, length, last_length, scale) {
+                self.overdue = !budget.starts_another(elapsed, length, last_length, scale);
+                if self.overdue && !pondering {
                     break;
                 }
                 last_end = elapsed;
@@ -2067,9 +2112,11 @@ impl<'a> Search<'a> {
         } else if self.nodes.is_multiple_of(1024) {
             self.publish_nodes();
             let out_of_time = self.completed_depth >= 1
-                && self
-                    .budget
-                    .is_some_and(|budget| self.start.elapsed() >= budget.hard);
+                && !self.is_pondering()
+                && (self.overdue
+                    || self
+                        .budget
+                        .is_some_and(|budget| self.clock.elapsed() >= budget.hard));
             if out_of_time || self.stop.load(Ordering::Relaxed) {
                 self.aborted = true;
             }

@@ -70,7 +70,9 @@ pub struct Limits {
     /// Search for a mate in this many moves.
     pub mate: Option<u32>,
     pub infinite: bool,
-    /// Search without a time limit until `ponderhit` or `stop`.
+    /// Search while the opponent is thinking, on the position after the move
+    /// expected of them. No limit of time ends the search before `ponderhit`;
+    /// `move_time` counts from there on, the clock's limits from the start.
     pub ponder: bool,
     /// Restrict the search to these root moves, in UCI notation.
     pub search_moves: Vec<String>,
@@ -199,10 +201,20 @@ pub fn time_scale(signs: Signs) -> f64 {
 }
 
 impl Limits {
+    /// Whether nothing says how long to search, not even that it is to go on
+    /// until `stop`.
+    pub fn unlimited(&self) -> bool {
+        !self.infinite
+            && self.budget(Color::White).is_none()
+            && self.depth.is_none()
+            && self.nodes.is_none()
+            && self.mate.is_none()
+    }
+
     /// The time budget for `side` to move, or `None` if the search has no
     /// time limit.
     pub fn budget(&self, side: Color) -> Option<Budget> {
-        if self.infinite || self.ponder {
+        if self.infinite {
             return None;
         }
         if let Some(move_time) = self.move_time {
@@ -401,16 +413,26 @@ mod tests {
             ..clock(1_000, 0, None)
         };
         assert_eq!(infinite.budget(Color::White), None);
+        // A pondering search plans as it would on its own clock.
+        let own = clock(1_000, 0, None);
         let ponder = Limits {
             ponder: true,
-            ..clock(1_000, 0, None)
+            ..own.clone()
         };
-        assert_eq!(ponder.budget(Color::White), None);
+        assert_eq!(ponder.budget(Color::White), own.budget(Color::White));
         let depth = Limits {
             depth: Some(5),
             ..Limits::default()
         };
         assert_eq!(depth.budget(Color::White), None);
+        for limits in [move_time, infinite, ponder, depth] {
+            assert!(!limits.unlimited());
+        }
+        let ponder = Limits {
+            ponder: true,
+            ..Limits::default()
+        };
+        assert!(ponder.unlimited());
     }
 
     #[test]

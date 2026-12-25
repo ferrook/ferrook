@@ -21,9 +21,11 @@
 //! own search ends, and plays its own move. Each thread keeps its own
 //! histories from one search to the next.
 //!
-//! Ferrook does not offer pondering. Should a GUI send `go ponder` anyway,
-//! the search runs without a time limit, and `ponderhit` ends it like
-//! `stop`, so the move comes at once.
+//! Each `bestmove` names the reply that the search expects, and a GUI that
+//! lets the engine ponder has it search the position after that reply with
+//! `go ponder` while the opponent thinks. `ponderhit` says that the opponent
+//! has played it: from then on the clock counts (see
+//! [`Search::pondering`]).
 
 use std::io::{self, BufRead};
 use std::sync::Arc;
@@ -100,6 +102,8 @@ struct Engine {
     show_wdl: bool,
     multi_pv: usize,
     stop: Arc<AtomicBool>,
+    /// Set from `go ponder` until `ponderhit`.
+    pondering: Arc<AtomicBool>,
     worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
 }
 
@@ -126,6 +130,7 @@ impl Engine {
             show_wdl: false,
             multi_pv: 1,
             stop: Arc::new(AtomicBool::new(false)),
+            pondering: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
     }
@@ -160,7 +165,14 @@ impl Engine {
                 self.stop_search();
                 self.go(args, received);
             }
-            "stop" | "ponderhit" => self.stop_search(),
+            "stop" => self.stop_search(),
+            "ponderhit" => {
+                self.pondering.store(false, Ordering::Relaxed);
+                // Wake a search that is holding its bestmove back.
+                if let Some(worker) = &self.worker {
+                    worker.thread().unpark();
+                }
+            }
             "setoption" => {
                 self.stop_search();
                 self.set_option(args);
@@ -257,7 +269,8 @@ impl Engine {
         // Threads added since the last search start with empty histories.
         histories.resize_with(self.threads, Histories::new);
         self.stop.store(false, Ordering::Relaxed);
-        let stop = Arc::clone(&self.stop);
+        self.pondering.store(limits.ponder, Ordering::Relaxed);
+        let (stop, pondering) = (Arc::clone(&self.stop), Arc::clone(&self.pondering));
         let position = self.position.clone();
         let history = self.history.clone();
         self.worker = Some(thread::spawn(move || {
@@ -282,21 +295,23 @@ impl Engine {
                     &table, main, &stop, &limits, &position, &history, start, true,
                 )
                 .with_helpers(&helper_nodes)
+                .pondering(&pondering)
                 .run(&position);
-                if limits.infinite || limits.ponder {
-                    // No bestmove before stop in these modes. Spurious
-                    // wake-ups just go around the loop.
-                    while !stop.load(Ordering::Relaxed) {
-                        thread::park();
-                    }
+                // No bestmove before stop in these modes, or before ponderhit
+                // in the second. Spurious wake-ups just go around the loop.
+                while !stop.load(Ordering::Relaxed)
+                    && (limits.infinite || pondering.load(Ordering::Relaxed))
+                {
+                    thread::park();
                 }
                 // The main search is over: stop the helpers.
                 stop.store(true, Ordering::Relaxed);
                 outcome
             });
-            match outcome.best_move {
-                Some(mv) => println!("bestmove {mv}"),
-                None => println!("bestmove 0000"),
+            match (outcome.best_move, outcome.pv.get(1)) {
+                (Some(mv), Some(reply)) => println!("bestmove {mv} ponder {reply}"),
+                (Some(mv), None) => println!("bestmove {mv}"),
+                (None, _) => println!("bestmove 0000"),
             }
             (table, histories)
         }));
@@ -338,6 +353,8 @@ impl Engine {
                 Ok(lines) => self.multi_pv = lines.clamp(1, MAX_MULTI_PV),
                 Err(_) => println!("info string ignoring MultiPV: {value} is not a number"),
             },
+            // The GUI says with it that it may send go ponder.
+            "ponder" => {}
             "evalfile" => {
                 if value.is_empty() || value == BUILT_IN_NETWORK {
                     crate::nnue::choose(None);
@@ -401,6 +418,7 @@ fn identify() {
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
     println!("option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}");
+    println!("option name Ponder type check default false");
     println!("option name EvalFile type string default {BUILT_IN_NETWORK}");
     println!("option name SyzygyPath type string default <empty>");
     println!(

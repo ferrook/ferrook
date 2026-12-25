@@ -354,14 +354,73 @@ fn holds_an_infinite_search_until_stop() {
 }
 
 #[test]
-fn ponderhit_ends_a_ponder_search() {
+fn a_ponder_search_waits_for_the_opponent() {
+    // Whether the search has run out of depth, has reached its limit or has
+    // none at all, its move comes after ponderhit, or after stop.
     let mut engine = Engine::start();
-    let fen = "8/8/8/4k3/8/8/8/4K3 w - - 0 1";
-    engine.send(&format!("position fen {fen}"));
-    engine.send("go ponder wtime 1000 btime 1000");
-    no_bestmove_for(&engine, Duration::from_millis(300));
+    let bare_kings = "8/8/8/4k3/8/8/8/4K3 w - - 0 1";
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    for (fen, limits, end) in [
+        (bare_kings, "wtime 1000 btime 1000", "ponderhit"),
+        (start, "wtime 1000 btime 1000", "ponderhit"),
+        (start, "wtime 10 btime 10", "stop"),
+        (start, "depth 2", "ponderhit"),
+        (start, "movetime 1", "ponderhit"),
+        (start, "", "ponderhit"),
+        (start, "", "stop"),
+    ] {
+        engine.send(&format!("position fen {fen}"));
+        engine.send(&format!("go ponder {limits}"));
+        no_bestmove_for(&engine, Duration::from_millis(150));
+        engine.send(end);
+        assert_legal(fen, best_move(&engine.until("bestmove")));
+    }
+}
+
+#[test]
+fn a_fixed_time_starts_with_ponderhit() {
+    let mut engine = Engine::start();
+    engine.send("position startpos");
+    engine.send("go ponder movetime 300");
+    no_bestmove_for(&engine, Duration::from_millis(400));
+    let hit = Instant::now();
     engine.send("ponderhit");
-    assert_legal(fen, best_move(&engine.until("bestmove")));
+    engine.until("bestmove");
+    // Less the 5 ms of Move Overhead.
+    assert!(hit.elapsed() >= Duration::from_millis(295));
+}
+
+#[test]
+fn after_ponderhit_the_search_goes_on_by_the_clock() {
+    // Four seconds are planned for the move: a quarter of a second in, the
+    // search has not had enough.
+    let mut engine = Engine::start();
+    engine.send("position startpos");
+    engine.send("go ponder wtime 100000 btime 100000");
+    no_bestmove_for(&engine, Duration::from_millis(100));
+    engine.send("ponderhit");
+    no_bestmove_for(&engine, Duration::from_millis(150));
+    engine.until("bestmove");
+}
+
+#[test]
+fn names_the_reply_to_ponder_on() {
+    let mut engine = Engine::start();
+    let start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+    engine.send(&format!("position fen {start}"));
+    engine.send("go depth 5");
+    let lines = engine.until("bestmove");
+    let words: Vec<&str> = lines[lines.len() - 1].split_whitespace().collect();
+    let ["bestmove", mv, "ponder", reply] = words[..] else {
+        panic!("{words:?}");
+    };
+    let mut position = Position::from_fen(start).unwrap();
+    position.play(position.parse_move(mv).expect("a legal move"));
+    assert!(position.parse_move(reply).is_some(), "{mv} {reply}");
+    // A mate leaves no reply.
+    engine.send("position fen 6k1/5ppp/8/8/8/8/8/R3K3 w - - 0 1");
+    engine.send("go depth 3");
+    assert_eq!(engine.until("bestmove").last().unwrap(), "bestmove a1a8");
 }
 
 /// The node count of a search, from the last `info` line before bestmove.
