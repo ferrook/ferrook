@@ -2766,10 +2766,21 @@ mod tests {
     /// know a bound for it, with its depth: a lower one with its move, or an
     /// upper one without ("").
     fn search_node(
+        line: (&str, &str),
+        depth: i32,
+        window: (Score, Score),
+        known: Option<(&str, Score, u8)>,
+    ) -> Score {
+        search_node_without(line, depth, window, known, None)
+    }
+
+    /// The same, as a singular extension searches a node: without one move.
+    fn search_node_without(
         (fen, moves): (&str, &str),
         depth: i32,
         (alpha, beta): (Score, Score),
         known: Option<(&str, Score, u8)>,
+        without: Option<&str>,
     ) -> Score {
         let named = |position: &Position, name: &str| {
             let moves = position.legal_moves();
@@ -2812,6 +2823,7 @@ mod tests {
             };
             table.store(position.key(), ply, found);
         }
+        search.excluded[ply] = without.map(|name| named(&position, name).unwrap());
         search.negamax(&position, depth, ply, alpha, beta, true)
     }
 
@@ -2829,6 +2841,11 @@ mod tests {
         ] {
             assert_eq!(search_node(again, depth, window, known), DRAW);
         }
+        // The search that asks what White has besides that move must not
+        // answer with it.
+        let window = (DRAW - 1, DRAW);
+        let others = search_node_without(again, 3, window, None, Some("b1c3"));
+        assert!(others < DRAW, "{others}");
     }
 
     #[test]

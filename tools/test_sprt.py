@@ -11,6 +11,7 @@ interim report before the final one. Run with
 `python3 -m unittest discover -s tools -p 'test_*.py'`.
 """
 
+import os
 import unittest
 from pathlib import Path
 
@@ -104,6 +105,21 @@ class ReadsItsInputs(unittest.TestCase):
         # the current drive.
         absolute = str(Path(Path.cwd().anchor, "opt", "fastchess"))
         self.assertEqual(sprt.program(absolute), absolute)
+
+    @unittest.skipIf(os.name == "nt", "Windows has no such limit")
+    def test_open_files(self):
+        import resource
+        before = resource.getrlimit(resource.RLIMIT_NOFILE)
+        try:
+            # Room for ten games, then enough for twenty: only raised, never
+            # lowered.
+            resource.setrlimit(resource.RLIMIT_NOFILE, (220, before[1]))
+            sprt.allow_files(20)
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE)[0], 340)
+            sprt.allow_files(1)
+            self.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE)[0], 340)
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, before)
 
 
 if __name__ == "__main__":

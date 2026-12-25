@@ -8,7 +8,7 @@
 //! one thread, without any time limit, so the node count depends only on the
 //! code and is the same on every machine. The last line has the form
 //! `<nodes> nodes <nps> nps`, which is what OpenBench parses. Commits that
-//! change the search or evaluation record the count as "Bench: <nodes>";
+//! change the search or evaluation record the count as `Bench: <nodes>`;
 //! commits that do not must leave it unchanged.
 
 use std::sync::atomic::AtomicBool;

@@ -2643,10 +2643,18 @@ mod tests {
         assert!(broken(50, &410u16.to_le_bytes()).is_ok(), "scale 410");
         assert!(broken(50, &99u16.to_le_bytes()).is_err(), "scale 99");
         assert!(broken(50, &1001u16.to_le_bytes()).is_err(), "scale 1001");
+        // What the stacks' layers read, in a network without stacks.
+        for flags in 1..=3 {
+            assert!(broken(58, &[flags]).is_err(), "flags {flags}, no stacks");
+        }
         assert!(broken(59, &[1]).is_err(), "bucket 3 of twice 2");
         assert!(broken(59, &[2]).is_err(), "queens");
+        let packed = broken(60, &[1]).err().unwrap();
+        assert!(packed.contains("pack --plain"), "{packed}");
         assert!(broken(60, &[2]).is_err(), "byte 60");
-        assert!(broken(63, &[1]).is_err(), "byte 63");
+        for at in [61, 62, 63] {
+            assert!(broken(at, &[1]).is_err(), "unused byte {at}");
+        }
         assert!(Network::from_bytes(&good[..good.len() - 64], "short").is_err());
     }
 

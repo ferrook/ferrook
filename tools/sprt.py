@@ -214,11 +214,33 @@ def claimed_bench(message):
     return int(claims[-1]) if claims else None
 
 
+# How many files fastchess has open for each game it plays, and how many beside:
+# it plays fewer games at once than asked for if it may not open so many.
+FILES_A_GAME, FILES_BESIDE = 12, 100
+
+
+def allow_files(games):
+    """Lets this process, and with it fastchess, open the files that `games`
+    games at once need, as far as the system allows: the usual limit of 1,024
+    is enough for some 80 games."""
+    import resource
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = FILES_A_GAME * games + FILES_BESIDE
+    unlimited = resource.RLIM_INFINITY
+    if soft != unlimited and soft < want:
+        allowed = want if hard == unlimited else min(want, hard)
+        resource.setrlimit(resource.RLIMIT_NOFILE, (allowed, hard))
+        if allowed < want:
+            print(f"only {allowed} open files allowed, {games} games need about {want}", flush=True)
+
+
 def prepare_platform():
     """On Windows, prints UTF-8 even into a pipe, as elsewhere, and keeps the
     machine from sleeping while the run lasts: by default Windows sleeps after
-    some hours without input, which would stop a long test."""
+    some hours without input, which would stop a long test. Elsewhere, lets
+    fastchess open enough files for a game on every core."""
     if os.name != "nt":
+        allow_files(os.cpu_count() or 1)
         return
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")
