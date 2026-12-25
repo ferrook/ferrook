@@ -79,6 +79,29 @@ impl<T> DerefMut for Pages<T> {
     }
 }
 
+/// Rows of weights: a copy of its own in large pages, or rows that lie in the
+/// program itself.
+///
+/// The system loads what lies in a program once for all processes that run
+/// it, so engines that play at the same time share such rows, in the
+/// processor's caches too. But they lie in pages of the usual size.
+pub enum Rows<T: 'static> {
+    Own(Pages<T>),
+    InProgram(&'static [T]),
+}
+
+impl<T> Deref for Rows<T> {
+    type Target = [T];
+
+    #[inline(always)]
+    fn deref(&self) -> &[T] {
+        match self {
+            Rows::Own(pages) => pages,
+            Rows::InProgram(rows) => rows,
+        }
+    }
+}
+
 /// Asks Linux to back `memory`, not written yet, with large pages. If it
 /// refuses, or has none to spare, the memory works as before.
 #[cfg(target_os = "linux")]

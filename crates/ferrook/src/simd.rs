@@ -35,11 +35,13 @@ use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, QW, THREAT_W
 /// activation again.
 const MAX_TERM: i64 = QA as i64 * MAX_OUTPUT_WEIGHT as i64 * QA as i64;
 
-/// Hints that a threat input's weights will be read soon (see [`prefetch`]).
+/// Hints that the weights of threat input `input`, a column of `columns`,
+/// will be read soon (see [`prefetch`]). It may lie beyond the last one.
 #[inline(always)]
-pub fn prefetch_column(column: &Layer8) {
-    for line in column.0.as_chunks::<64>().0 {
-        prefetch(line.as_ptr().cast());
+pub fn prefetch_column(columns: &[Layer8], input: usize) {
+    let column = columns.as_ptr().wrapping_add(input).cast::<u8>();
+    for start in (0..size_of::<Layer8>()).step_by(64) {
+        prefetch(column.wrapping_add(start));
     }
 }
 

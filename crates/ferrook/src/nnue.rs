@@ -43,7 +43,7 @@ use ferrook_core::threats::{self, ThreatList};
 use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
-use crate::memory::Pages;
+use crate::memory::{Pages, Rows};
 use crate::simd;
 
 /// The width of each side's hidden layer.
@@ -95,11 +95,22 @@ const MAX_STACK_WIDTH: usize = 64;
 
 /// The network built into the engine: `networks/default.bin`, as the build
 /// script unpacks it.
-static BUILT_IN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/default.nnue"));
+static BUILT_IN: &[u8] = &ALIGNED.0;
+static ALIGNED: &Aligned<[u8]> =
+    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/default.nnue")));
 
-/// The built-in network, read on first use.
+/// Something that starts where a cache line does, so that the rows of a
+/// network file's weights do too.
+#[repr(C, align(64))]
+struct Aligned<T: ?Sized>(T);
+
+/// The built-in network, read on first use. Its rows of weights are used
+/// where they lie, but on Linux copied into large pages (see [`Rows`]): one
+/// engine gains more by these there, and only many at once by sharing.
 static BUILT_IN_NETWORK: LazyLock<Arc<Network>> = LazyLock::new(|| {
-    Arc::new(Network::from_bytes(BUILT_IN, "built-in").expect("the built-in network is valid"))
+    let in_program = (!cfg!(target_os = "linux")).then_some(BUILT_IN);
+    let network = Network::read(BUILT_IN, "built-in", in_program);
+    Arc::new(network.expect("the built-in network is valid"))
 });
 
 /// The network chosen instead of the built-in one, if any: by the EvalFile
@@ -128,13 +139,39 @@ pub fn choose(network: Option<Network>) {
 
 /// A hidden layer, or a column of hidden weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(align(64))]
+#[repr(C, align(64))]
 pub struct Layer(pub [i16; HIDDEN]);
 
 /// A column of int8 hidden weights: a threat or pawn-pair input's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(align(64))]
+#[repr(C, align(64))]
 pub struct Layer8(pub [i8; THREAT_WIDTH]);
+
+/// A row of weights as a network file holds it.
+///
+/// # Safety
+///
+/// Any bytes must be a valid row.
+#[allow(unsafe_code)]
+unsafe trait Row {}
+
+// SAFETY: an array of integers, and nothing else, as its length is a
+// multiple of its alignment.
+#[allow(unsafe_code)]
+unsafe impl Row for Layer {}
+
+// SAFETY: as for `Layer`.
+#[allow(unsafe_code)]
+unsafe impl Row for Layer8 {}
+
+/// The rows that `bytes` are, where they lie; `None` if they do not start
+/// where a row must, or if this machine reads 16 bits the other way round.
+#[allow(unsafe_code)]
+fn rows_in<T: Row>(bytes: &'static [u8]) -> Option<&'static [T]> {
+    // SAFETY: any bytes are a valid row (see `Row`).
+    let (before, rows, after) = unsafe { bytes.align_to::<T>() };
+    (before.is_empty() && after.is_empty() && cfg!(target_endian = "little")).then_some(rows)
+}
 
 /// The weights of the network.
 pub struct Network {
@@ -162,7 +199,7 @@ pub struct Network {
     refreshes: bool,
     /// The hidden layer's weights, one column of [`HIDDEN`] per input,
     /// bucket after bucket.
-    hidden_weights: Pages<Layer>,
+    hidden_weights: Rows<Layer>,
     hidden_bias: Layer,
     /// The output weights of each output bucket: for the side to move's
     /// activations, then the other side's.
@@ -180,9 +217,8 @@ pub struct Network {
     /// which then take the place of the output layers.
     stacks: Option<Stacks>,
     /// In a network with threat inputs, their int8 columns: the threats,
-    /// then the pawn pairs (`ferrook_core::threats`), then a column of zeros
-    /// for [`threats::NO_INPUT`]; none otherwise.
-    threat_weights: Pages<Layer8>,
+    /// then the pawn pairs (`ferrook_core::threats`); none otherwise.
+    threat_weights: Rows<Layer8>,
 }
 
 /// The dense layers of a network of format 2, one stack per output bucket,
@@ -347,6 +383,16 @@ impl Network {
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
     pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Network, String> {
+        Network::read(bytes, name, None)
+    }
+
+    /// The same. If `in_program` is given, `bytes` again, which then lie in
+    /// the program, the network uses its rows of weights there.
+    fn read(
+        bytes: &[u8],
+        name: &str,
+        in_program: Option<&'static [u8]>,
+    ) -> Result<Network, String> {
         if bytes.get(..4) != Some(b"FRKN".as_slice()) {
             return Err(
                 "not a Ferrook network file: the networks of Ferrook 0.1 and 0.2 have \
@@ -483,12 +529,29 @@ impl Network {
         // threat columns if any, the rest.
         let (head, tail) = weights.split_at(2 * bucketed * HIDDEN);
         let (threat_block, rest) = tail.split_at(threat_bytes);
-        let mut values = head
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .chain(rest.as_chunks::<2>().0)
-            .map(|&pair| i16::from_le_bytes(pair));
+        fn numbers(bytes: &[u8]) -> impl Iterator<Item = i16> {
+            let pairs = bytes.as_chunks::<2>().0.iter();
+            pairs.map(|&pair| i16::from_le_bytes(pair))
+        }
+        // The rows of a narrower network lack units, so they cannot be used
+        // where they lie.
+        let in_program = in_program
+            .filter(|_| hidden == HIDDEN)
+            .map(|bytes| bytes[HEADER..].split_at(head.len()));
+        let hidden_weights = match in_program.and_then(|(head, _)| rows_in::<Layer>(head)) {
+            Some(rows) => Rows::InProgram(rows),
+            None => {
+                let mut rows = Pages::new(bucketed, || Layer([0; HIDDEN]));
+                let mut values = numbers(head);
+                for row in rows.iter_mut() {
+                    for (slot, value) in row.0[..hidden].iter_mut().zip(&mut values) {
+                        *slot = value;
+                    }
+                }
+                Rows::Own(rows)
+            }
+        };
+        let mut values = numbers(rest);
         let mut layer = || {
             let mut layer = Layer([0; HIDDEN]);
             for (slot, value) in layer.0.iter_mut().zip(&mut values) {
@@ -496,16 +559,18 @@ impl Network {
             }
             layer
         };
-        let hidden_weights: Box<[Layer]> = (0..bucketed).map(|_| layer()).collect();
         let hidden_bias = layer();
-        let no_input = (!threat_block.is_empty()).then_some(Layer8([0; THREAT_WIDTH]));
-        let threat_weights: Box<[Layer8]> = threat_block
-            .as_chunks::<THREAT_WIDTH>()
-            .0
-            .iter()
-            .map(|column| Layer8(column.map(|byte| byte as i8)))
-            .chain(no_input)
-            .collect();
+        let threat_rows = in_program.map(|(_, tail)| &tail[..threat_bytes]);
+        let threat_weights = match threat_rows.and_then(rows_in::<Layer8>) {
+            Some(rows) => Rows::InProgram(rows),
+            None => {
+                let columns = threat_block.as_chunks::<THREAT_WIDTH>().0.iter();
+                let columns: Box<[Layer8]> = columns
+                    .map(|column| Layer8(column.map(|byte| byte as i8)))
+                    .collect();
+                Rows::Own(Pages::copy_of(&columns))
+            }
+        };
         let (output_weights, output_bias, stacks) = if format == FORMAT_STACKS {
             let mut rest = &rest[2 * HIDDEN..];
             let mut bytes = |count: usize| -> Box<[i8]> {
@@ -553,7 +618,7 @@ impl Network {
             queens,
             mirrored,
             refreshes: bucket_count > 1 || mirrored,
-            hidden_weights: Pages::copy_of(&hidden_weights),
+            hidden_weights,
             hidden_bias,
             output_weights,
             output_bias,
@@ -561,7 +626,7 @@ impl Network {
             outputs,
             scale: i32::from(scale),
             stacks,
-            threat_weights: Pages::copy_of(&threat_weights),
+            threat_weights,
         };
         network.check_bounds()?;
         Ok(network)
@@ -1074,7 +1139,7 @@ impl ThreatSums {
         change.play(board, list);
         for side in Color::ALL {
             list.number(side, mirrors[side.index()], |input| {
-                simd::prefetch_column(&network.threat_weights[input]);
+                simd::prefetch_column(&network.threat_weights, input);
             });
         }
         for side in Color::ALL {
@@ -2610,6 +2675,18 @@ mod tests {
         let mut huge = BUILT_IN.to_vec();
         huge[HEADER..HEADER + 2].copy_from_slice(&2_000i16.to_le_bytes());
         assert!(Network::from_bytes(&huge, "huge").is_err());
+    }
+
+    #[test]
+    fn rows_used_where_they_lie_are_the_files() {
+        let copied = Network::read(BUILT_IN, "copied", None).unwrap();
+        let lying = Network::read(BUILT_IN, "in the program", Some(BUILT_IN)).unwrap();
+        assert!(matches!(lying.hidden_weights, Rows::InProgram(_)));
+        assert!(matches!(lying.threat_weights, Rows::InProgram(_)));
+        assert!(lying.hidden_weights[..] == copied.hidden_weights[..]);
+        assert!(lying.threat_weights[..] == copied.threat_weights[..]);
+        assert_eq!(lying.hidden_bias, copied.hidden_bias);
+        assert_eq!(lying.hash, copied.hash);
     }
 
     #[test]
