@@ -149,6 +149,95 @@ fn searches_to_a_depth_and_plays_a_legal_move() {
     assert_legal(&format!("{start} moves e2e4 e7e5"), best_move(&lines));
 }
 
+/// The first move of an info line's line of play, and its score.
+fn first_move_and_score(line: &str) -> (&str, i32) {
+    let after = |word: &str| {
+        let mut words = line.split_whitespace();
+        words
+            .find(|&other| other == word)
+            .and_then(|_| words.next())
+    };
+    let score = after("cp").expect("a score in centipawns");
+    (after("pv").expect("a line"), score.parse().unwrap())
+}
+
+#[test]
+fn several_lines_come_with_the_best_first() {
+    let mut engine = Engine::start();
+    engine.send("setoption name MultiPV value 3");
+    engine.send("position startpos moves e2e4 e7e5");
+    engine.send("go depth 7");
+    let lines = engine.until("bestmove");
+    let last: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.starts_with("info depth 7 "))
+        .collect();
+    // More where the search takes seconds: then each is shown at once, and
+    // again with the next.
+    assert!(last.len() >= 3, "{lines:?}");
+    let mut found = Vec::new();
+    for (index, line) in last[last.len() - 3..].iter().enumerate() {
+        assert!(line.contains(&format!(" multipv {} ", index + 1)), "{line}");
+        found.push(first_move_and_score(line));
+    }
+    assert_eq!(found[0].0, best_move(&lines));
+    assert!(found.is_sorted_by(|a, b| a.1 >= b.1), "{found:?}");
+    assert!(found[0].0 != found[1].0 && found[0].0 != found[2].0 && found[1].0 != found[2].0);
+
+    // Where there are fewer moves, each has its line.
+    engine.send("position fen 7k/8/8/8/8/8/r7/4K3 w - - 0 1");
+    engine.send("go depth 3");
+    let lines = engine.until("bestmove");
+    let count = |lines: &[String], start: &str| {
+        let with = lines.iter().filter(|line| line.starts_with(start));
+        with.count()
+    };
+    assert_eq!(count(&lines, "info depth 3 "), 2, "{lines:?}");
+
+    // One line has no number.
+    engine.send("setoption name MultiPV value 1");
+    engine.send("go depth 3");
+    let lines = engine.until("bestmove");
+    assert_eq!(count(&lines, "info depth 3 "), 1, "{lines:?}");
+    assert!(
+        lines.iter().all(|line| !line.contains("multipv")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn lines_of_the_iteration_before_come_last() {
+    // Limits that cut iterations short: the lines still missing are the last
+    // iteration's, and come after the new ones however good their scores
+    // were, since the first new line has searched their moves again.
+    let mut engine = Engine::start();
+    engine.send("setoption name MultiPV value 4");
+    let mut mixed = 0;
+    // An unoptimised engine is some thirty times slower.
+    let (steps, step) = if cfg!(debug_assertions) {
+        (12, 500)
+    } else {
+        (24, 5_000)
+    };
+    for nodes in (1..=steps).map(|n| n * step) {
+        engine.send("ucinewgame");
+        engine.send("position fen 5rk1/p1p3q1/2Qpb2p/2b1N1p1/2P1p3/2P3BP/Pr3PP1/R4RK1 w - - 0 20");
+        engine.send(&format!("go nodes {nodes}"));
+        let lines = engine.until("bestmove");
+        let block: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.contains(" multipv "))
+            .collect();
+        let block = &block[block.len() - 4..];
+        let depth = |line: &str| -> u32 { line.split(' ').nth(2).unwrap().parse().unwrap() };
+        let depths: Vec<u32> = block.iter().map(|line| depth(line)).collect();
+        assert!(depths.is_sorted_by(|a, b| a >= b), "{nodes}: {block:?}");
+        assert_eq!(first_move_and_score(block[0]).0, best_move(&lines));
+        mixed += u32::from(depths[0] != depths[3]);
+    }
+    assert!(mixed > 5, "{mixed} iterations were cut short");
+}
+
 #[test]
 fn finds_and_reports_a_mate() {
     let mut engine = Engine::start();
@@ -468,4 +557,17 @@ fn the_tablebases_rank_the_root_and_cut_the_search() {
     let lines = engine.until("bestmove");
     assert_eq!(best_move(&lines), "f4c4", "{lines:?}");
     assert_eq!(last_centipawns(&lines), Some(30_000), "{lines:?}");
+    // With several lines, the only move that wins comes first, and the others
+    // are the draws they are.
+    engine.send("setoption name MultiPV value 4");
+    engine.send("position fen 8/8/8/3k4/8/8/3KP3/8 w - - 0 1");
+    engine.send("go depth 6");
+    let lines = engine.until("bestmove");
+    assert_eq!(best_move(&lines), "d2d3", "{lines:?}");
+    let scores: Vec<i32> = lines
+        .iter()
+        .filter(|line| line.starts_with("info depth 6 "))
+        .map(|line| first_move_and_score(line).1)
+        .collect();
+    assert_eq!(scores, [30_000, 0, 0, 0], "{lines:?}");
 }

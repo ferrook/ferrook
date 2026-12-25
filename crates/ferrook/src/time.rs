@@ -91,6 +91,9 @@ pub struct Limits {
     /// Whether the info lines also say how often such a score wins, draws
     /// and loses: the UCI_ShowWDL option.
     pub show_wdl: bool,
+    /// How many of the root's moves get a line of their own, the best ones:
+    /// the MultiPV option. 0 counts as 1.
+    pub multi_pv: usize,
 }
 
 /// How long the search may run.

@@ -83,6 +83,7 @@
 //! kept only if an SPRT test passes.
 
 use std::cell::OnceCell;
+use std::cmp::Reverse;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -125,6 +126,16 @@ pub struct Outcome {
     pub nodes: u64,
 }
 
+/// A line of play from the root, as an info line reports it.
+#[derive(Clone, Debug)]
+struct Line {
+    /// The iteration that found it, and the deepest ply that this reached.
+    depth: u32,
+    seldepth: usize,
+    score: Score,
+    pv: Vec<Move>,
+}
+
 pub struct Search<'a> {
     table: &'a TranspositionTable,
     stop: &'a AtomicBool,
@@ -154,6 +165,14 @@ pub struct Search<'a> {
     /// The last root move that raised alpha in the current iteration, with its
     /// score, for an iteration that is cut short.
     root_best: Option<(Move, Score)>,
+    /// The moves that this iteration's earlier lines start with, which the
+    /// line under way leaves out. Empty unless MultiPV asks for more lines
+    /// than one.
+    left_out: Vec<Move>,
+    /// The best move of the last iteration, for the first line of the next to
+    /// start with. Only set for more lines than one: with one, it is the move
+    /// in the table.
+    first: Option<Move>,
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_length: [usize; MAX_PLY],
     histories: &'a mut Histories,
@@ -196,14 +215,14 @@ pub struct Search<'a> {
     network: Arc<Network>,
     /// The Syzygy tablebases loaded when the search began, if any.
     tablebases: Option<Arc<Tablebases>>,
-    /// Whether the tablebases ranked the root's moves; the search then keeps
-    /// to the best-ranked ones and probes no further.
-    root_in_tablebases: bool,
+    /// The tablebases' rank for each of the root's moves, the best first, and
+    /// their score for it; empty if they did not rank them. If they did, the
+    /// search keeps to the best-ranked ones and probes no further, and the
+    /// info lines report the tables' score instead of the search's own,
+    /// unless that is a mate.
+    root_ranks: Vec<(i32, Score)>,
     /// Tablebase probes that found a result, for the info lines' `tbhits`.
     tb_hits: u64,
-    /// The tables' score for the root, when they ranked its moves: the info
-    /// lines report it instead of the search's own, unless that is a mate.
-    root_tb_score: Option<Score>,
     /// The points on the board at the root, which decide what a score is
     /// worth.
     root_points: u32,
@@ -353,9 +372,12 @@ impl<'a> Search<'a> {
             chosen
         };
         let tablebases = tablebase::current();
-        let root_ranking = tablebases.as_deref().and_then(|tablebases| {
-            rank_root_moves(tablebases, root, history, limits, &mut root_moves)
-        });
+        let (tb_hits, root_ranks) = tablebases
+            .as_deref()
+            .and_then(|tablebases| {
+                rank_root_moves(tablebases, root, history, limits, &mut root_moves)
+            })
+            .unwrap_or_default();
         let mut keys = history.to_vec();
         keys.push(root.key());
         let network = nnue::current();
@@ -378,6 +400,8 @@ impl<'a> Search<'a> {
             root_nodes: vec![0; root_moves.len()],
             root_moves,
             root_best: None,
+            left_out: Vec::new(),
+            first: None,
             pv: Box::new([[Move::default(); MAX_PLY]; MAX_PLY]),
             pv_length: [0; MAX_PLY],
             histories,
@@ -396,9 +420,8 @@ impl<'a> Search<'a> {
             cache: Cache::new(&network),
             network,
             tablebases,
-            root_in_tablebases: root_ranking.is_some(),
-            tb_hits: root_ranking.map_or(0, |(probes, _)| probes),
-            root_tb_score: root_ranking.map(|(_, score)| score),
+            root_ranks,
+            tb_hits,
             root_points: chances::points(root),
             helper: false,
             shared_nodes: None,
@@ -478,6 +501,9 @@ impl<'a> Search<'a> {
         let mut last_end = Duration::ZERO;
         let mut last_length = None;
         let mut previous = DRAW;
+        // How many lines to find, and the last iteration's, the best first.
+        let count = self.limits.multi_pv.clamp(1, self.root_moves.len());
+        let mut lines = Vec::new();
         // How many iterations in a row kept the best move, and how much of
         // the soft limit to use (see time::time_scale).
         let mut best = None;
@@ -500,28 +526,29 @@ impl<'a> Search<'a> {
                         self.pv[0][0] = mv;
                         self.pv_length[0] = 1;
                     }
+                    let line = self.line(depth, score);
                     outcome = Outcome {
                         best_move: Some(mv),
                         score,
-                        pv: self.pv[0][..self.pv_length[0]].to_vec(),
+                        pv: line.pv.clone(),
                         nodes: self.nodes,
                     };
-                    if self.verbose {
-                        self.report(depth, score);
-                    }
+                    self.report(&completed(vec![line], &lines, count));
                 }
                 break;
             }
+            lines = self.other_lines(root, depth, self.line(depth, score), &lines, count);
+            let Line { score, ref pv, .. } = lines[0];
             let drop = if depth > 1 && previous.abs() < MATE_BOUND && score.abs() < MATE_BOUND {
                 previous - score
             } else {
                 0
             };
             previous = score;
-            if best == Some(self.pv[0][0]) {
+            if best == Some(pv[0]) {
                 stable += 1;
             } else {
-                best = Some(self.pv[0][0]);
+                best = Some(pv[0]);
                 stable = 0;
             }
             if depth >= time::TIME_SCALE_MIN_DEPTH {
@@ -529,24 +556,24 @@ impl<'a> Search<'a> {
                     stable,
                     drop,
                     doubt: self.evals[0].map(|eval| score - eval),
-                    effort: self.effort(self.pv[0][0]),
+                    effort: self.effort(pv[0]),
                     predicted,
                 });
             }
             self.completed_depth = depth;
+            self.first = best.filter(|_| count > 1);
             outcome = Outcome {
-                best_move: Some(self.pv[0][0]),
+                best_move: best,
                 score,
-                pv: self.pv[0][..self.pv_length[0]].to_vec(),
+                pv: pv.clone(),
                 nodes: self.nodes,
             };
-            if self.verbose {
-                self.report(depth, score);
-            }
-            if self
-                .limits
-                .soft_nodes
-                .is_some_and(|soft| self.nodes >= soft)
+            self.report(&lines);
+            if self.aborted
+                || self
+                    .limits
+                    .soft_nodes
+                    .is_some_and(|soft| self.nodes >= soft)
             {
                 break;
             }
@@ -582,6 +609,89 @@ impl<'a> Search<'a> {
             println!("info nodes {nodes} nps {nps} time {millis}");
         }
         outcome
+    }
+
+    /// The line that the search of the root to `depth` has just found.
+    fn line(&self, depth: u32, score: Score) -> Line {
+        Line {
+            depth,
+            seldepth: self.seldepth.max(depth as usize),
+            score,
+            pv: self.pv[0][..self.pv_length[0]].to_vec(),
+        }
+    }
+
+    /// This iteration's lines, the best first: `first`, and the next best
+    /// ones up to `count`, each from a search without the moves that those
+    /// before it start with. `last` holds the last iteration's lines, whose
+    /// scores are the guesses for these, and which take the place of those
+    /// that a limit cuts off.
+    fn other_lines(
+        &mut self,
+        root: &Position,
+        depth: u32,
+        first: Line,
+        last: &[Line],
+        count: usize,
+    ) -> Vec<Line> {
+        let mut lines = vec![first];
+        while lines.len() < count {
+            let (guess, before) = (lines[0].score, &lines[lines.len() - 1]);
+            self.left_out.push(before.pv[0]);
+            self.seldepth = 0;
+            let guess = last.get(lines.len()).map_or(guess, |line| line.score);
+            let score = self.aspiration(root, depth as i32, guess);
+            if self.aborted {
+                break;
+            }
+            lines.push(self.line(depth, score));
+            // In a long search every line counts as soon as it is there.
+            if lines.len() < count && self.start.elapsed() >= LONG_SEARCH {
+                self.report(&completed(self.in_order(lines.clone()), last, count));
+            }
+        }
+        self.left_out.clear();
+        // The last iteration's lines come after this one's, whatever their
+        // scores: this one's first line has searched their moves too.
+        completed(self.in_order(lines), last, count)
+    }
+
+    /// The lines with the best first, which need not be the first found: the
+    /// table has learned more since. Where the tablebases have ranked the
+    /// moves, their rank comes before the search's score.
+    fn in_order(&self, mut lines: Vec<Line>) -> Vec<Line> {
+        lines.sort_by_key(|line| {
+            let rank = self.ranked(line.pv[0]).map(|(rank, _)| rank);
+            Reverse((rank, line.score))
+        });
+        lines
+    }
+
+    /// The tablebases' rank and score for a move at the root, if they ranked
+    /// the root's moves.
+    fn ranked(&self, mv: Move) -> Option<(i32, Score)> {
+        let index = self.root_moves.iter().position(|&other| other == mv)?;
+        self.root_ranks.get(index).copied()
+    }
+
+    /// The root's moves for the line under way: those that no earlier line
+    /// starts with, and of these only the best-ranked, if the tablebases have
+    /// ranked them.
+    fn candidates(&self) -> MoveList {
+        let mut list = MoveList::new();
+        let mut best = None;
+        for (index, mv) in self.root_moves.iter().enumerate() {
+            if self.left_out.contains(mv) {
+                continue;
+            }
+            let rank = self.root_ranks.get(index).map(|&(rank, _)| rank);
+            // The ranks fall from the first move to the last.
+            if list.is_empty() || rank == best {
+                best = rank;
+                list.push(*mv);
+            }
+        }
+        list
     }
 
     /// The share of this thread's nodes that went into the root move `best`.
@@ -696,11 +806,12 @@ impl<'a> Search<'a> {
             floor = DRAW;
         }
         // A search of only some of the root's moves does not tell what the
-        // position is worth: it has a table entry of its own, and corrects no
-        // evaluation.
-        let restricted = root && !self.limits.search_moves.is_empty();
+        // position is worth: it has a table entry of its own, as has each
+        // further line of several, and corrects no evaluation.
+        let line = if root { self.left_out.len() as u64 } else { 0 };
+        let restricted = root && (line > 0 || !self.limits.search_moves.is_empty());
         let key = if restricted {
-            !position.key()
+            (!position.key()).wrapping_add(line.wrapping_mul(LINE_KEYS))
         } else {
             position.key()
         };
@@ -734,7 +845,7 @@ impl<'a> Search<'a> {
         // node's result, a loss its ceiling.
         let mut tablebase_ceiling = None;
         if !root
-            && !self.root_in_tablebases
+            && self.root_ranks.is_empty()
             && excluded.is_none()
             && position.halfmove_clock() == 0
             && position.castling_rights().is_empty()
@@ -783,11 +894,7 @@ impl<'a> Search<'a> {
         // is stalemated.
         let in_check = position.in_check();
         let generated = if root {
-            let mut list = MoveList::new();
-            for &mv in &self.root_moves {
-                list.push(mv);
-            }
-            Some(list)
+            Some(self.candidates())
         } else {
             in_check.then(|| position.legal_moves())
         };
@@ -956,7 +1063,10 @@ impl<'a> Search<'a> {
             near_miss = score > beta - tune::null_move_near_miss();
         }
 
-        let table_move = hit.and_then(|hit| hit.best_move);
+        let table_move = self
+            .first
+            .filter(|_| root && self.left_out.is_empty())
+            .or_else(|| hit.and_then(|hit| hit.best_move));
 
         // ProbCut: off the principal variation, a capture that wins enough
         // material to lift the evaluation past a raised beta, and that a
@@ -1360,7 +1470,12 @@ impl<'a> Search<'a> {
                 score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, false);
             }
             self.keys.pop();
-            if root && let Some(index) = self.root_moves.iter().position(|&m| m == mv) {
+            // Only the first line's: the others' say nothing about how sure
+            // its move is.
+            if root
+                && self.left_out.is_empty()
+                && let Some(index) = self.root_moves.iter().position(|&m| m == mv)
+            {
                 self.root_nodes[index] += self.nodes - nodes_before;
             }
             if self.aborted {
@@ -1978,61 +2093,95 @@ impl<'a> Search<'a> {
         tablebases.probe_wdl(position)
     }
 
-    fn report(&self, depth: u32, score: Score) {
+    fn report(&self, lines: &[Line]) {
+        if !self.verbose {
+            return;
+        }
         let elapsed = self.start.elapsed();
         let millis = elapsed.as_millis();
         let nodes = self.total_nodes();
         let nps = (u128::from(nodes) * 1000) / millis.max(1);
-        let pv: Vec<String> = self.pv[0][..self.pv_length[0]]
-            .iter()
-            .map(Move::to_string)
-            .collect();
+        let hashfull = self.table.hashfull();
         // This thread's tablebase hits, when tables are loaded.
         let tb_hits = match self.tablebases {
             Some(_) => format!(" tbhits {}", self.tb_hits),
             None => String::new(),
         };
-        // With the root in the tables, their verdict, unless the search has
-        // found a mate, which says more.
-        let (shown, [win, draw, loss]) = match self.root_tb_score {
-            Some(tables) if score.abs() < MATE_BOUND => (tables, chances::of_verdict(tables)),
-            _ => (
-                chances::centipawns(score, self.root_points),
-                chances::win_draw_loss(score, self.root_points),
-            ),
-        };
-        let wdl = if self.limits.show_wdl {
-            format!(" wdl {win} {draw} {loss}")
-        } else {
-            String::new()
-        };
-        println!(
-            "info depth {depth} seldepth {} score {}{wdl} nodes {} nps {nps} hashfull {}{tb_hits} time {millis} pv {}",
-            self.seldepth.max(depth as usize),
-            uci_score(shown),
-            nodes,
-            self.table.hashfull(),
-            pv.join(" ")
-        );
+        for (index, line) in lines.iter().enumerate() {
+            let Line {
+                depth,
+                seldepth,
+                score,
+                ref pv,
+            } = *line;
+            let number = if self.limits.multi_pv > 1 {
+                format!(" multipv {}", index + 1)
+            } else {
+                String::new()
+            };
+            // With the root in the tables, their verdict, unless the search has
+            // found a mate, which says more.
+            let (shown, [win, draw, loss]) = match self.ranked(pv[0]) {
+                Some((_, tables)) if score.abs() < MATE_BOUND => {
+                    (tables, chances::of_verdict(tables))
+                }
+                _ => (
+                    chances::centipawns(score, self.root_points),
+                    chances::win_draw_loss(score, self.root_points),
+                ),
+            };
+            let wdl = if self.limits.show_wdl {
+                format!(" wdl {win} {draw} {loss}")
+            } else {
+                String::new()
+            };
+            let pv: Vec<String> = pv.iter().map(Move::to_string).collect();
+            println!(
+                "info depth {depth} seldepth {seldepth}{number} score {}{wdl} nodes {nodes} nps {nps} hashfull {hashfull}{tb_hits} time {millis} pv {}",
+                uci_score(shown),
+                pv.join(" ")
+            );
+        }
     }
 }
+
+/// `lines`, filled up to `count` with those of the last iteration that start
+/// with other moves.
+fn completed(mut lines: Vec<Line>, last: &[Line], count: usize) -> Vec<Line> {
+    for line in last {
+        if lines.len() < count && lines.iter().all(|other| other.pv[0] != line.pv[0]) {
+            lines.push(line.clone());
+        }
+    }
+    lines
+}
+
+/// A search with several lines reports each one as soon as it is found,
+/// not all of an iteration's together, after this time (as Stockfish did up
+/// to version 16.1).
+const LONG_SEARCH: Duration = Duration::from_secs(3);
+
+/// Keeps the table entries of the root's several lines apart: any large odd
+/// number.
+const LINE_KEYS: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// How much deeper than its node a tablebase result is stored in the
 /// table: it is exact, and should outlast ordinary entries.
 const TABLEBASE_DEPTH: i32 = 6;
 
-/// Keeps, of `root_moves`, those the tablebases rank best for `root`, if
-/// they cover it and the probe limit allows: by DTZ where the DTZ tables are
-/// there, which also makes progress towards a win, else by WDL. Returns how
-/// many moves they ranked and their score for the best (see
-/// [`tablebase::root_score`]), or `None` if they did not rank them.
+/// Puts `root_moves` in the order of the tablebases' ranks for `root`, the
+/// best first, if they cover it and the probe limit allows: by DTZ where the
+/// DTZ tables are there, which also makes progress towards a win, else by
+/// WDL. Returns how many moves they ranked, and each root move's rank and
+/// score (see [`tablebase::root_score`]), or `None` if they did not rank
+/// them.
 fn rank_root_moves(
     tablebases: &Tablebases,
     root: &Position,
     history: &[u64],
     limits: &Limits,
     root_moves: &mut Vec<Move>,
-) -> Option<(u64, Score)> {
+) -> Option<(u64, Vec<(i32, Score)>)> {
     let limit = tablebases
         .max_pieces()
         .min(limits.syzygy_probe_limit as usize);
@@ -2056,17 +2205,15 @@ fn rank_root_moves(
     let ranked = tablebases
         .root_probe_dtz(root, has_repeated, limits.syzygy_rule50)
         .or_else(|| tablebases.root_probe_wdl(root, limits.syzygy_rule50))?;
-    let best_move = ranked
+    let of = |mv: &Move| ranked.iter().find(|ranked| ranked.mv == *mv);
+    root_moves.retain(|mv| of(mv).is_some());
+    root_moves.sort_by_key(|mv| Reverse(of(mv).map(|ranked| ranked.rank)));
+    let ranks = root_moves
         .iter()
-        .filter(|ranked| root_moves.contains(&ranked.mv))
-        .max_by_key(|ranked| ranked.rank)?;
-    let (best, score) = (best_move.rank, tablebase::root_score(best_move.score));
-    root_moves.retain(|mv| {
-        ranked
-            .iter()
-            .any(|ranked| ranked.mv == *mv && ranked.rank == best)
-    });
-    Some((ranked.len() as u64, score))
+        .filter_map(of)
+        .map(|ranked| (ranked.rank, tablebase::root_score(ranked.score)))
+        .collect();
+    Some((ranked.len() as u64, ranks))
 }
 
 /// Whether the last of `keys` draws by repetition. It does if it repeats a
@@ -3424,6 +3571,40 @@ mod tests {
         .run(&position);
         assert!(outcome.best_move.is_some());
         assert!(outcome.nodes <= 1_000);
+    }
+
+    #[test]
+    fn several_lines_can_be_cut_short_anywhere() {
+        let position =
+            Position::from_fen("r1bq1rk1/pp2bppp/2n1pn2/3p4/2PP4/2N2N2/PP2BPPP/R1BQ1RK1 w - - 0 9")
+                .unwrap();
+        let stop = AtomicBool::new(false);
+        // An unoptimised build is some thirty times slower.
+        let steps = if cfg!(debug_assertions) { 15 } else { 39 };
+        for nodes in (1..=steps).map(|step| step * step * 25) {
+            let table = TranspositionTable::new(1);
+            let limits = Limits {
+                nodes: Some(nodes),
+                multi_pv: 4,
+                ..Limits::default()
+            };
+            let outcome = Search::new(
+                &table,
+                &mut Histories::new(),
+                &stop,
+                &limits,
+                &position,
+                &[],
+                Instant::now(),
+                false,
+            )
+            .run(&position);
+            assert!(position.is_legal(outcome.best_move.unwrap()));
+            // Empty if not even the first iteration's first line is there.
+            let first = outcome.pv.first().copied();
+            assert!(first.is_none() || first == outcome.best_move);
+            assert!(outcome.nodes <= nodes);
+        }
     }
 
     #[test]

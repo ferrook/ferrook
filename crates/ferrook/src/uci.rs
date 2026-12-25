@@ -40,6 +40,8 @@ use crate::tt::TranspositionTable;
 const DEFAULT_HASH: usize = 16;
 const MAX_HASH: usize = 65_536;
 const MAX_THREADS: usize = 256;
+/// More than any position has moves (218).
+const MAX_MULTI_PV: usize = 256;
 const MAX_MOVE_OVERHEAD: u64 = 5_000;
 /// The largest Syzygy tables there are, and SyzygyProbeLimit's default.
 const MAX_SYZYGY_PIECES: u32 = 7;
@@ -94,8 +96,9 @@ struct Engine {
     syzygy_probe_limit: u32,
     syzygy_probe_depth: u32,
     syzygy_rule50: bool,
-    /// The UCI_ShowWDL option.
+    /// The UCI_ShowWDL and MultiPV options.
     show_wdl: bool,
+    multi_pv: usize,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
 }
@@ -121,6 +124,7 @@ impl Engine {
             syzygy_probe_depth: 1,
             syzygy_rule50: true,
             show_wdl: false,
+            multi_pv: 1,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -244,6 +248,7 @@ impl Engine {
         limits.syzygy_probe_depth = self.syzygy_probe_depth;
         limits.syzygy_rule50 = self.syzygy_rule50;
         limits.show_wdl = self.show_wdl;
+        limits.multi_pv = self.multi_pv;
         let table = self
             .table
             .take()
@@ -329,6 +334,10 @@ impl Engine {
                 Ok(threads) => self.threads = threads.clamp(1, MAX_THREADS),
                 Err(_) => println!("info string ignoring Threads: {value} is not a number"),
             },
+            "multipv" => match value.trim().parse::<usize>() {
+                Ok(lines) => self.multi_pv = lines.clamp(1, MAX_MULTI_PV),
+                Err(_) => println!("info string ignoring MultiPV: {value} is not a number"),
+            },
             "evalfile" => {
                 if value.is_empty() || value == BUILT_IN_NETWORK {
                     crate::nnue::choose(None);
@@ -391,6 +400,7 @@ fn identify() {
     println!(
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
+    println!("option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}");
     println!("option name EvalFile type string default {BUILT_IN_NETWORK}");
     println!("option name SyzygyPath type string default <empty>");
     println!(
@@ -605,6 +615,19 @@ mod tests {
         assert_eq!(threads(&mut engine, "0"), 1);
         assert_eq!(threads(&mut engine, "999"), MAX_THREADS);
         assert_eq!(threads(&mut engine, "lots"), MAX_THREADS);
+    }
+
+    #[test]
+    fn the_multipv_option_is_kept_within_bounds() {
+        let mut engine = Engine::new();
+        let lines = |engine: &mut Engine, value: &str| {
+            engine.set_option(&["name", "MultiPV", "value", value]);
+            engine.multi_pv
+        };
+        assert_eq!(lines(&mut engine, "3"), 3);
+        assert_eq!(lines(&mut engine, "0"), 1);
+        assert_eq!(lines(&mut engine, "999"), MAX_MULTI_PV);
+        assert_eq!(lines(&mut engine, "many"), MAX_MULTI_PV);
     }
 
     #[test]
