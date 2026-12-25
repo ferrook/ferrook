@@ -11,6 +11,7 @@ interim report before the final one. Run with
 `python3 -m unittest discover -s tools -p 'test_*.py'`.
 """
 
+import argparse
 import os
 import unittest
 from pathlib import Path
@@ -81,6 +82,24 @@ class ReadsFastchessOutput(unittest.TestCase):
             "LLR 2.94; Elo +98.53 ± 17.80, nElo +117.63 ± 20.13; "
             "Ptnml [35, 50, 206, 126, 155]; test lost 1 on time, crashed 0; "
             "test e73853d0, base e73853d0")
+
+    def test_names_the_score_that_ended_games(self):
+        summary = {"sprt": None, "test_tc": "8+0.08", "base_tc": "8+0.08", "adjudicate": 300}
+        self.assertEqual(sprt.verdict(summary),
+                         "Fixed games, 8+0.08, games adjudicated at 300: no result")
+
+
+class EndsDecidedGames(unittest.TestCase):
+    def test_only_if_asked(self):
+        parser = argparse.ArgumentParser()
+        sprt.add_adjudicate(parser)
+        self.assertEqual(sprt.early_end(parser.parse_args([]).adjudicate), [])
+        for words, score in ((["--adjudicate"], 300), (["--adjudicate", "400"], 400)):
+            options = sprt.early_end(parser.parse_args(words).adjudicate)
+            self.assertEqual(options[:4],
+                             ["-resign", "movecount=3", f"score={score}", "twosided=true"])
+            self.assertEqual(options[4:],
+                             ["-draw", "movenumber=34", "movecount=8", "score=10"])
 
 
 class ReadsItsInputs(unittest.TestCase):

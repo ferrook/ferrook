@@ -23,6 +23,8 @@ On a shared Linux machine, `--idle-cores N` picks the N least busy cores (one
 game per core, pinned) and `--avoid` keeps some cores out of the choice.
 `--test-tc` and `--base-tc` give the two sides different time controls, which
 makes known-good and known-bad tests for checking the pipeline itself.
+
+`--adjudicate` ends games that are decided early: see tools/README.md.
 """
 
 import argparse
@@ -98,9 +100,12 @@ def main():
         "-srand", str(seed),
         "-repeat", "-concurrency", str(concurrency),
         "-report", "penta=true", "-ratinginterval", "100",
+        # No "-log": with one, whatever its level, fastchess stamps every line
+        # of every engine with the time of day, and all games take one lock for
+        # that; many fast games at once are then lost on time.
         "-pgnout", f"file={results / 'games.pgn'}",
-        "-log", f"file={results / 'fastchess.log'}", "level=warn",
     ]
+    command += early_end(args.adjudicate)
     if cores:
         command += ["-use-affinity", ",".join(map(str, cores))]
     if args.games:
@@ -116,6 +121,7 @@ def main():
         "test": test,
         "test_tc": test_tc,
         "base_tc": base_tc,
+        "adjudicate": args.adjudicate,
         "hash_mib": args.hash,
         "book": str(Path(args.book).resolve()),
         "seed": seed,
@@ -156,6 +162,7 @@ def parse_args():
     parser.add_argument("--max-pairs", type=int, default=100_000,
                         help="stop an undecided SPRT after this many game pairs")
     parser.add_argument("--games", type=int, help="play this many games instead of an SPRT")
+    add_adjudicate(parser)
     parser.add_argument("--hash", type=int, default=16, help="MiB per engine (default 16)")
     parser.add_argument("--concurrency", type=int, default=os.cpu_count() or 1,
                         help="games at once, unpinned (default: all CPUs)")
@@ -177,6 +184,22 @@ def parse_args():
     if not args.resume and not (args.base and args.test and args.book):
         parser.error("--base, --test and --book are required, unless resuming")
     return args
+
+
+def add_adjudicate(parser):
+    parser.add_argument("--adjudicate", type=int, nargs="?", const=300, metavar="SCORE",
+                        help="end decided games early, won at SCORE centipawns (300 if none is given)")
+
+
+def early_end(score):
+    """fastchess's options that end a game once both engines have seen the same
+    side at least `score` centipawns ahead for three moves each, or, from move
+    34 on, neither side more than 10 ahead for eight moves each. Without a
+    score, games are played out."""
+    if not score:
+        return []
+    return ["-resign", "movecount=3", f"score={score}", "twosided=true",
+            "-draw", "movenumber=34", "movecount=8", "score=10"]
 
 
 def add_cargo_to_path():
@@ -384,6 +407,8 @@ def parse_results(text):
 def verdict(s):
     """One line for a commit message."""
     tc = s["test_tc"] if s["test_tc"] == s["base_tc"] else f"{s['test_tc']} vs {s['base_tc']}"
+    if s.get("adjudicate"):
+        tc += f", games adjudicated at {s['adjudicate']}"
     what = (f"SPRT [{s['sprt']['elo0']:.2f}, {s['sprt']['elo1']:.2f}] nElo"
             if s.get("sprt") else "Fixed games")
     if "games" not in s:

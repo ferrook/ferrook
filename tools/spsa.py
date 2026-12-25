@@ -84,6 +84,7 @@ def main():
             "iterations": args.iterations,
             "pairs": args.pairs,
             "tc": args.tc,
+            "adjudicate": args.adjudicate,
             "hash_mib": args.hash,
             "book": str(Path(args.book).resolve()),
             "seed": args.seed if args.seed is not None else random.randrange(2**31),
@@ -118,6 +119,7 @@ def parse_args():
     parser.add_argument("--pairs", type=int, default=8,
                         help="game pairs per iteration (default 8)")
     parser.add_argument("--tc", default="8+0.08", help="time control (default 8+0.08)")
+    sprt.add_adjudicate(parser)
     parser.add_argument("--hash", type=int, default=16, help="MiB per engine (default 16)")
     parser.add_argument("--batch-cores", type=int, default=8,
                         help="cores per batch; batches run side by side (default 8)")
@@ -279,9 +281,6 @@ def tune(run, state, groups, fastchess):
                 log.flush()
                 save(run, state)
                 (run / f"batch-{k}.txt").unlink(missing_ok=True)
-                batch_log = run / f"fastchess-{k}.log"
-                if batch_log.exists() and batch_log.stat().st_size == 0:
-                    batch_log.unlink()
                 values = ", ".join(f"{p['name']} {state['values'][p['name']]:.2f}"
                                    for p in state["params"])
                 print(f"{state['completed']}/{state['iterations']} (+{wins} -{losses} ={draws}): "
@@ -321,8 +320,9 @@ def play(run, state, k, plan, cores, fastchess):
         "-openings", f"file={state['book']}", "format=epd", "order=random",
         "-srand", str(state["seed"] + k),
         "-repeat", "-rounds", str(state["pairs"]),
+        # No "-log": see sprt.py.
         "-concurrency", str(len(cores)), "-use-affinity", ",".join(map(str, cores)),
-        "-log", f"file={run / f'fastchess-{k}.log'}", "level=warn",
+        *sprt.early_end(state.get("adjudicate")),
     ]
     output = run / f"batch-{k}.txt"
     with open(output, "w") as out:

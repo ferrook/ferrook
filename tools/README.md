@@ -16,6 +16,8 @@ tools/sprt.py --base main --test my-change --book UHO_Lichess_4852_v1.epd
 
 For a simplification, which only has to show that it loses nothing, use `--elo0 -3 --elo1 0`. `--games N` plays a fixed number of games instead of an SPRT.
 
+**Decided games:** games are played to the end unless `--adjudicate` is given. Then a game counts as won once both engines have seen the same side at least 3.00 ahead for three moves each, and as drawn once neither has seen a side more than 0.10 ahead for eight moves each, from move 34 on; `--adjudicate 400` asks for 4.00. (The rules are those of Stockfish's test framework, the scores our own.) Applied afterwards to 3,000 finished games at 8+0.08, these rules would have saved 17% of the time and changed 0.1% of the results. The engines must show scores in which 1.00 wins every second game, as Ferrook does since version 0.5.0: before, a score meant less the fewer pieces were left. With 0.4.2's network the rules would have changed more, 0.7% of the results of another 3,000 games. Let a change that matters most in won or drawn endings play its games out.
+
 **What it checks:** each binary's `bench` node count must match the last `Bench: <nodes>` line of its commit message, when there is one; otherwise the test does not start.
 
 **Results:** they go into `~/ferrook-sprt/results/<date>-<time>-<base>-<test>/` (`--workdir` moves them):
@@ -64,7 +66,7 @@ tools/spsa.py --commit my-branch --params tune.txt --book UHO_Lichess_4852_v1.ep
     --iterations 2000 --idle-cores 64 --batch-cores 8
 ```
 
-Batches run side by side, one per group of `--batch-cores` cores. Each starts from the values current when it starts, and its result is applied when it ends, so no batch waits for another. The run directory, under `<workdir>/spsa/`, holds `state.json`, rewritten after each batch (`--resume` continues from it), and `log.csv`, the values after each batch. The tuner prints the final values in the parameter file's format.
+Batches run side by side, one per group of `--batch-cores` cores. Each starts from the values current when it starts, and its result is applied when it ends, so no batch waits for another. The run directory, under `<workdir>/spsa/`, holds `state.json`, rewritten after each batch (`--resume` continues from it), and `log.csv`, the values after each batch. The tuner prints the final values in the parameter file's format. `--adjudicate` ends decided games early, as it does for `sprt.py`.
 
 A tuned value is only a candidate: it is kept if an SPRT of the tuned engine against the untuned one passes. The `tune` build with every option at its default searches as the normal build does; CI checks that their bench counts agree.
 
