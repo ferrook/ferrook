@@ -31,7 +31,11 @@
 //! stands on files e–h sees the board mirrored left to right. `kb12q` has
 //! the twelve sets of `kb12` twice, the second time for a side whose
 //! opponent has a queen, as the M7 clean-room report on networks found in
-//! Stockfish: what a king's square is worth depends on it.
+//! Stockfish: what a king's square is worth depends on it. `kb32h` has the
+//! 32 of `kb32` three times: for a side whose opponent has neither queen nor
+//! rook left, a rook, but no queen, or a queen. (A third set is an idea of
+//! Stockfish's, SFNNv19, which wants neither side to have a queen or a rook
+//! for its lowest.)
 //! As in bullet's `examples/progression/3_input_buckets.rs`, a factoriser,
 //! 768 columns shared by every bucket, trains alongside the buckets and is
 //! added into each when the network is saved, so that rare king squares
@@ -193,7 +197,7 @@ use bulletformat::{BulletFormat, ChessBoard};
 use batches::Batches;
 use checkpoints::Checkpoints;
 use mixed::Mixed;
-use netfile::{Layout, QA, QB, SCALE, Stacks};
+use netfile::{Layout, QA, QB, SCALE, Stacks, set_against};
 use unpack::Unpacked;
 
 /// The positions of a superbatch: 6,104 batches of 16,384.
@@ -214,7 +218,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
+                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
                      [--lr-step <n> | --lr-end <x> [--lr-geometric] [--lr-last <n>]] [--batch <n>] [--beta1 <x>] [--beta2 <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
@@ -838,40 +842,45 @@ fn train(options: &Options) -> Result<(), String> {
     POWER.get_or_init(|| options.power);
     if options.threats && options.layout == Layout::NONE {
         return Err(
-            "--threats needs king buckets (--buckets kb4, kb8, kb12, kb12q or kb32)".into(),
+            "--threats needs king buckets (--buckets kb4, kb8, kb12, kb12q, kb32 or kb32h)".into(),
         );
     }
     if options.layout == Layout::NONE {
         return run(options, Chess768);
     }
     let kings = ChessBucketsMirrored::new(options.layout.squares);
-    if options.layout.queens {
-        run(options, ByQueen(kings))
-    } else {
-        run(options, kings)
+    match options.layout.sets {
+        1 => run(options, kings),
+        sets => run(options, InSets(kings, sets)),
     }
 }
 
-/// King buckets twice over: the first columns for a side whose opponent has
-/// no queen, as many again for one whose opponent has.
+/// King buckets in several sets, by what the opponent has left (see
+/// [`Layout::sets`]): each set's columns follow the ones of the set before.
 #[derive(Clone, Copy, Debug)]
-struct ByQueen(ChessBucketsMirrored);
+struct InSets(ChessBucketsMirrored, usize);
 
-impl ByQueen {
-    /// Whether the side to move, and whether the other side, has a queen.
-    fn queens(position: &ChessBoard) -> [bool; 2] {
+impl InSets {
+    /// The sets that the side to move and the other side use.
+    fn of(&self, position: &ChessBoard) -> [usize; 2] {
         // bulletformat's pieces: the kind in the low three bits, 8 for the
         // side that is not to move.
-        let has = |queen| position.into_iter().any(|(piece, _)| piece == queen);
-        [has(4), has(12)]
+        let kinds = position
+            .into_iter()
+            .fold(0u16, |kinds, (piece, _)| kinds | 1 << piece);
+        let against = |side: u16| {
+            let has = |kind: u16| kinds >> (kind + side) & 1 != 0;
+            set_against(self.1, has(4), has(3))
+        };
+        [against(8), against(0)]
     }
 }
 
-impl SparseInputType for ByQueen {
+impl SparseInputType for InSets {
     type RequiredDataType = ChessBoard;
 
     fn num_inputs(&self) -> usize {
-        2 * self.0.num_inputs()
+        self.1 * self.0.num_inputs()
     }
 
     fn max_active(&self) -> usize {
@@ -879,20 +888,17 @@ impl SparseInputType for ByQueen {
     }
 
     fn map_features<F: FnMut(usize, usize)>(&self, position: &ChessBoard, mut add: F) {
-        let columns = self.0.num_inputs();
-        let [ours, theirs] = ByQueen::queens(position).map(usize::from);
-        // What counts for a side is the other side's queen.
-        self.0.map_features(position, |stm, ntm| {
-            add(stm + theirs * columns, ntm + ours * columns);
-        });
+        let [ours, theirs] = self.of(position).map(|set| set * self.0.num_inputs());
+        self.0
+            .map_features(position, |stm, ntm| add(stm + ours, ntm + theirs));
     }
 
     fn shorthand(&self) -> String {
-        format!("{} by queen", self.0.shorthand())
+        format!("{} in {} sets", self.0.shorthand(), self.1)
     }
 
     fn description(&self) -> String {
-        "King buckets by whether the opponent has a queen".to_string()
+        "King buckets in sets by what the opponent has left".to_string()
     }
 }
 
@@ -1241,7 +1247,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        ByQueen, ChessBoard, ChessBucketsMirrored, Layout, LrScheduler, POSITIONS, Rate,
+        ChessBoard, ChessBucketsMirrored, InSets, Layout, LrScheduler, POSITIONS, Rate,
         SparseInputType, merge_shared, parse, superbatch_of,
     };
 
@@ -1252,7 +1258,8 @@ mod tests {
         let kings = ChessBucketsMirrored::new(Layout::KB12Q.squares);
         let columns = 768 * 12;
         assert_eq!(kings.num_inputs(), columns);
-        assert_eq!(ByQueen(kings).num_inputs(), 768 * Layout::KB12Q.buckets);
+        let by_queen = InSets(kings, Layout::KB12Q.sets);
+        assert_eq!(by_queen.num_inputs(), 768 * Layout::KB12Q.buckets);
         for (fen, stm, ntm) in [
             ("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1", 0, 0),
             ("3qk3/8/8/8/8/8/4P3/4K3 w - - 0 1", columns, 0),
@@ -1265,10 +1272,36 @@ mod tests {
             let board: ChessBoard = format!("{fen} | 0 | 0.5").parse().unwrap();
             let mut plain = Vec::new();
             kings.map_features(&board, |a, b| plain.push((a + stm, b + ntm)));
-            let mut by_queen = Vec::new();
-            ByQueen(kings).map_features(&board, |a, b| by_queen.push((a, b)));
-            assert_eq!(by_queen, plain, "{fen}");
+            let mut found = Vec::new();
+            by_queen.map_features(&board, |a, b| found.push((a, b)));
+            assert_eq!(found, plain, "{fen}");
             assert!(plain.len() >= 3);
+        }
+    }
+
+    #[test]
+    fn the_heaviest_piece_picks_the_other_sides_columns() {
+        let kings = ChessBucketsMirrored::new(Layout::KB32H.squares);
+        let in_three = InSets(kings, Layout::KB32H.sets);
+        assert_eq!(in_three.num_inputs(), 768 * Layout::KB32H.buckets);
+        // The sets of the side to move, then of the other one.
+        for (fen, sets) in [
+            ("4k3/8/8/8/8/8/4P3/2B1K3 w - - 0 1", [0, 0]),
+            ("r3k3/8/8/8/8/8/4P3/4K3 w - - 0 1", [1, 0]),
+            ("r3k3/8/8/8/8/8/4P3/4K3 b - - 0 1", [0, 1]),
+            ("r2qk3/8/8/8/8/8/4P3/R3K3 w - - 0 1", [2, 1]),
+            ("3qk3/8/8/8/8/8/4P3/3QK3 w - - 0 1", [2, 2]),
+        ] {
+            let board: ChessBoard = format!("{fen} | 0 | 0.5").parse().unwrap();
+            assert_eq!(in_three.of(&board), sets, "{fen}");
+            let mut plain = Vec::new();
+            let columns = kings.num_inputs();
+            kings.map_features(&board, |a, b| {
+                plain.push((a + sets[0] * columns, b + sets[1] * columns));
+            });
+            let mut found = Vec::new();
+            in_three.map_features(&board, |a, b| found.push((a, b)));
+            assert_eq!(found, plain, "{fen}");
         }
     }
 

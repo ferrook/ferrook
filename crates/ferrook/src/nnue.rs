@@ -234,10 +234,10 @@ pub struct Network {
     /// How many buckets there are: the hidden weights have 768 columns for
     /// each.
     bucket_count: usize,
-    /// Whether the second half of the buckets is for a side whose opponent
-    /// has a queen, and the first half, laid out the same, for one whose
-    /// opponent has none.
-    queens: bool,
+    /// How many sets of buckets there are, laid out alike, one after the
+    /// other. What a side's opponent has left tells which of them the side
+    /// uses: see [`Network::set_against`].
+    sets: usize,
     /// Whether a side whose king stands on files e–h sees the board
     /// mirrored left to right.
     mirrored: bool,
@@ -425,7 +425,10 @@ impl Network {
     /// 54), and what the layers read (byte 58: 1 for [`Stacks::dual`] plus 2
     /// for [`Stacks::skip`]); 1 at byte 59 if every input bucket comes twice,
     /// first for a side whose opponent has no queen, then for one whose
-    /// opponent has. Every field must be one this engine runs.
+    /// opponent has, and 2 if it comes three times, first for a side whose
+    /// opponent has neither queen nor rook, then for one whose opponent has a
+    /// rook, but no queen, then for one whose opponent has a queen. Every
+    /// field must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
@@ -465,12 +468,10 @@ impl Network {
             return Err(format!("stack layers of {first} and {second}"));
         }
         let bucket_count = usize::from(word(6));
-        let queens = match bytes[59] {
-            0 => false,
-            1 => true,
-            other => return Err(format!("a queens flag of {other}")),
+        let sets = match bytes[59] {
+            more @ 0..=2 => 1 + usize::from(more),
+            other => return Err(format!("{} sets of input buckets", 1 + usize::from(other))),
         };
-        let sets = if queens { 2 } else { 1 };
         if bucket_count == 0 || bucket_count % sets != 0 || bucket_count / sets > MAX_BUCKETS {
             return Err(format!("{bucket_count} input buckets"));
         }
@@ -663,7 +664,7 @@ impl Network {
             hash: fnv1a(weights),
             buckets,
             bucket_count,
-            queens,
+            sets,
             mirrored,
             refreshes: bucket_count > 1 || mirrored,
             hidden_weights,
@@ -775,31 +776,40 @@ impl Network {
         (output * i64::from(self.scale) / i64::from(QA * QB)) as Score
     }
 
-    /// What `perspective`'s king on `king`, and whether the opponent has a
-    /// queen, make of that side's inputs.
-    fn key(&self, perspective: Color, king: Square, queen: bool) -> Key {
+    /// What `perspective`'s king on `king` makes of that side's inputs, in the
+    /// set `set` of the buckets.
+    fn key(&self, perspective: Color, king: Square, set: usize) -> Key {
         let own = seen_by(perspective, king.index());
-        let set = if queen { self.queen_offset() } else { 0 };
         Key {
-            offset: 768 * usize::from(self.buckets[own]) + set,
+            offset: 768 * usize::from(self.buckets[own]) + set * self.set_size(),
             flip: if self.mirrored && own % 8 > 3 { 7 } else { 0 },
         }
     }
 
     /// [`Network::key`] for `perspective` in `position`.
     fn key_in(&self, perspective: Color, position: &Position) -> Key {
-        let queens = position.pieces(!perspective, PieceKind::Queen);
-        self.key(perspective, position.king(perspective), queens.0 != 0)
+        let pieces = |kind| position.pieces(!perspective, kind).0;
+        let left = Heaviest::of(pieces(PieceKind::Queen), pieces(PieceKind::Rook));
+        self.key(
+            perspective,
+            position.king(perspective),
+            self.set_against(left),
+        )
     }
 
-    /// How far a side's columns lie further on while its opponent has a
-    /// queen; 0 in a network without the distinction.
-    fn queen_offset(&self) -> usize {
-        if self.queens {
-            768 * (self.bucket_count / 2)
-        } else {
-            0
+    /// The set of buckets for a side whose opponent has `left`: with two sets
+    /// a queen makes the difference, with three a rook does too.
+    fn set_against(&self, left: Heaviest) -> usize {
+        match self.sets {
+            1 => 0,
+            2 => usize::from(left == Heaviest::Queen),
+            _ => left as usize,
         }
+    }
+
+    /// How many columns the buckets of a set have.
+    fn set_size(&self) -> usize {
+        768 * self.bucket_count / self.sets
     }
 
     /// Where a [`Cache`] keeps `perspective`'s sums for `key`.
@@ -826,10 +836,34 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
+/// The heaviest piece that a side has left besides its king, as far as sets
+/// of input buckets go by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+enum Heaviest {
+    /// Neither a queen nor a rook.
+    Minor,
+    Rook,
+    Queen,
+}
+
+impl Heaviest {
+    /// For a side with these queens and rooks (bitboards).
+    fn of(queens: u64, rooks: u64) -> Heaviest {
+        if queens != 0 {
+            Heaviest::Queen
+        } else if rooks != 0 {
+            Heaviest::Rook
+        } else {
+            Heaviest::Minor
+        }
+    }
+}
+
 /// How a side's inputs are numbered, as its king's square says and, in a
-/// network with sets of inputs by the queens, whether its opponent has one:
-/// the first column of its bucket, and the XOR that mirrors a square left to
-/// right (7), or leaves it as it is (0).
+/// network with several sets of buckets, what its opponent has left: the first
+/// column of its bucket, and the XOR that mirrors a square left to right (7),
+/// or leaves it as it is (0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Key {
     offset: usize,
@@ -905,11 +939,11 @@ impl Accumulator {
     /// the pieces the move removes, plus those of the pieces it adds, in
     /// one pass over the layer.
     ///
-    /// A side whose king moved to another bucket or mirroring, or, with sets
-    /// of inputs by the queens, whose opponent lost its last queen or won its
-    /// first, sees every input change: its layer is left alone and the result
-    /// says so, and the caller sums it again with [`Accumulator::refresh`],
-    /// from the board after the move.
+    /// A side whose king moved to another bucket or mirroring, or whose
+    /// opponent lost or won a piece that puts the side in another set of
+    /// buckets, sees every input change: its layer is left alone and the
+    /// result says so, and the caller sums it again with
+    /// [`Accumulator::refresh`], from the board after the move.
     #[must_use]
     pub fn apply_from(
         &mut self,
@@ -927,28 +961,26 @@ impl Accumulator {
         }
         self.keys = parent.keys;
         let mut refresh = [false; 2];
-        let queen_offset = network.queen_offset();
+        let size = network.set_size();
         for &(piece, square) in change.added() {
             if piece.kind() == PieceKind::King {
                 let side = piece.color().index();
-                let queen = network.queens && parent.keys[side].offset >= queen_offset;
-                self.keys[side] = network.key(piece.color(), square, queen);
+                let set = if network.sets > 1 {
+                    parent.keys[side].offset / size
+                } else {
+                    0
+                };
+                self.keys[side] = network.key(piece.color(), square, set);
                 refresh[side] = self.keys[side] != parent.keys[side];
             }
         }
-        if network.queens && change.queens != 0 {
-            // The mover took the opponent's last queen, or made its own
-            // first one, and either changes the set of the side that had to
-            // reckon with it.
-            for (bit, side) in [(1, 0), (2, 1)] {
-                if change.queens & bit != 0 {
+        if network.sets > 1 {
+            for side in 0..2 {
+                if let Some(left) = change.against[side] {
                     let offset = &mut self.keys[side].offset;
-                    *offset = if *offset >= queen_offset {
-                        *offset - queen_offset
-                    } else {
-                        *offset + queen_offset
-                    };
-                    refresh[side] = true;
+                    let before = *offset;
+                    *offset = before % size + network.set_against(left) * size;
+                    refresh[side] |= *offset != before;
                 }
             }
         }
@@ -1279,9 +1311,9 @@ pub struct Change {
     added: [(Piece, Square); 2],
     /// How many of the removed and of the added ones count.
     counts: [u8; 2],
-    /// The sides whose opponent loses its last queen by the move or gains
-    /// its first: 1 for White, 2 for Black.
-    queens: u8,
+    /// What White's opponent, then Black's, has left after the move, if it
+    /// is not what that side had before.
+    against: [Option<Heaviest>; 2],
 }
 
 impl Change {
@@ -1290,7 +1322,7 @@ impl Change {
         removed: [Change::NOTHING; 2],
         added: [Change::NOTHING; 2],
         counts: [0; 2],
-        queens: 0,
+        against: [None; 2],
     };
 
     /// What stands in a place that does not count.
@@ -1319,7 +1351,7 @@ impl Change {
                     (rook, on_rank(rook_file, from.rank())),
                 ],
                 counts: [2, 2],
-                queens: 0,
+                against: [None; 2],
             };
         }
         let captured = if mv.is_en_passant() {
@@ -1337,15 +1369,32 @@ impl Change {
             Some(kind) => Piece::new(us, kind),
             None => moving,
         };
-        let queens_of = |side: Color| position.pieces(side, PieceKind::Queen).0;
-        let last = captured.is_some_and(|(piece, _)| piece.kind() == PieceKind::Queen)
-            && queens_of(!us).count_ones() == 1;
-        let first = mv.promotion() == Some(PieceKind::Queen) && queens_of(us) == 0;
+        // Taking a queen or a rook can leave the opponent less, promoting to
+        // one can give the mover more.
+        let of = |side: Color, without: u64| {
+            let pieces = |kind| position.pieces(side, kind).0 & !without;
+            Heaviest::of(pieces(PieceKind::Queen), pieces(PieceKind::Rook))
+        };
+        let mut against = [None; 2];
+        if let Some((piece, square)) = captured
+            && matches!(piece.kind(), PieceKind::Queen | PieceKind::Rook)
+        {
+            let left = of(!us, 1 << square.index());
+            against[us.index()] = (left != of(!us, 0)).then_some(left);
+        }
+        if let Some(kind @ (PieceKind::Queen | PieceKind::Rook)) = mv.promotion() {
+            let made = match kind {
+                PieceKind::Queen => Heaviest::Queen,
+                _ => Heaviest::Rook,
+            };
+            let before = of(us, 0);
+            against[(!us).index()] = (made > before).then_some(made);
+        }
         Change {
             removed: [(moving, from), captured.unwrap_or(Change::NOTHING)],
             added: [(arriving, to), Change::NOTHING],
             counts: [1 + u8::from(captured.is_some()), 1],
-            queens: (u8::from(last) << us.index()) | (u8::from(first) << (!us).index()),
+            against,
         }
     }
 
@@ -1843,17 +1892,20 @@ mod tests {
         // update asks for a refresh exactly when a king does, and every
         // ply's accumulators, updated incrementally or summed again through
         // the cache, equal a fresh sum.
-        // The same with every bucket twice, by the opponent's queen.
+        // The same with every bucket twice or three times, by what the
+        // opponent has left.
         check_refreshes(&synthetic(&KB4, 4, true, 1));
-        let mut bytes = synthetic_bytes(&KB4, 8, true, 1, 1);
-        bytes[59] = 1;
-        check_refreshes(&Network::from_bytes(&bytes, "queens").unwrap());
+        for sets in [2, 3] {
+            let mut bytes = synthetic_bytes(&KB4, 4 * u16::from(sets), true, 1, 1);
+            bytes[59] = sets - 1;
+            check_refreshes(&Network::from_bytes(&bytes, "sets").unwrap());
+        }
     }
 
     fn check_refreshes(network: &Network) {
         let mut rng = SplitMix64::new(7);
         let mut refreshes = 0;
-        let mut by_queens = 0;
+        let mut by_pieces = 0;
         for fen in FENS.iter().chain(KING_FENS) {
             for _ in 0..6 {
                 let mut cache = Cache::new(network);
@@ -1875,7 +1927,7 @@ mod tests {
                     let after = keys(&position);
                     let expected = [before[0] != after[0], before[1] != after[1]];
                     assert_eq!(refresh, expected, "{fen} {mv}");
-                    by_queens += usize::from(network.queens && change.queens != 0);
+                    by_pieces += usize::from(change.against != [None; 2]);
                     let board = pieces(&position);
                     for perspective in Color::ALL {
                         if refresh[perspective.index()] {
@@ -1890,8 +1942,8 @@ mod tests {
         }
         assert!(refreshes > 100, "only {refreshes} refreshes");
         assert!(
-            by_queens > 20 || !network.queens,
-            "only {by_queens} by a queen"
+            by_pieces > 20,
+            "only {by_pieces} changes of what a side has left"
         );
     }
 
@@ -2804,7 +2856,7 @@ mod tests {
             assert!(broken(58, &[flags]).is_err(), "flags {flags}, no stacks");
         }
         assert!(broken(59, &[1]).is_err(), "bucket 3 of twice 2");
-        assert!(broken(59, &[2]).is_err(), "queens");
+        assert!(broken(59, &[3]).is_err(), "sets of buckets");
         let packed = broken(60, &[1]).err().unwrap();
         assert!(packed.contains("pack --plain"), "{packed}");
         assert!(broken(60, &[2]).is_err(), "byte 60");

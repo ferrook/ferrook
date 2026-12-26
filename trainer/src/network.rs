@@ -13,7 +13,9 @@ use bulletformat::ChessBoard;
 use ferrook_core::threats::{Board, NO_INPUT};
 use ferrook_core::{Color, Piece, PieceKind, Square};
 
-use crate::netfile::{HEADER, QA, QB, Stacks, THREAT_COLUMNS, THREATS_INT8, VERSION_STACKS};
+use crate::netfile::{
+    HEADER, QA, QB, Stacks, THREAT_COLUMNS, THREATS_INT8, VERSION_STACKS, set_against,
+};
 
 /// What the stacks read counts this much a unit.
 pub const READ: i32 = 127;
@@ -111,9 +113,8 @@ pub struct Shape {
     pub squares: [usize; 32],
     pub buckets: usize,
     pub mirrored: bool,
-    /// Whether the second half of the buckets is for a side whose opponent
-    /// has a queen.
-    pub queens: bool,
+    /// How many sets the buckets come in (see `Layout::sets`).
+    pub sets: usize,
     pub hidden: usize,
     /// How many hidden units the threat inputs feed, the first ones.
     pub width: usize,
@@ -133,14 +134,15 @@ impl Shape {
         let hidden = word(42);
         let width = if word(56) == 0 { hidden } else { word(56) };
         let fours = hidden.is_multiple_of(8) && width.is_multiple_of(4);
-        if hidden == 0 || !fours || width > hidden || !(1..=32).contains(&word(44)) {
+        let sets = header[59] <= 2;
+        if hidden == 0 || !fours || width > hidden || !(1..=32).contains(&word(44)) || !sets {
             return Err("a network of a shape that no engine has".into());
         }
         Ok(Shape {
             squares: std::array::from_fn(|i| usize::from(header[8 + i])),
             buckets: word(6),
             mirrored: header[40] == 1,
-            queens: header[59] == 1,
+            sets: 1 + usize::from(header[59]),
             hidden,
             width,
             outputs: word(44),
@@ -354,9 +356,9 @@ impl Network {
             };
             let king = usize::from(king ^ mirror);
             let mut bucket = self.shape.squares[4 * (king / 8) + king % 4];
-            if self.shape.queens && square_of(own ^ 8 | 4).is_some() {
-                bucket += self.shape.buckets / 2;
-            }
+            let theirs = |kind: u8| square_of(own ^ 8 | kind).is_some();
+            let set = set_against(self.shape.sets, theirs(4), theirs(3));
+            bucket += self.shape.buckets / self.shape.sets * set;
             let inputs = pieces.iter().map(|&(piece, square)| {
                 let theirs = usize::from((piece ^ own) & 8 != 0);
                 let square = usize::from(square ^ turn ^ mirror);
@@ -497,13 +499,17 @@ pub mod tests {
 
     /// The header and the exact weights of a small random network.
     pub fn random(hidden: usize, width: usize, seed: u64) -> (Vec<u8>, Exact) {
+        random_of(Layout::KB12Q, hidden, width, seed)
+    }
+
+    fn random_of(layout: Layout, hidden: usize, width: usize, seed: u64) -> (Vec<u8>, Exact) {
         let stacks = Stacks {
             first: 4,
             second: 4,
             dual: true,
             skip: true,
         };
-        let header = Layout::KB12Q.header(hidden, 8, Some(stacks), Some(width));
+        let header = layout.header(hidden, 8, Some(stacks), Some(width));
         let shape = Shape::of(&header).unwrap();
         let mut rng = SplitMix64::new(seed);
         let mut table = |length: usize, most: f32| -> Vec<f32> {
@@ -511,7 +517,10 @@ pub mod tests {
             (0..length).map(|_| most * one()).collect()
         };
         let mut tables = BTreeMap::from([
-            ("l0w".to_string(), table(24 * 768 * hidden, 0.15)),
+            (
+                "l0w".to_string(),
+                table(layout.buckets * 768 * hidden, 0.15),
+            ),
             ("l0f".to_string(), table(768 * hidden, 0.15)),
             ("l0t".to_string(), table(THREAT_COLUMNS * width, 0.1)),
             ("l0b".to_string(), table(hidden, 0.5)),
@@ -593,6 +602,31 @@ pub mod tests {
         assert_eq!(inputs, network.stack_inputs(&black));
         assert_eq!(network.evaluate(&white), network.evaluate(&black));
         assert_eq!(network.shape.stack_of(&white), 7);
+    }
+
+    #[test]
+    fn what_the_opponent_has_left_picks_the_set() {
+        // For each of the positions, the set of the side to move and that of
+        // the other side.
+        for (layout, sets) in [
+            (Layout::KB12, [[0, 0]; 5]),
+            (Layout::KB12Q, [[1, 1], [1, 1], [0, 0], [1, 1], [0, 1]]),
+            (Layout::KB32H, [[2, 2], [2, 2], [1, 1], [2, 2], [1, 2]]),
+        ] {
+            let (header, exact) = random_of(layout, 8, 4, 6);
+            let network = Network::rounded(&header, &exact).unwrap();
+            for (position, sets) in positions().iter().zip(sets) {
+                let columns = 768 * layout.buckets / layout.sets;
+                for (inputs, set) in network.square_inputs(position).iter().zip(sets) {
+                    assert!(!inputs.is_empty());
+                    assert!(
+                        inputs.iter().all(|&input| input / columns == set),
+                        "{}, {position:?}",
+                        layout.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

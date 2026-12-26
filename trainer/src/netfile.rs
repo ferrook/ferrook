@@ -24,7 +24,7 @@
 //! | 52–55 | in format 2, the widths of each stack's two dense layers; 0 otherwise |
 //! | 56–57 | the hidden units a side's threat inputs feed, the first of its layer, when fewer than all; 0 otherwise |
 //! | 58 | what each stack's layers read: 1 for [`Stacks::dual`], plus 2 for [`Stacks::skip`]; 0 otherwise |
-//! | 59 | 1 if every bucket comes twice, first for a side whose opponent has no queen, then for one whose opponent has; 0 otherwise |
+//! | 59 | how many more sets of the buckets there are than one: see [`Layout::sets`] |
 //! | 60 | 1 in the form in which the engine's source holds the built-in network (`pack --small`, `crates/ferrook/src/packed.rs`), 0 in a network file |
 //! | 61–63 | reserved, 0 |
 
@@ -61,9 +61,25 @@ pub struct Layout {
     pub buckets: usize,
     pub squares: [usize; 32],
     pub mirrored: bool,
-    /// Whether the second half of the buckets is for a side whose opponent
-    /// has a queen. `squares` names the first half's.
-    pub queens: bool,
+    /// How many sets the buckets come in, one after the other; `squares`
+    /// names the first one's. What a side's opponent has left tells which of
+    /// them the side uses. Of two, the second is for a side whose opponent has
+    /// a queen; of three, the first is for a side whose opponent has neither
+    /// queen nor rook, the second for one whose opponent has a rook, but no
+    /// queen, and the third for one whose opponent has a queen.
+    pub sets: usize,
+}
+
+/// Which of a layout's `sets` a side uses whose opponent has a queen left, or
+/// a rook (see [`Layout::sets`]).
+#[allow(dead_code)] // `pack` never asks.
+pub fn set_against(sets: usize, queen: bool, rook: bool) -> usize {
+    match sets {
+        1 => 0,
+        2 => usize::from(queen),
+        _ if queen => 2,
+        _ => usize::from(rook),
+    }
 }
 
 impl Layout {
@@ -73,7 +89,7 @@ impl Layout {
         buckets: 1,
         squares: [0; 32],
         mirrored: false,
-        queens: false,
+        sets: 1,
     };
 
     /// Four buckets for the king on its own first rank, on the a- and
@@ -94,7 +110,7 @@ impl Layout {
             3, 3, 3, 3,
         ],
         mirrored: true,
-        queens: false,
+        sets: 1,
     };
 
     /// Eight buckets, by how often kings stand where (in Lc0's games of
@@ -115,7 +131,7 @@ impl Layout {
             7, 7, 7, 7,
         ],
         mirrored: true,
-        queens: false,
+        sets: 1,
     };
 
     /// Twelve buckets, in PlentyChess's layout (the M7 clean-room report on
@@ -135,7 +151,7 @@ impl Layout {
             11, 11, 11, 11,
         ],
         mirrored: true,
-        queens: false,
+        sets: 1,
     };
 
     /// Thirty-two buckets: every square has its own.
@@ -154,7 +170,7 @@ impl Layout {
             28, 29, 30, 31,
         ],
         mirrored: true,
-        queens: false,
+        sets: 1,
     };
 
     /// The twelve of [`Layout::KB12`] twice: for a side whose opponent has
@@ -163,18 +179,30 @@ impl Layout {
     pub const KB12Q: Layout = Layout {
         name: "kb12q",
         buckets: 24,
-        queens: true,
+        sets: 2,
         ..Layout::KB12
     };
 
+    /// The thirty-two of [`Layout::KB32`] three times, by the heaviest piece
+    /// that the opponent has left. A third set is Stockfish's idea (SFNNv19,
+    /// commit ff7cee42); its lowest one asks that neither side has a queen or
+    /// a rook left, this one only that the opponent has none.
+    pub const KB32H: Layout = Layout {
+        name: "kb32h",
+        buckets: 96,
+        sets: 3,
+        ..Layout::KB32
+    };
+
     /// Every layout, for the command line.
-    pub const ALL: [Layout; 6] = [
+    pub const ALL: [Layout; 7] = [
         Layout::NONE,
         Layout::KB4,
         Layout::KB8,
         Layout::KB12,
         Layout::KB32,
         Layout::KB12Q,
+        Layout::KB32H,
     ];
 
     pub fn by_name(name: &str) -> Option<Layout> {
@@ -239,7 +267,7 @@ impl Layout {
             *slot = bucket as u8;
         }
         header[40] = u8::from(self.mirrored);
-        header[59] = u8::from(self.queens);
+        header[59] = self.sets as u8 - 1;
         header[41] = if threats.is_some() { THREATS_INT8 } else { 0 };
         if let Some(width) = threats
             && width < hidden
@@ -358,8 +386,8 @@ mod tests {
     fn the_layouts_are_consistent() {
         for layout in Layout::ALL {
             let used = layout.squares.iter().max().unwrap() + 1;
-            let sets = 1 + usize::from(layout.queens);
-            assert_eq!(sets * used, layout.buckets, "{}", layout.name);
+            assert_eq!(layout.sets * used, layout.buckets, "{}", layout.name);
+            assert!((1..=3).contains(&layout.sets), "{}", layout.name);
             for bucket in 0..used {
                 assert!(layout.squares.contains(&bucket), "{}", layout.name);
             }
