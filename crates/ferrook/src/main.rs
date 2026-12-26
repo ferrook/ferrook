@@ -21,6 +21,7 @@ mod datagen;
 mod eval;
 mod memory;
 mod nnue;
+mod numa;
 mod output;
 #[cfg(test)]
 mod packed;
@@ -32,6 +33,7 @@ mod see;
 mod sha256;
 mod simd;
 mod tablebase;
+mod threads;
 mod time;
 mod tt;
 mod tune;

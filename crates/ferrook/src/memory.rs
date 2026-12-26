@@ -13,6 +13,7 @@
 //! Apple silicon has none to ask for; there the memory is as any other.
 
 use std::ops::{Deref, DerefMut};
+use std::thread;
 
 /// The size of a large page on x86-64, and on arm64 with pages of 4 KiB.
 const LARGE_PAGE: usize = 2 << 20;
@@ -26,9 +27,15 @@ pub struct Pages<T> {
     start: usize,
 }
 
-impl<T> Pages<T> {
+impl<T: Send> Pages<T> {
     /// `count` items made by `item`.
-    pub fn new(count: usize, item: impl FnMut() -> T) -> Pages<T> {
+    pub fn new(count: usize, item: impl Fn() -> T + Sync) -> Pages<T> {
+        Pages::try_new(count, item).expect("there is memory")
+    }
+
+    /// The same, or `None` if the system has no memory for so many.
+    #[allow(unsafe_code)]
+    pub fn try_new(count: usize, item: impl Fn() -> T + Sync) -> Option<Pages<T>> {
         let large = cfg!(target_os = "linux") && count * size_of::<T>() >= LARGE_PAGE;
         // Room to start at a boundary, and to fill the last page.
         let slack = if large {
@@ -36,19 +43,53 @@ impl<T> Pages<T> {
         } else {
             0
         };
-        let mut memory: Vec<T> = Vec::with_capacity(count + slack);
+        let mut memory: Vec<T> = Vec::new();
+        memory.try_reserve_exact(count + slack).ok()?;
         let mut start = 0;
         if large {
             let address = memory.as_ptr().addr();
             start = (address.next_multiple_of(LARGE_PAGE) - address).div_ceil(size_of::<T>());
             ask_for_large_pages(memory.spare_capacity_mut());
         }
-        memory.resize_with(start + count, item);
-        Pages { memory, start }
+        let end = start + count;
+        in_parts(&mut memory.spare_capacity_mut()[..end], |slots| {
+            for slot in slots {
+                slot.write(item());
+            }
+        });
+        // SAFETY: the vector was empty, it has room for `end` items, and all
+        // of them have just been written.
+        unsafe { memory.set_len(end) };
+        Some(Pages { memory, start })
     }
 }
 
-impl<T: Copy> Pages<T> {
+/// Does `work` on all `items`, and where they fill many megabytes, on several
+/// parts of them at once: one thread takes many seconds to write to a large
+/// table. On a machine with several memories (see [`crate::numa`]) this also
+/// spreads new items over them, as each page goes to the memory next to the
+/// thread that writes to it first.
+pub fn in_parts<T: Send>(items: &mut [T], work: impl Fn(&mut [T]) + Sync) {
+    /// What a thread should have to do, in bytes.
+    const PART: usize = 64 << 20;
+
+    let parts = size_of_val(items) / PART;
+    let threads = if parts > 1 {
+        thread::available_parallelism().map_or(1, |most| parts.min(most.get()))
+    } else {
+        1
+    };
+    if threads == 1 {
+        return work(items);
+    }
+    thread::scope(|scope| {
+        for part in items.chunks_mut(items.len().div_ceil(threads)) {
+            scope.spawn(|| work(part));
+        }
+    });
+}
+
+impl<T: Copy + Send + Sync> Pages<T> {
     /// A copy of `items`.
     pub fn copy_of(items: &[T]) -> Pages<T> {
         let mut pages = match items.first() {
@@ -152,6 +193,25 @@ mod tests {
             let copy = Pages::copy_of(&pages);
             assert_eq!(copy.len(), count);
             assert!(copy.iter().zip(0u128..).all(|(&item, i)| item == i));
+        }
+    }
+
+    #[test]
+    fn says_if_there_is_no_memory() {
+        // More bytes than any machine has.
+        assert!(Pages::try_new(usize::MAX / 8, || 0u32).is_none());
+    }
+
+    #[test]
+    fn works_on_every_item_once_however_many_there_are() {
+        // Some of these take more than one thread, if there are any.
+        for count in [0, 5, (64 << 20) / 8, (200 << 20) / 8 + 3] {
+            let mut pages = Pages::new(count, || 1u64);
+            in_parts(&mut pages, |part| {
+                part.iter_mut().for_each(|item| *item += 1)
+            });
+            assert_eq!(pages.len(), count);
+            assert!(pages.iter().all(|&item| item == 2));
         }
     }
 

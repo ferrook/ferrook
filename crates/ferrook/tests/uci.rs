@@ -127,6 +127,8 @@ fn identifies_itself_and_its_options() {
             .iter()
             .any(|line| line.starts_with("option name Threads type spin"))
     );
+    let numa = "option name NumaPolicy type combo default auto var auto var none";
+    assert!(lines.iter().any(|line| line == numa));
     assert!(
         lines
             .iter()
@@ -268,6 +270,9 @@ fn answers_isready_while_searching_and_stops_on_request() {
 fn respects_movetime() {
     let mut engine = Engine::start();
     engine.send("position startpos");
+    // On a busy machine the engine's start takes long, too.
+    engine.send("isready");
+    engine.until("readyok");
     let start = Instant::now();
     engine.send("go movetime 300");
     engine.until("bestmove");
@@ -558,6 +563,14 @@ fn searches_with_several_threads() {
     engine.send("position startpos");
     engine.send("go movetime 200");
     assert_legal(start, best_move(&engine.until("bestmove")));
+    // More threads than CI's machines have processors, wherever they run.
+    // (Not many more: on Windows each then waits long for its turn.)
+    engine.send("setoption name Threads value 8");
+    for policy in ["none", "auto"] {
+        engine.send(&format!("setoption name NumaPolicy value {policy}"));
+        engine.send("go nodes 100000");
+        assert_legal(start, best_move(&engine.until("bestmove")));
+    }
 }
 
 #[test]

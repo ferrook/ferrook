@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed};
 
 use ferrook_core::Move;
 
-use crate::memory::Pages;
+use crate::memory::{Pages, in_parts};
 use crate::search::{MATE, MATE_BOUND, MAX_PLY};
 use crate::tune;
 
@@ -202,18 +202,25 @@ pub struct TranspositionTable {
 impl TranspositionTable {
     /// A table of `megabytes` MiB (at least one bucket).
     pub fn new(megabytes: usize) -> TranspositionTable {
+        TranspositionTable::try_new(megabytes).expect("there is memory for the table")
+    }
+
+    /// The same, or `None` if the system has no memory for it.
+    pub fn try_new(megabytes: usize) -> Option<TranspositionTable> {
         let count = (megabytes.saturating_mul(1 << 20) / size_of::<Bucket>()).max(1);
-        TranspositionTable {
-            buckets: Pages::new(count, Bucket::default),
+        Some(TranspositionTable {
+            buckets: Pages::try_new(count, Bucket::default)?,
             generation: AtomicU8::new(0),
-        }
+        })
     }
 
     /// Empties the table.
     pub fn clear(&mut self) {
-        for data in self.buckets.iter_mut().flat_map(|bucket| &mut bucket.data) {
-            *data.get_mut() = 0;
-        }
+        in_parts(&mut self.buckets, |buckets| {
+            for data in buckets.iter_mut().flat_map(|bucket| &mut bucket.data) {
+                *data.get_mut() = 0;
+            }
+        });
         *self.generation.get_mut() = 0;
     }
 

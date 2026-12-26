@@ -276,12 +276,13 @@ impl Company {
 /// moves with a part taken off (see [`Histories::age`]); a new game starts
 /// from fresh histories.
 ///
-/// All threads of a search learn together, as they do through the table. (By
-/// M7's reports on other engines, Stockfish shares the histories by the pawns
-/// and after earlier moves, Igel and Pawnocchio the one by the pawns, and
-/// these three, Halogen, Stormphrax and PlentyChess the evaluation's errors.)
-/// Two that move a score at once may lose one of the moves, which does no
-/// harm.
+/// The threads of a search learn together, as they do through the table: all
+/// of them, or where there are very many those that run near each other (see
+/// [`crate::numa`]). (By M7's reports on other engines, Stockfish shares the
+/// histories by the pawns and after earlier moves, Igel and Pawnocchio the
+/// one by the pawns, and these three and many others the evaluation's errors,
+/// Caissa first.) Two that move a score at once may lose one of the moves,
+/// which does no harm.
 pub struct Histories {
     /// How well each quiet move, by side to move, whether the opponent
     /// attacks its from and its to square, and those squares, has done: see
