@@ -46,6 +46,10 @@ name = "pack"
 path = "src/pack.rs"
 
 [[bin]]
+name = "finish"
+path = "src/finish.rs"
+
+[[bin]]
 name = "interleave"
 path = "src/interleave.rs"
 
