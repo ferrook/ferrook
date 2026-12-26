@@ -651,3 +651,50 @@ fn the_tablebases_rank_the_root_and_cut_the_search() {
         .collect();
     assert_eq!(scores, [30_000, 0, 0, 0], "{lines:?}");
 }
+
+/// Whatever a tune makes of the search's numbers, the engine plays.
+#[cfg(feature = "tune")]
+#[test]
+fn searches_with_every_number_at_its_limits() {
+    let mut engine = Engine::start();
+    engine.send("uci");
+    let mut numbers = 0;
+    for line in engine.until("uciok") {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [
+            "option",
+            "name",
+            name,
+            "type",
+            "spin",
+            "default",
+            default,
+            "min",
+            min,
+            "max",
+            max,
+        ] = words[..]
+        else {
+            continue;
+        };
+        if ["Hash", "Threads", "MultiPV"].contains(&name) {
+            continue;
+        }
+        numbers += 1;
+        for value in [min, max] {
+            engine.send(&format!("setoption name {name} value {value}"));
+            for position in [
+                "startpos",
+                "fen 8/2k2p2/2p3p1/P1P4p/4PP1P/2K3P1/8/8 w - - 0 1",
+            ] {
+                engine.send("ucinewgame");
+                engine.send(&format!("position {position}"));
+                engine.send("go depth 7");
+                let lines = engine.until("bestmove");
+                assert_ne!(best_move(&lines), "0000", "{name} {value}");
+            }
+        }
+        engine.send(&format!("setoption name {name} value {default}"));
+    }
+    assert!(numbers > 100, "{numbers}");
+}

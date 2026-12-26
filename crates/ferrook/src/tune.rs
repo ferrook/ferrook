@@ -21,25 +21,28 @@ macro_rules! tunables {
         #[cfg(feature = "tune")]
         static VALUES: [AtomicI32; OPTIONS.len()] = [$(AtomicI32::new($default)),*];
 
-        tunables!(@functions 0usize; $($(#[doc = $doc])* $function = $default;)*);
-    };
-    (@functions $index:expr; $(#[doc = $doc:literal])* $function:ident = $default:literal; $($rest:tt)*) => {
-        $(#[doc = $doc])*
+        /// The place of each parameter in these two.
         #[cfg(feature = "tune")]
-        pub fn $function() -> i32 {
-            VALUES[$index].load(Ordering::Relaxed)
+        #[allow(non_camel_case_types)]
+        enum Place {
+            $($function),*
         }
 
-        $(#[doc = $doc])*
-        #[cfg(not(feature = "tune"))]
-        #[inline(always)]
-        pub const fn $function() -> i32 {
-            $default
-        }
+        $(
+            $(#[doc = $doc])*
+            #[cfg(feature = "tune")]
+            pub fn $function() -> i32 {
+                VALUES[Place::$function as usize].load(Ordering::Relaxed)
+            }
 
-        tunables!(@functions $index + 1usize; $($rest)*);
+            $(#[doc = $doc])*
+            #[cfg(not(feature = "tune"))]
+            #[inline(always)]
+            pub const fn $function() -> i32 {
+                $default
+            }
+        )*
     };
-    (@functions $index:expr;) => {};
 }
 
 tunables! {
@@ -56,6 +59,8 @@ tunables! {
     aspiration_width = "AspirationWidth": 45 in 0..=512;
     /// How much each failure widens the next step of the window, in 1/64.
     aspiration_growth = "AspirationGrowth": 24 in 4..=128;
+    /// The greatest depth at which reverse futility pruning applies.
+    rfp_depth = "RfpDepth": 6 in 2..=16;
     /// Reverse futility pruning's margin per ply of depth, in centipawns.
     rfp_margin = "RfpMargin": 86 in 20..=200;
     /// How much smaller reverse futility pruning's margin is for a side that is
@@ -69,6 +74,11 @@ tunables! {
     /// The margin of reverse futility pruning in check, in centipawns per ply,
     /// there for the table's score.
     rfp_check_margin = "RfpCheckMargin": 195 in 20..=400;
+    /// The greatest depth at which it applies in check.
+    rfp_check_depth = "RfpCheckDepth": 9 in 1..=20;
+    /// How far its score in check lies from beta towards the table's score, in
+    /// 1/64.
+    rfp_check_blend = "RfpCheckBlend": 32 in 0..=64;
     /// How many plies deeper reverse futility pruning goes for a side that is
     /// improving.
     rfp_improve_depth = "RfpImproveDepth": 3 in 0..=8;
@@ -78,6 +88,9 @@ tunables! {
     /// How far the evaluation lies above beta for each ply that ProbCut's
     /// search is shallower, in centipawns.
     probcut_surplus = "ProbcutSurplus": 211 in 50..=1500;
+    /// The least depth at which a null move is tried: not 1, as one that just
+    /// misses takes a ply off the node's depth.
+    null_depth = "NullDepth": 3 in 2..=8;
     /// How much shallower the search after a null move is, in 1/1024 ply.
     null_move_base = "NullMoveBase": 4657 in 1024..=8192;
     /// The same per ply of depth.
@@ -90,12 +103,21 @@ tunables! {
     /// How little the search after a null move may fall short of beta for the
     /// node to be searched one ply shallower, in centipawns.
     null_move_near_miss = "NullMoveNearMiss": 67 in 0..=200;
+    /// The least depth at which a node without a move from the table is searched
+    /// one ply shallower.
+    iir_depth = "IirDepth": 4 in 2..=12;
     /// How many plies shallower than a node the search must have been that
     /// the table's move comes from, for the move to count for as little as
     /// none.
     iir_gap = "IirGap": 5 in 1..=12;
+    /// The greatest depth at which razoring applies.
+    razor_depth = "RazorDepth": 3 in 1..=8;
     /// Razoring's margin per ply of depth, in centipawns.
     razor_margin = "RazorMargin": 195 in 50..=600;
+    /// The least depth at which late moves are reduced.
+    lmr_depth = "LmrDepth": 3 in 2..=8;
+    /// The index, counting from 0, of the first move that may be reduced.
+    lmr_index = "LmrIndex": 3 in 1..=8;
     /// The constant term of the late-move reduction, in 1/1024 ply.
     lmr_base = "LmrBase": 796 in 0..=1536;
     /// The late-move reduction is ln(depth) * ln(move number) divided by
@@ -141,6 +163,8 @@ tunables! {
     lmr_no_move = "LmrNoMove": 626 in -2048..=3072;
     /// The same for each time that alpha has risen at the node.
     lmr_raise = "LmrRaise": 546 in -2048..=3072;
+    /// How many cutoffs one ply on count as many.
+    many_cutoffs = "ManyCutoffs": 3 in 0..=10;
     /// The same where the nodes one ply on keep failing high.
     lmr_cutoffs = "LmrCutoffs": 357 in -2048..=3072;
     /// How much less a pawn's move to the sixth or seventh rank is reduced.
@@ -172,6 +196,9 @@ tunables! {
     history_pruning_margin = "HistoryPruningMargin": 3097 in 500..=16384;
     /// How much further below zero that bound lies at every depth.
     history_pruning_base = "HistoryPruningBase": 2763 in -8192..=8192;
+    /// The greatest depth at which futility pruning applies: for a quiet move
+    /// the depth that it would be searched to.
+    futility_depth = "FutilityDepth": 6 in 2..=16;
     /// Futility pruning's margin at depth 0, in centipawns.
     futility_base = "FutilityBase": 123 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.
@@ -179,12 +206,16 @@ tunables! {
     /// The futility margin of captures that lose material, in 1/64 of that of
     /// quiet moves.
     losing_futility = "LosingFutility": 64 in 0..=256;
+    /// The greatest depth at which late-move pruning applies.
+    lmp_depth = "LmpDepth": 6 in 2..=16;
     /// Late-move pruning keeps this many quiet moves,
     lmp_base = "LmpBase": 6 in 0..=12;
     /// plus this many sixteenths of the square of the depth,
     lmp_per_depth = "LmpPerDepth": 8 in 4..=64;
     /// and so much of both, in 1/64, when the side to move is not improving.
     lmp_not_improving = "LmpNotImproving": 41 in 8..=64;
+    /// The greatest depth at which SEE pruning applies.
+    see_depth = "SeeDepth": 8 in 3..=20;
     /// A quiet move may lose this many centipawns per ply of depth by static
     /// exchange evaluation before SEE pruning skips it.
     see_quiet_margin = "SeeQuietMargin": 48 in 10..=200;
@@ -208,6 +239,12 @@ tunables! {
     history_bonus_max = "HistoryBonusMax": 1349 in 200..=4000;
     /// What is taken off the bonus at every depth.
     history_bonus_offset = "HistoryBonusOffset": -42 in -500..=1000;
+    /// Each move tried in vain before the one that cut off raises the bonus by a
+    /// sixteenth, up to so many moves.
+    tried_most = "TriedMost": 16 in 0..=48;
+    /// Up to this depth, a quiet move gains nothing if it was the first quiet
+    /// one tried.
+    trivial_depth = "TrivialDepth": 3 in 0..=8;
     /// What a quiet move tried before a cutoff loses in its history per ply of
     /// depth.
     history_malus_per_ply = "HistoryMalusPerPly": 332 in 16..=640;
@@ -230,6 +267,14 @@ tunables! {
     capture_bonus_per_ply = "CaptureBonusPerPly": 165 in 16..=640;
     /// The most it gains or loses.
     capture_bonus_max = "CaptureBonusMax": 1324 in 200..=4000;
+    /// The value of a knight in the order of captures, where a pawn's is 100.
+    order_knight = "OrderKnight": 300 in 150..=600;
+    /// The same of a bishop.
+    order_bishop = "OrderBishop": 300 in 150..=600;
+    /// The same of a rook.
+    order_rook = "OrderRook": 500 in 250..=1000;
+    /// The same of a queen.
+    order_queen = "OrderQueen": 900 in 400..=2000;
     /// The weight of a capture's history in its ordering score, in 1/1024.
     capture_history_weight = "CaptureHistoryWeight": 195 in 0..=1024;
     /// The weight in a quiet move's ordering score, in 1/64, of its history,
@@ -243,6 +288,9 @@ tunables! {
     /// The bonus of the move that led to a node that failed low, in 1/64 of a
     /// cutoff's.
     prior_bonus = "PriorBonus": 54 in 0..=256;
+    /// At what count of the fifty-move counter, in plies, an evaluation would
+    /// have faded to nothing.
+    fifty_scale = "FiftyScale": 200 in 110..=400;
     /// The largest weight, in 1/256, with which a search's result moves the
     /// correction history.
     correction_weight_max = "CorrectionWeightMax": 15 in 2..=64;
@@ -260,6 +308,14 @@ tunables! {
     correction_minor = "CorrectionMinor": 35 in 0..=128;
     /// See `correction_pawns`: the last two moves.
     correction_moves = "CorrectionMoves": 29 in 0..=128;
+    /// The least depth at which the table's move may get a singular extension.
+    se_min_depth = "SeMinDepth": 6 in 4..=12;
+    /// How many plies shallower than the node the search may have been that the
+    /// table's score comes from, for the table's move to get one.
+    se_table_depth = "SeTableDepth": 3 in 1..=6;
+    /// From so many plies beyond the first on, a line's moves are extended by
+    /// one ply at most.
+    se_most_doubles = "SeMostDoubles": 6 in 1..=20;
     /// How far below the table's score, per ply of depth, the singular
     /// extension's window lies, in 1/16 centipawn.
     se_margin = "SeMargin": 20 in 0..=160;
@@ -270,11 +326,18 @@ tunables! {
     /// The same for a quiet move of the table to be searched three plies deeper.
     se_triple_margin = "SeTripleMargin": 80 in 0..=400;
     /// The depth of the singular extension's search, in 1/64 of the node's.
-    /// Below 13 it is none at the least depth of such a node, and the
+    /// At the least depth of such a node it must not be none, as the
     /// quiescence search does not leave the table's move out.
     se_depth = "SeDepth": 29 in 13..=52;
+    /// The least depth at which ProbCut is tried.
+    probcut_depth = "ProbcutDepth": 4 in 3..=12;
+    /// How many plies shallower than a normal child ProbCut's confirming search
+    /// is at least.
+    probcut_reduction = "ProbcutReduction": 3 in 1..=6;
     /// How far above beta ProbCut's raised beta lies, in centipawns.
     probcut_margin = "ProbcutMargin": 197 in 50..=500;
+    /// How many captures quiescence searches before it becomes choosy.
+    qs_moves = "QsMoves": 3 in 1..=8;
     /// How many moves the clock is planned to last, if the GUI does not say.
     time_horizon = "TimeHorizon": 26 in 12..=60;
     /// How much of a move each one after the next counts for in the plan, in
