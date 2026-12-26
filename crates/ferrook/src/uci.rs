@@ -109,9 +109,9 @@ struct Engine {
 
 /// Empty histories for `threads` search threads, for a new game.
 fn new_histories(threads: usize) -> Vec<Histories> {
-    std::iter::repeat_with(Histories::new)
-        .take(threads)
-        .collect()
+    let mut histories = Vec::new();
+    Histories::resize(&mut histories, threads);
+    histories
 }
 
 impl Engine {
@@ -266,8 +266,9 @@ impl Engine {
             .take()
             .unwrap_or_else(|| TranspositionTable::new(self.hash_megabytes));
         let mut histories = self.histories.take().unwrap_or_default();
-        // Threads added since the last search start with empty histories.
-        histories.resize_with(self.threads, Histories::new);
+        // Threads added since the last search start with empty histories, but
+        // for the evaluation's corrections, which all threads share.
+        Histories::resize(&mut histories, self.threads);
         self.stop.store(false, Ordering::Relaxed);
         self.pondering.store(limits.ponder, Ordering::Relaxed);
         let (stop, pondering) = (Arc::clone(&self.stop), Arc::clone(&self.pondering));
@@ -280,21 +281,22 @@ impl Engine {
                 .split_first_mut()
                 .expect("one set of histories per thread, at least one");
             let outcome = thread::scope(|scope| {
-                for histories in helpers {
+                let count = helpers.len();
+                for (histories, number) in helpers.iter_mut().zip(1..) {
                     let (table, stop, limits) = (&table, &*stop, &limits);
                     let (position, history, nodes) = (&position, &history, &helper_nodes);
                     scope.spawn(move || {
                         Search::new(
                             table, histories, stop, limits, position, history, start, false,
                         )
-                        .helper(nodes)
+                        .helper(number, nodes)
                         .run(position);
                     });
                 }
                 let outcome = Search::new(
                     &table, main, &stop, &limits, &position, &history, start, true,
                 )
-                .with_helpers(&helper_nodes)
+                .with_helpers(count, &helper_nodes)
                 .pondering(&pondering)
                 .run(&position);
                 // No bestmove before stop in these modes, or before ponderhit
@@ -586,7 +588,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .iter()
-                .any(|histories| *histories != Histories::new())
+                .any(|histories| !histories.are_new())
         };
         assert!(learnt(&engine));
         // The next move of the game keeps them; a new game starts afresh.

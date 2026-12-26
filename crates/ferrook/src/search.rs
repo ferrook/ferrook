@@ -85,7 +85,7 @@
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
@@ -235,8 +235,12 @@ pub struct Search<'a> {
     /// The points on the board at the root, which decide what a score is
     /// worth.
     root_points: u32,
-    /// A helper thread of a main search (see [`Search::helper`]).
-    helper: bool,
+    /// This thread's number: 0 for the main search, from 1 on for its helpers
+    /// (see [`Search::helper`]).
+    thread: usize,
+    /// Whether several threads search the root, which should then differ a
+    /// little: see [`Search::spread`].
+    company: bool,
     /// The nodes the helper threads have searched: a helper adds to it,
     /// the main search reports them with its own.
     shared_nodes: Option<&'a AtomicU64>,
@@ -249,15 +253,16 @@ pub struct Search<'a> {
 /// the last one left, as the transposition table's entries are, those of
 /// moves with a part taken off (see [`Histories::age`]); a new game starts
 /// from fresh histories.
-#[cfg_attr(test, derive(PartialEq))]
 pub struct Histories {
     /// How well each quiet move, by side to move, whether the opponent
     /// attacks its from and its to square, and those squares, has done: see
     /// [`quiet_index`] and [`update_history`].
     quiet: Box<[i16]>,
     /// How well each quiet move, by its piece and destination, has done where
-    /// the pawns stood the same: see [`quiet_places`].
-    pawns: Box<[i16]>,
+    /// the pawns stood the same, which all threads of a search learn together
+    /// (the clean-room reports of M7 found this in Stockfish, Igel and
+    /// Pawnocchio): see [`quiet_places`].
+    pawns: Arc<[AtomicI16]>,
     /// How well each quiet move, by its piece and destination, has done
     /// right after an earlier move, by that move's piece and destination:
     /// see [`continuation_index`].
@@ -265,54 +270,150 @@ pub struct Histories {
     /// How well each capture, by its piece, its destination and the piece it
     /// takes, has done: see [`capture_index`].
     capture: Box<[i16]>,
-    /// Per side to move and pawn structure, the static evaluation's
-    /// average error as the search has found it, in 1/256 centipawn: see
-    /// [`Search::correction`].
-    correction: Box<[[Score; CORRECTION_SIZE]]>,
-    /// The same per owner, side to move and arrangement of that owner's
-    /// pieces other than pawns: see [`nonpawn_index`].
-    nonpawn_correction: Box<[[[Score; CORRECTION_SIZE]; 2]]>,
-    /// The same per side to move and arrangement of both sides' knights,
-    /// bishops and kings: see [`minor_index`].
-    minor_correction: Box<[[Score; CORRECTION_SIZE]]>,
-    /// The same per last two moves, each by its piece and destination: see
-    /// [`Search::move_correction_index`].
-    move_correction: Box<[i16]>,
+    /// The static evaluation's average errors, which all threads of a search
+    /// learn together.
+    corrections: Arc<Corrections>,
     /// The key of the position that the last search expected at the next one:
     /// the root after its best move and the reply to it.
     expected: Option<u64>,
 }
 
+/// The static evaluation's average errors as the search has found them, in
+/// 1/256 centipawn: see [`Search::correction`]. All threads of a search share
+/// them, since all learn the same thing about the same network (the second
+/// clean-room report of M7 found it in Halogen, Stormphrax and PlentyChess).
+/// Two threads that move an entry at once may lose one of the moves, which
+/// does no harm.
+struct Corrections {
+    /// Per side to move and pawn structure: see [`pawn_index`].
+    pawns: Box<[AtomicI32]>,
+    /// Per owner, side to move and arrangement of that owner's pieces other
+    /// than pawns: see [`nonpawn_index`].
+    pieces: Box<[AtomicI32]>,
+    /// Per side to move and arrangement of both sides' knights, bishops and
+    /// kings: see [`minor_index`].
+    minor: Box<[AtomicI32]>,
+    /// Per last two moves, each by its piece and destination: see
+    /// [`Search::move_correction_index`].
+    moves: Box<[AtomicI16]>,
+}
+
+impl Corrections {
+    fn new() -> Corrections {
+        Corrections {
+            pawns: zeros(2 * CORRECTION_SIZE),
+            pieces: zeros(4 * CORRECTION_SIZE),
+            minor: zeros(2 * CORRECTION_SIZE),
+            moves: zeros(CONTINUATIONS * CONTINUATIONS),
+        }
+    }
+
+    #[cfg(test)]
+    fn are_zero(&self) -> bool {
+        let whole = |table: &[AtomicI32]| table.iter().all(|e| e.load(Ordering::Relaxed) == 0);
+        whole(&self.pawns)
+            && whole(&self.pieces)
+            && whole(&self.minor)
+            && self.moves.iter().all(|e| e.load(Ordering::Relaxed) == 0)
+    }
+
+    /// The entries for `position` itself: its pawn structure's, White's and
+    /// Black's pieces' and the minor pieces'.
+    fn entries(&self, position: &Position) -> [&AtomicI32; 4] {
+        let side = position.side_to_move().index() * CORRECTION_SIZE;
+        let pieces = |owner: Color| {
+            let table = 2 * owner.index() * CORRECTION_SIZE + side;
+            &self.pieces[table + nonpawn_index(position, owner)]
+        };
+        [
+            &self.pawns[side + pawn_index(position)],
+            pieces(Color::White),
+            pieces(Color::Black),
+            &self.minor[side + minor_index(position)],
+        ]
+    }
+}
+
+/// `count` atomics that hold zero.
+fn zeros<T: Default, Table: FromIterator<T>>(count: usize) -> Table {
+    std::iter::repeat_with(T::default).take(count).collect()
+}
+
 impl Histories {
     /// Fresh histories, for a new game.
     pub fn new() -> Histories {
+        Histories::sharing(
+            zeros(PAWN_STRUCTURES * PAWN_SCORES),
+            Arc::new(Corrections::new()),
+        )
+    }
+
+    /// Empty histories, but for `pawns` and the evaluation's `corrections`,
+    /// which are another thread's too.
+    fn sharing(pawns: Arc<[AtomicI16]>, corrections: Arc<Corrections>) -> Histories {
         Histories {
-            quiet: vec![tune::quiet_start() as i16; 2 * 4 * 64 * 64].into_boxed_slice(),
-            pawns: vec![0; PAWN_STRUCTURES * PAWN_SCORES].into_boxed_slice(),
-            continuation: vec![tune::continuation_start() as i16; 12 * 64 * 12 * 64]
+            quiet: vec![tune::quiet_start() as i16; 2 * QUIET_SCORES].into_boxed_slice(),
+            pawns,
+            continuation: vec![tune::continuation_start() as i16; CONTINUATIONS * CONTINUATIONS]
                 .into_boxed_slice(),
             capture: vec![0; 12 * 64 * 6].into_boxed_slice(),
-            correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
-            nonpawn_correction: vec![[[0; CORRECTION_SIZE]; 2]; 2].into_boxed_slice(),
-            minor_correction: vec![[0; CORRECTION_SIZE]; 2].into_boxed_slice(),
-            move_correction: vec![0; 12 * 64 * 12 * 64].into_boxed_slice(),
+            corrections,
             expected: None,
         }
+    }
+
+    /// Makes `histories` one set per thread. New ones are empty, but for what
+    /// the threads learn together, which they share with the first.
+    pub fn resize(histories: &mut Vec<Histories>, threads: usize) {
+        if histories.is_empty() {
+            histories.push(Histories::new());
+        }
+        let (pawns, corrections) = (&histories[0].pawns, &histories[0].corrections);
+        let (pawns, corrections) = (Arc::clone(pawns), Arc::clone(corrections));
+        histories.resize_with(threads, || {
+            Histories::sharing(Arc::clone(&pawns), Arc::clone(&corrections))
+        });
+    }
+
+    /// Whether nothing has been learnt since they were made.
+    #[cfg(test)]
+    pub fn are_new(&self) -> bool {
+        self.know_no_own_moves()
+            && self.know_no_pawns()
+            && self.corrections.are_zero()
+            && self.expected.is_none()
+    }
+
+    /// Whether nothing has been learnt about moves that threads do not share.
+    #[cfg(test)]
+    fn know_no_own_moves(&self) -> bool {
+        let new = Histories::new();
+        self.quiet == new.quiet
+            && self.continuation == new.continuation
+            && self.capture == new.capture
+    }
+
+    /// Whether nothing has been learnt about moves by the pawns' structure.
+    #[cfg(test)]
+    fn know_no_pawns(&self) -> bool {
+        self.pawns.iter().all(|e| e.load(Ordering::Relaxed) == 0)
     }
 
     /// Takes a part off the scores of moves before the next search, whose
     /// own results then count for more than the last one's (the second
     /// clean-room report of M7 found such ageing in Caissa and Stormphrax).
-    /// What is learnt about evaluations stays.
-    fn age(&mut self) {
-        for history in [
-            &mut self.quiet,
-            &mut self.pawns,
-            &mut self.continuation,
-            &mut self.capture,
-        ] {
+    /// One thread does it to the scores that all share: `shared` tells
+    /// whether this one does. What is learnt about evaluations stays.
+    fn age(&mut self, shared: bool) {
+        let aged = |score: i16| (i32::from(score) * tune::history_keep() / 64) as i16;
+        for history in [&mut self.quiet, &mut self.continuation, &mut self.capture] {
             for score in history.iter_mut() {
-                *score = (i32::from(*score) * tune::history_keep() / 64) as i16;
+                *score = aged(*score);
+            }
+        }
+        if shared {
+            for score in self.pawns.iter() {
+                score.store(aged(score.load(Ordering::Relaxed)), Ordering::Relaxed);
             }
         }
     }
@@ -435,18 +536,21 @@ impl<'a> Search<'a> {
             root_ranks,
             tb_hits,
             root_points: chances::points(root),
-            helper: false,
+            thread: 0,
+            company: false,
             shared_nodes: None,
             published_nodes: 0,
         }
     }
 
-    /// Makes this search a helper thread of a main search (Lazy SMP, CPW
-    /// "Lazy SMP"): it searches the same root through the shared table,
-    /// prints nothing, has no clock, and stops when the stop flag is set;
-    /// it adds its nodes to `nodes`. The main search decides the move.
-    pub fn helper(mut self, nodes: &'a AtomicU64) -> Search<'a> {
-        self.helper = true;
+    /// Makes this search the helper thread `number`, from 1 on, of a main
+    /// search (Lazy SMP, CPW "Lazy SMP"): it searches the same root through
+    /// the shared table, prints nothing, has no clock, and stops when the stop
+    /// flag is set; it adds its nodes to `nodes`. The main search decides the
+    /// move.
+    pub fn helper(mut self, number: usize, nodes: &'a AtomicU64) -> Search<'a> {
+        self.thread = number;
+        self.company = true;
         self.verbose = false;
         self.budget = None;
         self.shared_nodes = Some(nodes);
@@ -484,25 +588,50 @@ impl<'a> Search<'a> {
         pondering
     }
 
-    /// Makes this main search report the nodes its helpers count in
-    /// `nodes` with its own.
-    pub fn with_helpers(mut self, nodes: &'a AtomicU64) -> Search<'a> {
+    /// Makes this the main search of `helpers` other threads: it reports the
+    /// nodes that they count in `nodes` with its own.
+    pub fn with_helpers(mut self, helpers: usize, nodes: &'a AtomicU64) -> Search<'a> {
+        self.company = helpers > 0;
         self.shared_nodes = Some(nodes);
         self
+    }
+
+    /// Whether this is a helper thread of a main search.
+    fn is_helper(&self) -> bool {
+        self.thread > 0
+    }
+
+    /// What to add to a reduction, in 1/1024 ply, before the fraction of a ply
+    /// is dropped, so that threads searching together do not all search the
+    /// same tree: up to half a ply more or less by chance, which makes the
+    /// fraction a probability (the second clean-room report of M7 found a
+    /// smaller noise from the node count in Reckless), and up to a quarter by
+    /// the helper's number (the third found the like in Stockfish). Nothing
+    /// for a thread that searches alone.
+    fn spread(&self) -> i32 {
+        if !self.company {
+            return 0;
+        }
+        let chance = (self.nodes % 1024) as i32 - 512;
+        let habit = match self.thread {
+            0 => 0,
+            number => 128 * ((number % 5) as i32 - 2),
+        };
+        chance + habit
     }
 
     /// All nodes searched so far: this search's, and its helpers' when it
     /// is a main search.
     fn total_nodes(&self) -> u64 {
         match self.shared_nodes {
-            Some(shared) if !self.helper => self.nodes + shared.load(Ordering::Relaxed),
+            Some(shared) if !self.is_helper() => self.nodes + shared.load(Ordering::Relaxed),
             _ => self.nodes,
         }
     }
 
     /// Adds this helper's nodes since the last call to the shared count.
     fn publish_nodes(&mut self) {
-        if let (true, Some(shared)) = (self.helper, self.shared_nodes) {
+        if let (true, Some(shared)) = (self.is_helper(), self.shared_nodes) {
             shared.fetch_add(self.nodes - self.published_nodes, Ordering::Relaxed);
             self.published_nodes = self.nodes;
         }
@@ -513,10 +642,10 @@ impl<'a> Search<'a> {
     /// iteration cut short by the limit had already found.
     pub fn run(&mut self, root: &Position) -> Outcome {
         // Once per search: the main thread marks it, not its helpers.
-        if !self.helper {
+        if !self.is_helper() {
             self.table.new_search();
         }
-        self.histories.age();
+        self.histories.age(!self.is_helper());
         let predicted = self.histories.expected.take() == Some(root.key());
         let mut outcome = Outcome {
             best_move: self.root_moves.first().copied(),
@@ -759,13 +888,16 @@ impl<'a> Search<'a> {
     /// to be played, and the next iteration searches it in full (the M4
     /// clean-room report found this in Stockfish, Reckless, Viridithas,
     /// Ethereal and Weiss). Each failure widens the next step, until the score
-    /// lies inside.
+    /// lies inside. The helper threads open wider windows, by their numbers,
+    /// up to almost twice the main thread's (the third clean-room report of M7
+    /// found this in Stockfish).
     fn aspiration(&mut self, root: &Position, depth: i32, guess: Score) -> Score {
         if depth < ASPIRATION_MIN_DEPTH || guess.abs() >= MATE_BOUND {
             return self.negamax(root, depth, 0, -INFINITY, INFINITY, false);
         }
         let square = guess.abs().min(2_000).pow(2);
         let mut delta = tune::aspiration_window() + square * tune::aspiration_width() / (1 << 20);
+        delta += delta * (self.thread % 8) as Score / 8;
         let mut alpha = (guess - delta).max(-INFINITY);
         let mut beta = (guess + delta).min(INFINITY);
         let mut shallower = 0;
@@ -1471,7 +1603,7 @@ impl<'a> Search<'a> {
                     } else {
                         reduction * tune::lmr_capture_share() / 64
                     };
-                    (reduction >> 10).clamp(0, depth - 2)
+                    ((reduction + self.spread()) >> 10).clamp(0, depth - 2)
                 } else {
                     0
                 };
@@ -1849,21 +1981,15 @@ impl<'a> Search<'a> {
     /// correction, so together they settle where it is right, whatever their
     /// weights.
     fn correction(&self, position: &Position, ply: usize) -> Score {
-        let side = position.side_to_move().index();
-        let histories = &*self.histories;
-        let pawns = histories.correction[side][pawn_index(position)];
-        let pieces: Score = Color::ALL
-            .iter()
-            .map(|&owner| {
-                histories.nonpawn_correction[owner.index()][side][nonpawn_index(position, owner)]
-            })
-            .sum();
-        let minor = histories.minor_correction[side][minor_index(position)];
-        let moves = self
-            .move_correction_index(ply)
-            .map_or(0, |index| Score::from(histories.move_correction[index]));
+        let corrections = &self.histories.corrections;
+        let [pawns, white, black, minor] = corrections
+            .entries(position)
+            .map(|entry| entry.load(Ordering::Relaxed));
+        let moves = self.move_correction_index(ply).map_or(0, |index| {
+            Score::from(corrections.moves[index].load(Ordering::Relaxed))
+        });
         let sum = tune::correction_pawns() * pawns
-            + tune::correction_pieces() * pieces
+            + tune::correction_pieces() * (white + black)
             + tune::correction_minor() * minor
             + tune::correction_moves() * moves;
         sum / (64 * CORRECTION_GRAIN)
@@ -1956,29 +2082,21 @@ impl<'a> Search<'a> {
     /// the search's score minus that evaluation. Each table's entry becomes a
     /// moving average of the static evaluation's error, in which deeper
     /// searches weigh more.
-    fn update_correction(&mut self, position: &Position, ply: usize, error: Score, depth: i32) {
-        let side = position.side_to_move().index();
+    fn update_correction(&self, position: &Position, ply: usize, error: Score, depth: i32) {
         let weight = (depth + 1).min(tune::correction_weight_max());
         let largest = tune::correction_error_limit();
         let step = error.clamp(-largest, largest) * weight;
         let limit = tune::correction_limit() * CORRECTION_GRAIN;
-        let moves = self.move_correction_index(ply);
-        let histories = &mut *self.histories;
-        let [white, black] = &mut *histories.nonpawn_correction else {
-            unreachable!("a table per colour");
-        };
-        for entry in [
-            &mut histories.correction[side][pawn_index(position)],
-            &mut white[side][nonpawn_index(position, Color::White)],
-            &mut black[side][nonpawn_index(position, Color::Black)],
-            &mut histories.minor_correction[side][minor_index(position)],
-        ] {
-            *entry = (*entry + step).clamp(-limit, limit);
+        let corrections = &self.histories.corrections;
+        for entry in corrections.entries(position) {
+            let moved = entry.load(Ordering::Relaxed) + step;
+            entry.store(moved.clamp(-limit, limit), Ordering::Relaxed);
         }
-        if let Some(index) = moves {
-            let entry = &mut histories.move_correction[index];
+        if let Some(index) = self.move_correction_index(ply) {
+            let entry = &corrections.moves[index];
+            let moved = Score::from(entry.load(Ordering::Relaxed)) + step;
             let limit = Score::from(i16::MAX);
-            *entry = (Score::from(*entry) + step).clamp(-limit, limit) as i16;
+            entry.store(moved.clamp(-limit, limit) as i16, Ordering::Relaxed);
         }
     }
 
@@ -2039,7 +2157,7 @@ impl<'a> Search<'a> {
     ) {
         let (quiet, pawns) = quiet_places(position, attacked, mv);
         update_history(&mut self.histories.quiet[quiet], bonus);
-        update_history(&mut self.histories.pawns[pawns], bonus);
+        update_shared_history(&self.histories.pawns[pawns], bonus);
         self.update_continuations(piece_and_destination(position, mv), ply, bonus);
     }
 
@@ -2059,7 +2177,7 @@ impl<'a> Search<'a> {
             && let Some(played) = self.played[last]
         {
             update_history(&mut self.histories.quiet[quiet], bonus);
-            update_history(&mut self.histories.pawns[pawns], bonus);
+            update_shared_history(&self.histories.pawns[pawns], bonus);
             self.update_continuations(played, last, bonus);
         }
     }
@@ -2589,7 +2707,7 @@ struct QuietOrder<'a> {
     /// The quiet history of the side to move.
     history: &'a [i16; QUIET_SCORES],
     /// The pawn history of the position's pawn structure.
-    pawns: &'a [i16; PAWN_SCORES],
+    pawns: &'a [AtomicI16; PAWN_SCORES],
     /// The continuation history after the last move, and after the one before.
     after_last: &'a [i16; CONTINUATIONS],
     after_second: &'a [i16; CONTINUATIONS],
@@ -2607,7 +2725,7 @@ impl QuietOrder<'_> {
         let continuation = piece * 64 + to;
         let own = quiet_index(Color::White, self.attacked, mv);
         let history = tune::order_quiet() * Score::from(self.history[own])
-            + tune::order_pawns() * Score::from(self.pawns[continuation])
+            + tune::order_pawns() * Score::from(self.pawns[continuation].load(Ordering::Relaxed))
             + tune::order_last() * Score::from(self.after_last[continuation])
             + tune::order_second() * Score::from(self.after_second[continuation]);
         history / 64 + escape(position, &self.threats, mv) * tune::threat_order_weight() / 64
@@ -2683,6 +2801,14 @@ fn update_history(entry: &mut i16, bonus: Score) {
     let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
     let score = Score::from(*entry);
     *entry = (score + bonus - score * bonus.abs() / HISTORY_MAX) as i16;
+}
+
+/// [`update_history`] for a score that all threads share. If two change it at
+/// once, one of the changes may be lost, which does no harm.
+fn update_shared_history(entry: &AtomicI16, bonus: Score) {
+    let mut score = entry.load(Ordering::Relaxed);
+    update_history(&mut score, bonus);
+    entry.store(score, Ordering::Relaxed);
 }
 
 /// What the quiet move `mv` gains in the ordering by taking its piece off a
@@ -2952,6 +3078,102 @@ mod tests {
             false,
         )
         .run(&position)
+    }
+
+    #[test]
+    fn threads_learn_about_evaluations_and_pawns_together() {
+        let mut histories = Vec::new();
+        Histories::resize(&mut histories, 3);
+        assert!(histories.iter().all(Histories::are_new));
+        // One thread searches. The others then know what it has learnt of
+        // evaluations and of moves by the pawns' structure, but nothing else.
+        let fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
+        let position = Position::from_fen(fen).unwrap();
+        let limits = Limits {
+            depth: Some(6),
+            ..Limits::default()
+        };
+        Search::new(
+            &TranspositionTable::new(1),
+            &mut histories[2],
+            &AtomicBool::new(false),
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        )
+        .run(&position);
+        assert!(!histories[2].know_no_own_moves());
+        let knows_the_shared = |other: &Histories| {
+            other.know_no_own_moves() && !other.know_no_pawns() && !other.corrections.are_zero()
+        };
+        assert!(histories[..2].iter().all(knows_the_shared));
+        // A thread that joins later shares the same.
+        Histories::resize(&mut histories, 1);
+        Histories::resize(&mut histories, 2);
+        assert!(knows_the_shared(&histories[1]));
+        assert!(Arc::ptr_eq(&histories[0].pawns, &histories[1].pawns));
+        assert!(Arc::ptr_eq(
+            &histories[0].corrections,
+            &histories[1].corrections
+        ));
+    }
+
+    #[test]
+    fn threads_in_company_spread_their_reductions() {
+        let position = Position::startpos();
+        let (table, stop) = (TranspositionTable::new(1), AtomicBool::new(false));
+        let (limits, mut histories) = (Limits::default(), Histories::new());
+        let mut search = Search::new(
+            &table,
+            &mut histories,
+            &stop,
+            &limits,
+            &position,
+            &[],
+            Instant::now(),
+            false,
+        );
+        // By node count.
+        let mut spreads = |thread, company| -> Vec<i32> {
+            (search.thread, search.company) = (thread, company);
+            let mut at = |nodes| {
+                search.nodes = nodes;
+                search.spread()
+            };
+            (0..1024).map(&mut at).collect()
+        };
+        assert_eq!(spreads(0, false), [0; 1024]);
+        // By chance half a ply less or more, the one as often as the other.
+        let main = spreads(0, true);
+        assert_eq!(main, (-512..512).collect::<Vec<_>>());
+        // The helpers' the same around middles of their own, which are never
+        // further off than a quarter of a ply and cancel each other out.
+        let mut middles = Vec::new();
+        for thread in 1..=5 {
+            let spreads = spreads(thread, true);
+            middles.push(spreads[512]);
+            let shifted = main.iter().map(|spread| spread + spreads[512]);
+            assert!(spreads.iter().copied().eq(shifted));
+        }
+        assert_eq!(middles.iter().sum::<i32>(), 0);
+        middles.sort_unstable();
+        assert_eq!(middles, [-256, -128, 0, 128, 256]);
+    }
+
+    #[test]
+    fn one_thread_ages_what_all_share() {
+        let mut histories = Vec::new();
+        Histories::resize(&mut histories, 2);
+        let score = |histories: &[Histories]| histories[0].pawns[5].load(Ordering::Relaxed);
+        histories[0].pawns[5].store(6_400, Ordering::Relaxed);
+        histories[1].quiet[5] = 6_400;
+        histories[1].age(false);
+        assert_eq!(score(&histories), 6_400);
+        assert!(histories[1].quiet[5] < 6_400);
+        histories[0].age(true);
+        assert_eq!(score(&histories), histories[1].quiet[5]);
     }
 
     /// Searches the position after `moves` to `depth`, as a node expected to
@@ -3722,9 +3944,12 @@ mod tests {
         // generated in stages or known before.
         let mut rng = SplitMix64::new(5);
         let mut histories = Histories::new();
+        let pawns = Arc::get_mut(&mut histories.pawns).expect("not shared here");
+        for entry in pawns {
+            *entry.get_mut() = (rng.below(64) as i16 - 32) * 512;
+        }
         for table in [
             &mut histories.quiet,
-            &mut histories.pawns,
             &mut histories.continuation,
             &mut histories.capture,
         ] {
