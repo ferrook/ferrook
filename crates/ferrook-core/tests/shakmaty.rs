@@ -235,6 +235,16 @@ fn compare(
         let mut child = ours.clone();
         child.play(mv);
         assert_eq!(ours.gives_check(mv), child.in_check(), "{mv} in {fen}");
+        // The key foretold is the child's, but for the moves that change more
+        // than pieces' squares.
+        if !mv.is_castling()
+            && !mv.is_en_passant()
+            && mv.promotion().is_none()
+            && ours.castling_rights() == child.castling_rights()
+            && (ours.en_passant(), child.en_passant()) == (None, None)
+        {
+            assert_eq!(ours.likely_key_after(mv), child.key(), "{mv} in {fen}");
+        }
     }
     assert_eq!(
         parse(&fen, mode).as_ref(),

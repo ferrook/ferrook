@@ -238,8 +238,11 @@ impl TranspositionTable {
     /// Asks the processor to bring the bucket for `key` into its caches, so
     /// that a probe soon after waits less for memory: as Peter Österlund
     /// describes in "Speculative prefetch" (TalkChess, 28 September 2014),
-    /// though he asks earlier still, before the move is known to be legal.
-    /// Only a hint: no result depends on it.
+    /// and as Texel, Stockfish and many others do. The search asks before it
+    /// makes a move, by the key that the position will most likely have, and
+    /// once more when the key is known, as castling, promotions and en passant
+    /// change more than the first guess counts. Only a hint: no result depends
+    /// on it.
     #[inline]
     pub fn prefetch(&self, key: u64) {
         crate::simd::prefetch(std::ptr::from_ref(self.bucket(key)).cast());

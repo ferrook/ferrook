@@ -1112,6 +1112,13 @@ impl<'a> Search<'a> {
         // little. It is kept per ply to tell whether the side to move is
         // improving: whether it beats the evaluation two plies earlier, or
         // four if the side was in check then (CPW, "Improving").
+        //
+        // The table's move will most likely be searched first, so the entry of
+        // the position after it is asked for now, and comes from memory in the
+        // meantime.
+        if let Some(mv) = hit.and_then(|hit| hit.best_move) {
+            self.table.prefetch(position.likely_key_after(mv));
+        }
         let network_eval = (!in_check).then(|| self.network_eval(position, ply, hit));
         // The network's evaluation goes into the table at once, as the pruning
         // below returns from many nodes without a result to store.
@@ -1301,6 +1308,7 @@ impl<'a> Search<'a> {
                 let first = table_move.filter(|mv| captures.contains(mv));
                 let mut picker = Picker::new(Some(&captures), first);
                 while let Some((mv, _)) = picker.pick(position, &self.histories.capture, || None) {
+                    self.table.prefetch(position.likely_key_after(mv));
                     let mut child = position.clone();
                     child.play(mv);
                     self.table.prefetch(child.key());
@@ -1555,6 +1563,9 @@ impl<'a> Search<'a> {
             {
                 continue;
             }
+            // What is left to do before the move is made takes about as long as
+            // the entry of the position after it needs to come from memory.
+            self.table.prefetch(position.likely_key_after(mv));
             // SEE pruning: near the horizon and out of check, a move that
             // loses more material by static exchange evaluation than a
             // margin growing with the depth is not searched, unless it gives
@@ -1938,6 +1949,7 @@ impl<'a> Search<'a> {
                 continue;
             }
             tried += 1;
+            self.table.prefetch(position.likely_key_after(mv));
             let mut child = position.clone();
             child.play(mv);
             self.table.prefetch(child.key());

@@ -464,6 +464,21 @@ impl Position {
         }
     }
 
+    /// The key that the position will most likely have after `mv`, worked out
+    /// without playing it: right for every move but castling, en passant and
+    /// promotions, unless castling rights or an en passant square change. It
+    /// serves to ask memory for what is stored under that key before the move
+    /// is made.
+    #[inline]
+    pub fn likely_key_after(&self, mv: Move) -> u64 {
+        let (from, to) = (mv.from(), mv.to());
+        let moved = self.board[from.index()].map_or(0, |piece| {
+            zobrist::piece(piece, from) ^ zobrist::piece(piece, to)
+        });
+        let captured = self.board[to.index()].map_or(0, |piece| zobrist::piece(piece, to));
+        self.key ^ zobrist::black_to_move() ^ moved ^ captured
+    }
+
     /// Passes the turn without moving a piece: a null move, which the
     /// search uses to test whether a position is so good that even moving
     /// twice in a row would not help the opponent (CPW, "Null Move
