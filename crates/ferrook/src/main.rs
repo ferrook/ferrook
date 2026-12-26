@@ -17,6 +17,7 @@
 
 mod bench;
 mod chances;
+mod cpu;
 mod datagen;
 mod eval;
 mod memory;
@@ -39,6 +40,7 @@ mod tt;
 mod tune;
 mod uci;
 
+use std::io::Write;
 use std::process::ExitCode;
 
 use output::say;
@@ -46,7 +48,19 @@ use output::say;
 const USAGE: &str =
     "usage: ferrook [bench | perft <depth> [<fen>] | datagen <options> | eval [<fen>]]";
 
+/// Asks first whether the CPU can run this build, before any code that may
+/// need its instructions.
 fn main() -> ExitCode {
+    if let Some(complaint) = cpu::complaint() {
+        // Nothing more can be done if nobody reads it.
+        let _ = std::io::stdout().write_all(complaint.as_bytes());
+        return ExitCode::FAILURE;
+    }
+    start()
+}
+
+#[inline(never)]
+fn start() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     match args.as_slice() {

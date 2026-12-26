@@ -39,7 +39,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86-64 at four levels: v2 (SSE4.2 and POPCNT); avx2 (x86-64-v3
+        # x86-64 at four levels: v2 (SSE4.2 and POPCNT, and AVX2 for the
+        # network where the CPU has it: runs everywhere); avx2 (x86-64-v3
         # without BMI2, for AMD CPUs before Zen 3, whose PEXT is slow); bmi2
         # (x86-64-v3, slider attacks indexed by PEXT); avx512 (x86-64-v4).
         # Not every runner has AVX-512, so that level's profile comes from an
@@ -69,6 +70,8 @@ jobs:
       # With --target, RUSTFLAGS reach only the engine, not build.rs, which
       # runs on the runner itself. The first build counts which way each branch
       # goes in the bench, and the second lays its code out for those counts.
+      # The builds for every x86-64 or Arm CPU have code for older ones and for
+      # newer ones, and choose when they start: both get their counts.
       - name: Record a profile of the bench
         env:
           RUSTFLAGS: ${{ matrix.profileflags || matrix.rustflags }} ${{ env.STATIC }} -C profile-generate=profile
@@ -77,6 +80,7 @@ jobs:
           exe=target/profiled/${{ matrix.target }}/release/ferrook
           if [[ "$RUNNER_OS" == Windows ]]; then exe=$exe.exe; fi
           "$exe" bench
+          case "${{ matrix.level }}" in v2 | any) FERROOK_OLDER_CPU=1 "$exe" bench ;; esac
           "$(rustc --print target-libdir)/../bin/llvm-profdata" merge -o profile/bench.profdata profile
       # Given a profile, LLVM also turns conditional moves into branches on
       # x86-64 where it expects to predict them. For Ferrook that costs more
@@ -117,12 +121,17 @@ jobs:
             echo "::error::no Bench line in the history"
             exit 1
           fi
-          result=$("$exe" bench | tail -n 1)
-          echo "$result (expected $expected nodes)"
-          if [[ "${result%% *}" != "$expected" ]]; then
-            echo "::error::${{ matrix.name }}: bench gives ${result%% *} nodes, the history says $expected"
-            exit 1
-          fi
+          check() {
+            local result
+            result=$("$exe" bench | tail -n 1)
+            echo "$result (expected $expected nodes)"
+            if [[ "${result%% *}" != "$expected" ]]; then
+              echo "::error::${{ matrix.name }}: bench gives ${result%% *} nodes, the history says $expected"
+              exit 1
+            fi
+          }
+          check
+          case "${{ matrix.level }}" in v2 | any) FERROOK_OLDER_CPU=1 check ;; esac
       - name: Package
         run: |
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#v}; else version=dev-${GITHUB_SHA::8}; fi

@@ -29,7 +29,17 @@ Ferrook trains its networks itself, with [bullet](https://github.com/jw1912/bull
 
 ## Downloads
 
-Each [release](https://github.com/ferrook/ferrook/releases) has ready-made engines for Windows and Linux on x86-64, at several CPU levels, and for 64-bit Arm on Linux and macOS; its notes say which build suits which CPU. `cargo install ferrook` builds the engine from [crates.io](https://crates.io/crates/ferrook) instead, downloading its network from the release on the way (with `curl` or `wget`; to build offline, give the full path of the release's `ferrook-<version>-default.bin` in the environment variable `FERROOK_NETWORK`); add `RUSTFLAGS="-C target-cpu=native"` for your CPU's full speed.
+Each [release](https://github.com/ferrook/ferrook/releases) has ready-made engines for Windows and Linux on x86-64, at four CPU levels, and for 64-bit Arm on Linux and macOS:
+
+| Name ends in | For |
+|---|---|
+| `bmi2` | Intel Core and Xeon CPUs since Haswell (2013) and AMD CPUs since Zen 3 (2020): the usual choice |
+| `avx2` | AMD CPUs before Zen 3, which have AVX2, but a slow PEXT instruction |
+| `avx512` | CPUs with AVX-512, such as AMD's since Zen 4 (2022); little faster there than `bmi2`, which runs there, too |
+| `v2` | every x86-64 CPU since about 2009; it uses AVX2 for the network where the CPU has it, so it is a safe choice |
+| `arm64` | 64-bit Arm CPUs, with the dot product of bytes where they have it |
+
+All of them search the same positions to the same depth. `cargo install ferrook` builds the engine from [crates.io](https://crates.io/crates/ferrook) instead, downloading its network from the release on the way (with `curl` or `wget`; to build offline, give the full path of the release's `ferrook-<version>-default.bin` in the environment variable `FERROOK_NETWORK`); add `RUSTFLAGS="-C target-cpu=native"` for your CPU's full speed.
 
 ## Building
 

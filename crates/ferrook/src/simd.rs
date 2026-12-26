@@ -7,14 +7,17 @@
 //! sum of activations times weights, and the stacks' pairwise products and
 //! dense layers.
 //!
-//! Each operation has a portable version and versions for AVX-512, AVX2 and
-//! NEON, one of which is chosen when the engine is built, from the target
-//! features the build enables (`-C target-cpu` or `-C target-feature`):
-//! - AVX-512 needs AVX512BW, and sums the output with VNNI's multiply, add
-//!   and accumulate (`vpdpwssd`) when AVX512VNNI is enabled as well;
-//! - AVX2 sums with the 256-bit form of the same instruction from AVX-VNNI
-//!   when `avxvnni` is enabled;
-//! - NEON is part of every 64-bit Arm target.
+//! Each operation has a portable version and versions for AVX-512, AVX2,
+//! SSE4.1 and NEON:
+//! - AVX-512 is for builds that enable AVX512BW (`-C target-cpu` or
+//!   `-C target-feature`), and uses VNNI's multiply, add and accumulate when
+//!   AVX512VNNI is enabled as well;
+//! - AVX2 is for builds that enable it, and for all others where the CPU turns
+//!   out to have it when the engine starts; it uses the same instructions from
+//!   AVX-VNNI when `avxvnni` is enabled;
+//! - SSE4.1, with SSSE3, serves those other builds where the CPU has no AVX2;
+//! - NEON is part of every 64-bit Arm target; its layers use the dot product
+//!   of bytes where the build enables it or the CPU turns out to have it.
 //!
 //! Every version does the same integer arithmetic, with no rounding and no
 //! overflow (the bounds that [`crate::nnue`] checks when it loads a network
@@ -78,10 +81,99 @@ pub fn prefetch(address: *const u8) {
 /// How many vectors the sums work on at once, each with an accumulator of
 /// its own.
 #[cfg(any(
-    all(target_arch = "x86_64", target_feature = "avx2"),
+    target_arch = "x86_64",
     all(target_arch = "aarch64", target_feature = "neon")
 ))]
 const UNROLL: usize = 4;
+
+/// Ends a function with the best version of an operation that the build and
+/// the CPU have. An engine built for AVX-512 or AVX2 runs on such CPUs only,
+/// and calls that version without asking. Any other x86-64 build asks the CPU
+/// first (the standard library does so once and keeps the answer).
+macro_rules! best {
+    ($name:ident $(::<$generic:ident>)? ($($argument:expr),*)) => {{
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+        #[allow(unsafe_code)]
+        // SAFETY: the engine is built for CPUs with AVX-512 (F and BW).
+        return unsafe { avx512::$name$(::<$generic>)?($($argument),*) };
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
+        #[allow(unsafe_code)]
+        if has_avx2() {
+            // SAFETY: the CPU has AVX2.
+            return unsafe { avx2::$name$(::<$generic>)?($($argument),*) };
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+        #[allow(unsafe_code)]
+        if has_sse41() {
+            // SAFETY: the CPU has SSSE3 and SSE4.1.
+            return unsafe { sse41::$name$(::<$generic>)?($($argument),*) };
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        return neon::$name$(::<$generic>)?($($argument),*);
+        #[cfg(not(any(
+            all(target_arch = "x86_64", target_feature = "avx512bw"),
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        portable::$name$(::<$generic>)?($($argument),*)
+    }};
+}
+
+/// Whether the CPU has AVX2 or Arm's dot product of bytes, for builds that do
+/// not know: the CPU is asked once. The environment variable
+/// `FERROOK_OLDER_CPU` makes the engine take it for one without them, so that
+/// one machine can test and profile both kinds of code of such a build.
+#[cfg(any(
+    all(target_arch = "x86_64", not(target_feature = "avx2")),
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+static IS_NEWER: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    #[cfg(target_arch = "x86_64")]
+    let newer = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(target_arch = "aarch64")]
+    let newer = std::arch::is_aarch64_feature_detected!("dotprod");
+    newer && std::env::var_os("FERROOK_OLDER_CPU").is_none()
+});
+
+/// Whether the CPU has AVX2; true without asking in a build for such CPUs.
+#[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "avx2",
+    not(target_feature = "avx512bw")
+))]
+#[inline(always)]
+fn has_avx2() -> bool {
+    true
+}
+
+/// See the build for CPUs with AVX2 only, above.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(test)]
+    if tests::OLDER.get() {
+        return false;
+    }
+    *IS_NEWER
+}
+
+/// Whether the CPU has SSE4.1 and SSSE3, as those since about 2008 do.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[inline(always)]
+fn has_sse41() -> bool {
+    std::arch::is_x86_feature_detected!("sse4.1") && std::arch::is_x86_feature_detected!("ssse3")
+}
+
+/// Whether the CPU has the dot product of bytes (FEAT_DotProd), as newer Arm
+/// CPUs do; true without asking in a build for such CPUs, as macOS's are.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn has_dot_product() -> bool {
+    #[cfg(test)]
+    if tests::OLDER.get() {
+        return false;
+    }
+    cfg!(target_feature = "dotprod") || *IS_NEWER
+}
 
 /// `from`, minus each layer of `subtract`, plus each layer of `add`, written
 /// to `out`.
@@ -127,29 +219,7 @@ fn fixed<const S: usize, const A: usize>(
     subtract: [&Layer; S],
     add: [&Layer; A],
 ) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    {
-        avx512::update(out, from, &subtract, &add)
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
-    {
-        avx2::update(out, from, &subtract, &add)
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        neon::update(out, from, &subtract, &add)
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "neon")
-    )))]
-    {
-        portable::update(out, from, &subtract, &add)
-    }
+    best!(update(out, from, &subtract, &add))
 }
 
 /// `from`, minus the columns of `columns` that `subtract` names, plus those
@@ -168,29 +238,7 @@ pub fn accumulate(
     subtract: impl Iterator<Item = usize> + Clone,
     add: impl Iterator<Item = usize> + Clone,
 ) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    {
-        avx512::accumulate(out, from, columns, subtract, add)
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
-    {
-        avx2::accumulate(out, from, columns, subtract, add)
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        neon::accumulate(out, from, columns, subtract, add)
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "neon")
-    )))]
-    {
-        portable::accumulate(out, from, columns, subtract, add)
-    }
+    best!(accumulate(out, from, columns, subtract, add))
 }
 
 /// The lengths [`dot`] takes are multiples of this: the most values any of
@@ -239,29 +287,7 @@ fn dispatch<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]
         values.len(),
         weights.len()
     );
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    {
-        avx512::dot::<SHIFTED>(values, shifts, weights)
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
-    {
-        avx2::dot::<SHIFTED>(values, shifts, weights)
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        neon::dot::<SHIFTED>(values, shifts, weights)
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "neon")
-    )))]
-    {
-        portable::dot::<SHIFTED>(values, shifts, weights)
-    }
+    best!(dot::<SHIFTED>(values, shifts, weights))
 }
 
 /// The bytes a perspective's accumulator gives the stacks: its two halves
@@ -287,29 +313,7 @@ fn products<const SHIFTED: bool>(
     shifts: &[i16; THREAT_WIDTH],
     out: &mut [u8; HIDDEN / 2],
 ) {
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    {
-        avx512::pairwise::<SHIFTED>(layer, shifts, out)
-    }
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
-    {
-        avx2::pairwise::<SHIFTED>(layer, shifts, out)
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        neon::pairwise::<SHIFTED>(layer, shifts, out)
-    }
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "neon")
-    )))]
-    {
-        portable::pairwise::<SHIFTED>(layer, shifts, out)
-    }
+    best!(pairwise::<SHIFTED>(layer, shifts, out))
 }
 
 /// The clipped ReLU of a stack layer's sum, at [`QS`] per 1.0, as a byte at
@@ -352,21 +356,7 @@ pub fn first_layer(
     bias: &[i32; 16],
 ) -> [i32; 16] {
     let mut sums = [0; 16];
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    avx512::sparse(input, weights, bias, &mut sums);
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
-    avx2::sparse(input, weights, bias, &mut sums);
-    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    neon::sparse(input, weights, bias, &mut sums);
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "dotprod")
-    )))]
-    portable::dense(input, weights, bias, &mut sums);
+    first(input, weights, bias, &mut sums);
     sums
 }
 
@@ -379,22 +369,23 @@ pub fn second_layer<const READ: usize>(
     bias: &[i32; 32],
 ) -> [i32; 32] {
     let mut sums = [0; 32];
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
-    avx512::dense::<2, 2>(input, weights, bias, &mut sums);
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx2",
-        not(target_feature = "avx512bw")
-    ))]
-    avx2::dense::<4, 1>(input, weights, bias, &mut sums);
-    #[cfg(all(target_arch = "aarch64", target_feature = "dotprod"))]
-    neon::dense::<8, 1>(input, weights, bias, &mut sums);
-    #[cfg(not(any(
-        all(target_arch = "x86_64", target_feature = "avx2"),
-        all(target_arch = "aarch64", target_feature = "dotprod")
-    )))]
-    portable::dense(input, weights, bias, &mut sums);
+    second(input, weights, bias, &mut sums);
     sums
+}
+
+#[inline(always)]
+fn first(
+    input: &[u8; HIDDEN],
+    weights: &[i8; 16 * HIDDEN],
+    bias: &[i32; 16],
+    sums: &mut [i32; 16],
+) {
+    best!(sparse(input, weights, bias, sums))
+}
+
+#[inline(always)]
+fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+    best!(second(input, weights, bias, sums))
 }
 
 /// The versions for any CPU: the fallback, and the reference the tests hold
@@ -481,12 +472,40 @@ pub mod portable {
         sums.copy_from_slice(bias);
         let groups = input.as_chunks::<4>().0;
         for (group, block) in groups.iter().zip(weights.chunks_exact(4 * outputs)) {
-            for (sum, neuron) in sums.iter_mut().zip(block.as_chunks::<4>().0) {
-                for (&input, &weight) in group.iter().zip(neuron) {
-                    *sum += i32::from(input) * i32::from(weight);
-                }
+            add_group(group, block, sums);
+        }
+    }
+
+    /// Adds the products of four inputs with their weights to every neuron's sum.
+    #[inline(always)]
+    fn add_group(group: &[u8; 4], block: &[i8], sums: &mut [i32]) {
+        for (sum, neuron) in sums.iter_mut().zip(block.as_chunks::<4>().0) {
+            for (&input, &weight) in group.iter().zip(neuron) {
+                *sum += i32::from(input) * i32::from(weight);
             }
         }
+    }
+
+    /// See [`super::first_layer`]: [`dense`] without the groups of four inputs
+    /// that are all zero, as most are.
+    pub fn sparse(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        sums: &mut [i32; 16],
+    ) {
+        *sums = *bias;
+        let groups = input.as_chunks::<4>().0;
+        for (group, block) in groups.iter().zip(weights.as_chunks::<64>().0) {
+            if *group != [0; 4] {
+                add_group(group, block, sums);
+            }
+        }
+    }
+
+    /// See [`super::second_layer`].
+    pub fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+        dense(input, weights, bias, sums);
     }
 
     /// See [`super::dot`]. The terms are added in 32 bits [`CHUNK`] at a
@@ -525,19 +544,17 @@ mod avx512 {
     // takes.
     const _: () = assert!((HIDDEN / (UNROLL * WIDTH) * 2) as i64 * MAX_TERM <= i32::MAX as i64);
 
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub fn update<const S: usize, const A: usize>(
         out: &mut Layer,
         from: &Layer,
         subtract: &[&Layer; S],
         add: &[&Layer; A],
     ) {
-        // SAFETY: the intrinsics need AVX-512 (F and BW), which this module
-        // is compiled only with, enabled for the whole build; such a build
-        // cannot run on a CPU without it anyway (Rust 1.100 still asks for
-        // an unsafe block, as in `ferrook_core::magic`). Each load and store
-        // covers WIDTH values from offset `i`, a multiple of WIDTH below
-        // HIDDEN, so inside the layer's array; the unaligned forms need no
-        // alignment, and `out` is a distinct mutable borrow.
+        // SAFETY: each load and store covers WIDTH values from offset `i`, a
+        // multiple of WIDTH below HIDDEN, so inside the layer's array; the
+        // unaligned forms need no alignment, and `out` is a distinct mutable
+        // borrow.
         unsafe {
             for i in (0..HIDDEN).step_by(WIDTH) {
                 let mut value = _mm512_loadu_si512(from.0.as_ptr().add(i).cast());
@@ -554,6 +571,7 @@ mod avx512 {
         }
     }
 
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub fn accumulate(
         out: &mut [i16; THREAT_WIDTH],
         from: &[i16; THREAT_WIDTH],
@@ -596,6 +614,7 @@ mod avx512 {
         }
     }
 
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 16]; UNROLL];
         // SAFETY: as in `update`; VNNI's instruction is used only when the
@@ -641,6 +660,7 @@ mod avx512 {
             .map(|&lane| i64::from(lane))
             .sum()
     }
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
         shifts: &[i16; THREAT_WIDTH],
@@ -682,7 +702,8 @@ mod avx512 {
     /// See [`super::first_layer`], with `V` vectors of 16 neurons and `S`
     /// sets of sums taking the groups of inputs in turn, so that a
     /// multiply-add need not wait for the one before.
-    pub fn dense<const V: usize, const S: usize>(
+    #[target_feature(enable = "avx512f,avx512bw")]
+    fn dense<const V: usize, const S: usize>(
         input: &[u8],
         weights: &[i8],
         bias: &[i32],
@@ -720,9 +741,16 @@ mod avx512 {
         }
     }
 
+    /// See [`super::second_layer`].
+    #[target_feature(enable = "avx512f,avx512bw")]
+    pub fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+        dense::<2, 2>(input, weights, bias, sums);
+    }
+
     /// [`super::first_layer`] skipping the groups of four inputs that are
     /// all zero, as most are: the others are found as bits of a mask,
     /// sixteen groups a vector, then taken in turn by two sets of sums.
+    #[target_feature(enable = "avx512f,avx512bw")]
     pub fn sparse(
         input: &[u8; HIDDEN],
         weights: &[i8; 16 * HIDDEN],
@@ -802,12 +830,9 @@ mod avx512 {
     }
 }
 
-/// AVX2: 16 values a vector, sums of 8 lanes.
-#[cfg(all(
-    target_arch = "x86_64",
-    target_feature = "avx2",
-    not(target_feature = "avx512bw")
-))]
+/// AVX2: 16 values a vector, sums of 8 lanes. Its functions may be called
+/// only on a CPU that has it, which [`best`] sees to.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
 #[allow(unsafe_code)]
 mod avx2 {
     use core::arch::x86_64::*;
@@ -821,19 +846,17 @@ mod avx2 {
     // takes.
     const _: () = assert!((HIDDEN / (UNROLL * WIDTH) * 2) as i64 * MAX_TERM <= i32::MAX as i64);
 
+    #[target_feature(enable = "avx2")]
     pub fn update<const S: usize, const A: usize>(
         out: &mut Layer,
         from: &Layer,
         subtract: &[&Layer; S],
         add: &[&Layer; A],
     ) {
-        // SAFETY: the intrinsics need AVX2, which this module is compiled
-        // only with, enabled for the whole build; such a build cannot run on
-        // a CPU without it anyway (Rust 1.100 still asks for an unsafe
-        // block, as in `ferrook_core::magic`). Each load and store covers
-        // WIDTH values from offset `i`, a multiple of WIDTH below HIDDEN, so
-        // inside the layer's array; the unaligned forms need no alignment,
-        // and `out` is a distinct mutable borrow.
+        // SAFETY: each load and store covers WIDTH values from offset `i`, a
+        // multiple of WIDTH below HIDDEN, so inside the layer's array; the
+        // unaligned forms need no alignment, and `out` is a distinct mutable
+        // borrow.
         unsafe {
             for i in (0..HIDDEN).step_by(WIDTH) {
                 let mut value = _mm256_loadu_si256(from.0.as_ptr().add(i).cast());
@@ -850,6 +873,7 @@ mod avx2 {
         }
     }
 
+    #[target_feature(enable = "avx2")]
     pub fn accumulate(
         out: &mut [i16; THREAT_WIDTH],
         from: &[i16; THREAT_WIDTH],
@@ -892,6 +916,7 @@ mod avx2 {
         }
     }
 
+    #[target_feature(enable = "avx2")]
     pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
         let mut lanes = [[0i32; 8]; UNROLL];
         // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
@@ -937,6 +962,7 @@ mod avx2 {
             .map(|&lane| i64::from(lane))
             .sum()
     }
+    #[target_feature(enable = "avx2")]
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
         shifts: &[i16; THREAT_WIDTH],
@@ -979,7 +1005,8 @@ mod avx2 {
     /// multiply-add need not wait for the one before. Without AVX-VNNI, the
     /// byte multiply-add's 16-bit pair sums cannot saturate: the inputs are
     /// at most 127, so a pair is at most 2·127·128 = 32,512 in size.
-    pub fn dense<const V: usize, const S: usize>(
+    #[target_feature(enable = "avx2")]
+    fn dense<const V: usize, const S: usize>(
         input: &[u8],
         weights: &[i8],
         bias: &[i32],
@@ -1017,9 +1044,16 @@ mod avx2 {
         }
     }
 
+    /// See [`super::second_layer`].
+    #[target_feature(enable = "avx2")]
+    pub fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+        dense::<4, 1>(input, weights, bias, sums);
+    }
+
     /// [`super::first_layer`] skipping the groups of four inputs that are
     /// all zero, as most are: the others are found as bits of a mask,
     /// eight groups a vector, then taken in turn by two sets of sums.
+    #[target_feature(enable = "avx2")]
     pub fn sparse(
         input: &[u8; HIDDEN],
         weights: &[i8; 16 * HIDDEN],
@@ -1095,6 +1129,219 @@ mod avx2 {
                     total = _mm256_add_epi32(total, set[j]);
                 }
                 _mm256_storeu_si256(sums.as_mut_ptr().add(8 * j).cast(), total);
+            }
+        }
+    }
+}
+
+/// SSE4.1, with SSSE3's multiplications: 8 values a vector, sums of 4 lanes,
+/// for x86-64 CPUs without AVX2. Its functions may be called only on a CPU
+/// that has both, which [`best`] sees to.
+#[cfg(all(target_arch = "x86_64", not(target_feature = "avx2")))]
+#[allow(unsafe_code)]
+mod sse41 {
+    use core::arch::x86_64::*;
+
+    use super::{HIDDEN, Layer, Layer8, QA, THREAT_WIDTH};
+
+    const WIDTH: usize = 8;
+    const _: () = assert!(HIDDEN.is_multiple_of(WIDTH));
+
+    /// Only a network without stacks needs it: left to the compiler.
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub fn dot<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]) -> i64 {
+        super::portable::dot::<SHIFTED>(values, shifts, weights)
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub fn update<const S: usize, const A: usize>(
+        out: &mut Layer,
+        from: &Layer,
+        subtract: &[&Layer; S],
+        add: &[&Layer; A],
+    ) {
+        // SAFETY: each load and store covers WIDTH values from offset `i`, a
+        // multiple of WIDTH below HIDDEN, so inside the layer's array; the
+        // unaligned forms need no alignment, and `out` is a distinct mutable
+        // borrow.
+        unsafe {
+            for i in (0..HIDDEN).step_by(WIDTH) {
+                let mut value = _mm_loadu_si128(from.0.as_ptr().add(i).cast());
+                for layer in subtract {
+                    value = _mm_sub_epi16(value, _mm_loadu_si128(layer.0.as_ptr().add(i).cast()));
+                }
+                for layer in add {
+                    value = _mm_add_epi16(value, _mm_loadu_si128(layer.0.as_ptr().add(i).cast()));
+                }
+                _mm_storeu_si128(out.0.as_mut_ptr().add(i).cast(), value);
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub fn accumulate(
+        out: &mut [i16; THREAT_WIDTH],
+        from: &[i16; THREAT_WIDTH],
+        columns: &[Layer8],
+        subtract: impl Iterator<Item = usize> + Clone,
+        add: impl Iterator<Item = usize> + Clone,
+    ) {
+        /// The sums a pass holds in registers: 64 of them.
+        const VECTORS: usize = 8;
+        const BLOCK: usize = VECTORS * WIDTH;
+        const _: () = assert!(THREAT_WIDTH.is_multiple_of(BLOCK));
+        // SAFETY: as in `update`: every load and store of sums covers WIDTH
+        // values from a multiple of WIDTH below THREAT_WIDTH. `columns[..]`
+        // checks each index, and each load of a column takes WIDTH int8
+        // values from a multiple of WIDTH below THREAT_WIDTH, its length.
+        unsafe {
+            for block in (0..THREAT_WIDTH).step_by(BLOCK) {
+                let mut sums = [_mm_setzero_si128(); VECTORS];
+                for (k, sum) in sums.iter_mut().enumerate() {
+                    *sum = _mm_loadu_si128(from.as_ptr().add(block + k * WIDTH).cast());
+                }
+                for index in subtract.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
+                    for (k, sum) in sums.iter_mut().enumerate() {
+                        let weights = _mm_loadl_epi64(column.add(k * WIDTH).cast());
+                        *sum = _mm_sub_epi16(*sum, _mm_cvtepi8_epi16(weights));
+                    }
+                }
+                for index in add.clone() {
+                    let column = columns[index].0.as_ptr().add(block);
+                    for (k, sum) in sums.iter_mut().enumerate() {
+                        let weights = _mm_loadl_epi64(column.add(k * WIDTH).cast());
+                        *sum = _mm_add_epi16(*sum, _mm_cvtepi8_epi16(weights));
+                    }
+                }
+                for (k, &sum) in sums.iter().enumerate() {
+                    _mm_storeu_si128(out.as_mut_ptr().add(block + k * WIDTH).cast(), sum);
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub fn pairwise<const SHIFTED: bool>(
+        layer: &Layer,
+        shifts: &[i16; THREAT_WIDTH],
+        out: &mut [u8; HIDDEN / 2],
+    ) {
+        const HALF: usize = HIDDEN / 2;
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from an
+        // offset that leaves room for them in the layer's array, or in
+        // `shifts` from a multiple of WIDTH below its length, and each
+        // store 16 bytes from a multiple of 16 below HALF.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            let top = _mm_set1_epi16(QA as i16);
+            let clamped = |at: usize| {
+                let mut value = _mm_loadu_si128(layer.0.as_ptr().add(at).cast());
+                if SHIFTED && at < THREAT_WIDTH {
+                    let shift = _mm_loadu_si128(shifts.as_ptr().add(at).cast());
+                    value = _mm_adds_epi16(value, shift);
+                }
+                _mm_min_epi16(_mm_max_epi16(value, zero), top)
+            };
+            for i in (0..HALF).step_by(2 * WIDTH) {
+                // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
+                // is (ab + 256) >> 9; 64a is at most 16,320.
+                let product = |at: usize| {
+                    _mm_mulhrs_epi16(_mm_slli_epi16::<6>(clamped(at)), clamped(HALF + at))
+                };
+                let bytes = _mm_packus_epi16(product(i), product(i + WIDTH));
+                _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), bytes);
+            }
+        }
+    }
+
+    /// `sum` plus the products of four inputs, repeated in `x`, with the weights
+    /// of four neurons. The 16-bit pair sums cannot saturate: the inputs are at
+    /// most 127, so a pair is at most 2·127·128 = 32,512 in size.
+    #[inline]
+    #[target_feature(enable = "sse4.1,ssse3")]
+    fn add_products(sum: __m128i, w: __m128i, x: __m128i) -> __m128i {
+        let pairs = _mm_maddubs_epi16(x, w);
+        _mm_add_epi32(sum, _mm_madd_epi16(pairs, _mm_set1_epi16(1)))
+    }
+
+    /// See [`super::second_layer`].
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+        const VECTORS: usize = 8;
+        assert!(weights.len() == input.len() * 4 * VECTORS && input.len().is_multiple_of(4));
+        // SAFETY: as in `update`. By the assertion, group `g`'s vector `j` of
+        // 16 weights at 16·(VECTORS·g + j) lies inside `weights`; each 4 biases
+        // or sums at 4·j lie inside `bias` or `sums`.
+        unsafe {
+            let mut totals = [_mm_setzero_si128(); VECTORS];
+            for (j, total) in totals.iter_mut().enumerate() {
+                *total = _mm_loadu_si128(bias.as_ptr().add(4 * j).cast());
+            }
+            for (g, group) in input.as_chunks::<4>().0.iter().enumerate() {
+                let x = _mm_set1_epi32(i32::from_le_bytes(*group));
+                for (j, total) in totals.iter_mut().enumerate() {
+                    let w = _mm_loadu_si128(weights.as_ptr().add(16 * (VECTORS * g + j)).cast());
+                    *total = add_products(*total, w, x);
+                }
+            }
+            for (j, total) in totals.iter().enumerate() {
+                _mm_storeu_si128(sums.as_mut_ptr().add(4 * j).cast(), *total);
+            }
+        }
+    }
+
+    /// [`super::first_layer`] skipping the groups of four inputs that are
+    /// all zero, as most are: the others are found as bits of a mask, four
+    /// groups a vector, then taken in turn by two sets of sums.
+    #[target_feature(enable = "sse4.1,ssse3")]
+    pub fn sparse(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        sums: &mut [i32; 16],
+    ) {
+        const _: () = assert!(HIDDEN.is_multiple_of(256));
+        let mut masks = [0u64; HIDDEN / 256];
+        let groups = input.as_chunks::<4>().0;
+        // SAFETY: as in `update`. In the mask, each load of 16 input bytes is
+        // one of `input`'s chunks. A group's bit is set only for one of the
+        // HIDDEN / 4 groups, whose 4 vectors of weights, at 64·g + 16·j, lie
+        // inside `weights`. The 4 biases or sums at 4·j lie inside `bias` or
+        // `sums`.
+        unsafe {
+            let zero = _mm_setzero_si128();
+            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
+                for (i, chunk) in quarter.as_chunks::<16>().0.iter().enumerate() {
+                    let bits = _mm_loadu_si128(chunk.as_ptr().cast());
+                    let empty = _mm_castsi128_ps(_mm_cmpeq_epi32(bits, zero));
+                    let nonzero = !(_mm_movemask_ps(empty) as u32) & 0xF;
+                    *mask |= u64::from(nonzero) << (4 * i);
+                }
+            }
+            let mut sets = [[zero; 4]; 2];
+            for (word, &mask) in masks.iter().enumerate() {
+                let mut mask = mask;
+                'groups: loop {
+                    for set in &mut sets {
+                        if mask == 0 {
+                            break 'groups;
+                        }
+                        let g = 64 * word + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let x = _mm_set1_epi32(i32::from_le_bytes(groups[g]));
+                        for (j, sum) in set.iter_mut().enumerate() {
+                            let w = _mm_loadu_si128(weights.as_ptr().add(64 * g + 16 * j).cast());
+                            *sum = add_products(*sum, w, x);
+                        }
+                    }
+                }
+            }
+            for j in 0..4 {
+                let start = _mm_loadu_si128(bias.as_ptr().add(4 * j).cast());
+                let total = _mm_add_epi32(start, _mm_add_epi32(sets[0][j], sets[1][j]));
+                _mm_storeu_si128(sums.as_mut_ptr().add(4 * j).cast(), total);
             }
         }
     }
@@ -1250,21 +1497,95 @@ mod neon {
         }
     }
 
-    #[cfg(target_feature = "dotprod")]
+    /// `sum` plus the products of four inputs, repeated in `x`, with the weights
+    /// of four neurons: by the dot product of bytes if `DOT`, else as 16-bit
+    /// products that are added in pairs and then in pairs of pairs. No pair can
+    /// overflow: the inputs are at most 127, so it is at most 2·127·128 = 32,512
+    /// in size.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the dot product if `DOT`.
+    #[inline(always)]
+    unsafe fn add_products<const DOT: bool>(
+        sum: int32x4_t,
+        w: int8x16_t,
+        x: int8x16_t,
+    ) -> int32x4_t {
+        // SAFETY: NEON is part of the target, and the rest is the caller's part.
+        unsafe {
+            if DOT {
+                vdotq_s32(sum, w, x)
+            } else {
+                let low = vmull_s8(vget_low_s8(w), vget_low_s8(x));
+                let high = vmull_high_s8(w, x);
+                vpadalq_s16(sum, vpaddq_s16(low, high))
+            }
+        }
+    }
+
+    /// See [`super::second_layer`].
+    pub fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+        if super::has_dot_product() {
+            // SAFETY: the CPU has the dot product.
+            unsafe { second_with_dot(input, weights, bias, sums) }
+        } else {
+            // SAFETY: without `DOT` nothing is asked of the CPU.
+            unsafe { dense::<8, 1, false>(input, weights, bias, sums) }
+        }
+    }
+
+    #[target_feature(enable = "dotprod")]
+    fn second_with_dot(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) {
+        // SAFETY: this function's caller sees to the dot product.
+        unsafe { dense::<8, 1, true>(input, weights, bias, sums) }
+    }
+
+    /// See [`super::first_layer`].
+    pub fn sparse(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        sums: &mut [i32; 16],
+    ) {
+        if super::has_dot_product() {
+            // SAFETY: the CPU has the dot product.
+            unsafe { sparse_with_dot(input, weights, bias, sums) }
+        } else {
+            // SAFETY: without `DOT` nothing is asked of the CPU.
+            unsafe { sparse_by::<false>(input, weights, bias, sums) }
+        }
+    }
+
+    #[target_feature(enable = "dotprod")]
+    fn sparse_with_dot(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+        sums: &mut [i32; 16],
+    ) {
+        // SAFETY: this function's caller sees to the dot product.
+        unsafe { sparse_by::<true>(input, weights, bias, sums) }
+    }
+
     /// See [`super::first_layer`], with `V` vectors of 4 neurons and `S`
     /// sets of sums taking the groups of inputs in turn, so that a
     /// multiply-add need not wait for the one before. The inputs, at most
     /// 127, read the same as signed bytes, for the signed dot product.
-    pub fn dense<const V: usize, const S: usize>(
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the dot product if `DOT`.
+    #[inline(always)]
+    unsafe fn dense<const V: usize, const S: usize, const DOT: bool>(
         input: &[u8],
         weights: &[i8],
         bias: &[i32],
         sums: &mut [i32],
     ) {
         assert!(weights.len() == input.len() * 4 * V && input.len().is_multiple_of(4 * S));
-        // SAFETY: as in `update`; the dot product needs `dotprod`, which this
-        // function is compiled only with. By the assertion,
-        // group `g`'s vector `j` of 16 weights at 16·(V·g + j) lies inside
+        // SAFETY: as in `update`; the caller sees to the dot product. By the
+        // assertion, group `g`'s vector `j` of 16 weights at 16·(V·g + j) lies inside
         // `weights`.
         unsafe {
             let mut sets = [[vdupq_n_s32(0); V]; S];
@@ -1275,7 +1596,7 @@ mod neon {
                     let x = vreinterpretq_s8_u32(vdupq_n_u32(u32::from_le_bytes(*group)));
                     for (j, sum) in sets[k].iter_mut().enumerate() {
                         let w = vld1q_s8(weights.as_ptr().add(16 * (V * g + j)));
-                        *sum = vdotq_s32(*sum, w, x);
+                        *sum = add_products::<DOT>(*sum, w, x);
                     }
                 }
             }
@@ -1283,11 +1604,15 @@ mod neon {
         }
     }
 
-    #[cfg(target_feature = "dotprod")]
     /// [`super::first_layer`] skipping the groups of four inputs that are
     /// all zero, as most are: the others are found as bits of a mask,
     /// four groups a vector, then taken in turn by two sets of sums.
-    pub fn sparse(
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the dot product if `DOT`.
+    #[inline(always)]
+    unsafe fn sparse_by<const DOT: bool>(
         input: &[u8; HIDDEN],
         weights: &[i8; 16 * HIDDEN],
         bias: &[i32; 16],
@@ -1296,8 +1621,7 @@ mod neon {
         const _: () = assert!(HIDDEN.is_multiple_of(256));
         let mut masks = [0u64; HIDDEN / 256];
         let groups = input.as_chunks::<4>().0;
-        // SAFETY: as in `update`; the dot product needs `dotprod`, which this
-        // function is compiled only with. In the mask,
+        // SAFETY: as in `update`; the caller sees to the dot product. In the mask,
         // each load of 16 input bytes is one of `input`'s chunks, and the
         // bit weights an array of four. A group's bit is
         // set only for one of the HIDDEN / 4 groups, whose 4 vectors of weights,
@@ -1326,7 +1650,7 @@ mod neon {
                         let x = vreinterpretq_s8_u32(vdupq_n_u32(u32::from_le_bytes(groups[g])));
                         for (j, sum) in set.iter_mut().enumerate() {
                             let w = vld1q_s8(weights.as_ptr().add(64 * g + 16 * j));
-                            *sum = vdotq_s32(*sum, w, x);
+                            *sum = add_products::<DOT>(*sum, w, x);
                         }
                     }
                 }
@@ -1335,7 +1659,6 @@ mod neon {
         }
     }
 
-    #[cfg(target_feature = "dotprod")]
     /// The sums of every set plus `bias`, into `sums`.
     #[inline(always)]
     fn finish<const V: usize, const S: usize>(
@@ -1360,9 +1683,26 @@ mod neon {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use ferrook_core::rng::SplitMix64;
 
     use super::*;
+
+    thread_local! {
+        /// Set while a test takes the CPU for an older one: without AVX2, or
+        /// without Arm's dot product. A build for newer CPUs only stays with
+        /// its version.
+        pub(super) static OLDER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Runs `check` with each version that the build may choose on this CPU.
+    fn with_each_version(check: fn()) {
+        check();
+        OLDER.set(true);
+        check();
+        OLDER.set(false);
+    }
 
     /// A layer of values from `values`.
     fn layer(rng: &mut SplitMix64, values: impl Fn(&mut SplitMix64) -> i16) -> Layer {
@@ -1390,6 +1730,10 @@ mod tests {
 
     #[test]
     fn updates_match_the_portable_version() {
+        with_each_version(check_updates_match_the_portable_version);
+    }
+
+    fn check_updates_match_the_portable_version() {
         let mut rng = SplitMix64::new(1);
         for _ in 0..200 {
             let from = layer(&mut rng, any);
@@ -1410,6 +1754,10 @@ mod tests {
 
     #[test]
     fn threat_sums_match_a_plain_sum() {
+        with_each_version(check_threat_sums_match_a_plain_sum);
+    }
+
+    fn check_threat_sums_match_a_plain_sum() {
         let mut rng = SplitMix64::new(5);
         let columns: Vec<Layer8> = (0..40)
             .map(|_| Layer8(std::array::from_fn(|_| rng.next_u64() as i8)))
@@ -1444,6 +1792,10 @@ mod tests {
 
     #[test]
     fn sums_match_the_portable_version() {
+        with_each_version(check_sums_match_the_portable_version);
+    }
+
+    fn check_sums_match_the_portable_version() {
         let mut rng = SplitMix64::new(2);
         for round in 0..2_000 {
             let values = if round % 2 == 0 { any } else { near_activation };
@@ -1458,6 +1810,10 @@ mod tests {
 
     #[test]
     fn shifted_sums_match_a_plain_sum() {
+        with_each_version(check_shifted_sums_match_a_plain_sum);
+    }
+
+    fn check_shifted_sums_match_a_plain_sum() {
         // Any 16-bit values and shifts, so that many additions saturate, and
         // values and shifts around the activation's range.
         let mut rng = SplitMix64::new(6);
@@ -1486,6 +1842,10 @@ mod tests {
 
     #[test]
     fn sums_over_parts_add_up_to_the_whole() {
+        with_each_version(check_sums_over_parts_add_up_to_the_whole);
+    }
+
+    fn check_sums_over_parts_add_up_to_the_whole() {
         let mut rng = SplitMix64::new(4);
         for round in 0..500 {
             let values = if round % 2 == 0 { any } else { near_activation };
@@ -1508,6 +1868,10 @@ mod tests {
 
     #[test]
     fn pairwise_products_match_the_portable_version() {
+        with_each_version(check_pairwise_products_match_the_portable_version);
+    }
+
+    fn check_pairwise_products_match_the_portable_version() {
         let mut rng = SplitMix64::new(3);
         for round in 0..2_000 {
             let values = if round % 2 == 0 { any } else { near_activation };
@@ -1526,6 +1890,10 @@ mod tests {
 
     #[test]
     fn pairwise_products_round_to_the_nearest() {
+        with_each_version(check_pairwise_products_round_to_the_nearest);
+    }
+
+    fn check_pairwise_products_round_to_the_nearest() {
         // Every pair of activations: a in the first half, against each b
         // in the second.
         const _: () = assert!(HIDDEN / 2 > QA as usize);
@@ -1570,6 +1938,10 @@ mod tests {
 
     #[test]
     fn dense_layers_match_the_portable_version() {
+        with_each_version(check_dense_layers_match_the_portable_version);
+    }
+
+    fn check_dense_layers_match_the_portable_version() {
         let mut rng = SplitMix64::new(4);
         let weight = |rng: &mut SplitMix64| rng.below(256) as u8 as i8;
         let bias = |rng: &mut SplitMix64| rng.below(8_001) as i32 - 3_000;
@@ -1605,6 +1977,10 @@ mod tests {
 
     #[test]
     fn sparse_inputs_match_the_portable_version() {
+        with_each_version(check_sparse_inputs_match_the_portable_version);
+    }
+
+    fn check_sparse_inputs_match_the_portable_version() {
         // Inputs whose groups of four are zero with every probability from
         // none to all, the skipped groups' weights large.
         let mut rng = SplitMix64::new(6);
@@ -1707,6 +2083,10 @@ mod tests {
 
     #[test]
     fn the_extreme_sums_are_exact() {
+        with_each_version(check_the_extreme_sums_are_exact);
+    }
+
+    fn check_the_extreme_sums_are_exact() {
         let top = Layer([QA as i16; HIDDEN]);
         for weight in [MAX_OUTPUT_WEIGHT as i16, -(MAX_OUTPUT_WEIGHT as i16)] {
             let weights = Layer([weight; HIDDEN]);
