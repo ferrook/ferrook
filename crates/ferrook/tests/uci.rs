@@ -491,6 +491,27 @@ fn quits_even_during_a_search() {
     }
 }
 
+/// Such as when the GUI has crashed: no reason for the engine to crash too.
+#[test]
+fn ends_quietly_when_nobody_reads_its_output() {
+    let mut engine = Command::new(env!("CARGO_BIN_EXE_ferrook"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the engine starts");
+    let mut stdin = engine.stdin.take().expect("a stdin pipe");
+    stdin
+        .write_all(b"position startpos\ngo infinite\n")
+        .expect("the engine reads");
+    drop(engine.stdout.take());
+    // The next iteration's line finds the pipe closed. The input stays open.
+    let ended = engine.wait_with_output().expect("the engine ends");
+    drop(stdin);
+    assert_eq!(ended.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&ended.stderr), "");
+}
+
 #[test]
 fn searches_with_several_threads() {
     let mut engine = Engine::start();

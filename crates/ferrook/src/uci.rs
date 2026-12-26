@@ -36,6 +36,7 @@ use std::time::Instant;
 
 use ferrook_core::Position;
 
+use crate::output::say;
 use crate::search::{Company, Histories, Search};
 use crate::time::{Limits, MOVE_OVERHEAD};
 use crate::tt::TranspositionTable;
@@ -143,7 +144,7 @@ impl Engine {
                 // The first use of the built-in network unpacks it: better
                 // here than on the first move's clock.
                 let _ = crate::nnue::current();
-                println!("readyok");
+                say!("readyok");
             }
             "ucinewgame" => {
                 self.stop_search();
@@ -198,7 +199,7 @@ impl Engine {
             // Wake a search that is holding its bestmove back.
             worker.thread().unpark();
             let (table, histories) = worker.join().unwrap_or_else(|_| {
-                println!(
+                say!(
                     "info string the search thread failed; the hash table and histories were reset"
                 );
                 (
@@ -222,13 +223,13 @@ impl Engine {
                 match Position::from_fen(&args[1..end].join(" ")) {
                     Ok(position) => (position, &args[end..]),
                     Err(error) => {
-                        println!("info string ignoring the position: {error}");
+                        say!("info string ignoring the position: {error}");
                         return;
                     }
                 }
             }
             _ => {
-                println!("info string ignoring the position: expected startpos or fen");
+                say!("info string ignoring the position: expected startpos or fen");
                 return;
             }
         };
@@ -236,7 +237,7 @@ impl Engine {
         if rest.first() == Some(&"moves") {
             for text in &rest[1..] {
                 let Some(mv) = position.parse_move(text) else {
-                    println!("info string ignoring {text} and the moves after it: not legal here");
+                    say!("info string ignoring {text} and the moves after it: not legal here");
                     break;
                 };
                 history.push(position.key());
@@ -296,9 +297,9 @@ impl Engine {
                 outcome
             });
             match (outcome.best_move, outcome.pv.get(1)) {
-                (Some(mv), Some(reply)) => println!("bestmove {mv} ponder {reply}"),
-                (Some(mv), None) => println!("bestmove {mv}"),
-                (None, _) => println!("bestmove 0000"),
+                (Some(mv), Some(reply)) => say!("bestmove {mv} ponder {reply}"),
+                (Some(mv), None) => say!("bestmove {mv}"),
+                (None, _) => say!("bestmove 0000"),
             }
             (table, histories)
         }));
@@ -326,19 +327,19 @@ impl Engine {
                     self.table = None;
                     self.table = Some(TranspositionTable::new(self.hash_megabytes));
                 }
-                Err(_) => println!("info string ignoring Hash: {value} is not a number"),
+                Err(_) => say!("info string ignoring Hash: {value} is not a number"),
             },
             "move overhead" => match value.parse::<u64>() {
                 Ok(millis) => self.move_overhead = millis.min(MAX_MOVE_OVERHEAD),
-                Err(_) => println!("info string ignoring Move Overhead: {value} is not a number"),
+                Err(_) => say!("info string ignoring Move Overhead: {value} is not a number"),
             },
             "threads" => match value.trim().parse::<usize>() {
                 Ok(threads) => self.threads = threads.clamp(1, MAX_THREADS),
-                Err(_) => println!("info string ignoring Threads: {value} is not a number"),
+                Err(_) => say!("info string ignoring Threads: {value} is not a number"),
             },
             "multipv" => match value.trim().parse::<usize>() {
                 Ok(lines) => self.multi_pv = lines.clamp(1, MAX_MULTI_PV),
-                Err(_) => println!("info string ignoring MultiPV: {value} is not a number"),
+                Err(_) => say!("info string ignoring MultiPV: {value} is not a number"),
             },
             // The GUI says with it that it may send go ponder.
             "ponder" => {}
@@ -349,47 +350,48 @@ impl Engine {
                 } else {
                     match crate::nnue::choose_file(std::path::Path::new(&value)) {
                         Ok((network, another)) => {
-                            println!(
+                            say!(
                                 "info string using the network {} ({:016x})",
-                                network.name, network.hash
+                                network.name,
+                                network.hash
                             );
                             // The table's scores are the old network's.
                             if another {
                                 self.forget();
                             }
                         }
-                        Err(why) => println!("info string ignoring EvalFile: {why}"),
+                        Err(why) => say!("info string ignoring EvalFile: {why}"),
                     }
                 }
             }
-            "syzygypath" => println!("info string {}", crate::tablebase::choose(&value)),
+            "syzygypath" => say!("info string {}", crate::tablebase::choose(&value)),
             "syzygyprobelimit" => match value.trim().parse::<u32>() {
                 Ok(pieces) => self.syzygy_probe_limit = pieces.min(MAX_SYZYGY_PIECES),
                 Err(_) => {
-                    println!("info string ignoring SyzygyProbeLimit: {value} is not a number")
+                    say!("info string ignoring SyzygyProbeLimit: {value} is not a number")
                 }
             },
             "syzygyprobedepth" => match value.trim().parse::<u32>() {
                 Ok(depth) => self.syzygy_probe_depth = depth.clamp(1, MAX_SYZYGY_DEPTH),
                 Err(_) => {
-                    println!("info string ignoring SyzygyProbeDepth: {value} is not a number")
+                    say!("info string ignoring SyzygyProbeDepth: {value} is not a number")
                 }
             },
             "syzygy50moverule" => match value.trim().to_ascii_lowercase().as_str() {
                 "true" => self.syzygy_rule50 = true,
                 "false" => self.syzygy_rule50 = false,
                 _ => {
-                    println!("info string ignoring Syzygy50MoveRule: {value} is not true or false")
+                    say!("info string ignoring Syzygy50MoveRule: {value} is not true or false")
                 }
             },
             "uci_showwdl" => match value.trim().to_ascii_lowercase().as_str() {
                 "true" => self.show_wdl = true,
                 "false" => self.show_wdl = false,
-                _ => println!("info string ignoring UCI_ShowWDL: {value} is not true or false"),
+                _ => say!("info string ignoring UCI_ShowWDL: {value} is not true or false"),
             },
             #[cfg(feature = "tune")]
             other if crate::tune::set(other, &value) => {}
-            _ => println!("info string ignoring the unknown option {name}"),
+            _ => say!("info string ignoring the unknown option {name}"),
         }
     }
 }
@@ -398,28 +400,28 @@ impl Engine {
 const BUILT_IN_NETWORK: &str = "<built-in>";
 
 fn identify() {
-    println!("id name Ferrook {}", env!("CARGO_PKG_VERSION"));
-    println!("id author The Ferrook developers");
-    println!("option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}");
-    println!("option name Threads type spin default 1 min 1 max {MAX_THREADS}");
-    println!(
+    say!("id name Ferrook {}", env!("CARGO_PKG_VERSION"));
+    say!("id author The Ferrook developers");
+    say!("option name Hash type spin default {DEFAULT_HASH} min 1 max {MAX_HASH}");
+    say!("option name Threads type spin default 1 min 1 max {MAX_THREADS}");
+    say!(
         "option name Move Overhead type spin default {MOVE_OVERHEAD} min 0 max {MAX_MOVE_OVERHEAD}"
     );
-    println!("option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}");
-    println!("option name Ponder type check default false");
-    println!("option name EvalFile type string default {BUILT_IN_NETWORK}");
-    println!("option name SyzygyPath type string default <empty>");
-    println!(
+    say!("option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}");
+    say!("option name Ponder type check default false");
+    say!("option name EvalFile type string default {BUILT_IN_NETWORK}");
+    say!("option name SyzygyPath type string default <empty>");
+    say!(
         "option name SyzygyProbeLimit type spin default {MAX_SYZYGY_PIECES} min 0 max {MAX_SYZYGY_PIECES}"
     );
-    println!("option name SyzygyProbeDepth type spin default 1 min 1 max {MAX_SYZYGY_DEPTH}");
-    println!("option name Syzygy50MoveRule type check default true");
-    println!("option name UCI_ShowWDL type check default false");
+    say!("option name SyzygyProbeDepth type spin default 1 min 1 max {MAX_SYZYGY_DEPTH}");
+    say!("option name Syzygy50MoveRule type check default true");
+    say!("option name UCI_ShowWDL type check default false");
     #[cfg(feature = "tune")]
     for &(name, default, min, max) in crate::tune::OPTIONS {
-        println!("option name {name} type spin default {default} min {min} max {max}");
+        say!("option name {name} type spin default {default} min {min} max {max}");
     }
-    println!("uciok");
+    say!("uciok");
 }
 
 /// The longest time taken from a `go` command, in milliseconds: more than 30

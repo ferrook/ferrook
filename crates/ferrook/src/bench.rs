@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use ferrook_core::Position;
 
+use crate::output::say;
 use crate::search::{Histories, Search};
 use crate::time::Limits;
 use crate::tt::TranspositionTable;
@@ -73,7 +74,7 @@ pub(crate) const POSITIONS: &[&str] = &[
 pub fn run() {
     let (nodes, nanoseconds) = measure();
     let nps = u128::from(nodes) * 1_000_000_000 / nanoseconds.max(1);
-    println!("{nodes} nodes {nps} nps");
+    say!("{nodes} nodes {nps} nps");
 }
 
 /// The total nodes of the benchmark, and the nanoseconds it took.

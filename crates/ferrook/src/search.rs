@@ -95,6 +95,7 @@ use ferrook_core::{cycles, threats};
 use crate::chances;
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
+use crate::output::say;
 use crate::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits, Signs};
@@ -670,7 +671,7 @@ impl<'a> Search<'a> {
             if self.verbose {
                 // Nothing to search: report the result of the game.
                 let score = if root.in_check() { "mate 0" } else { "cp 0" };
-                println!("info depth 0 score {score}");
+                say!("info depth 0 score {score}");
             }
             return outcome;
         }
@@ -795,7 +796,7 @@ impl<'a> Search<'a> {
             let millis = self.start.elapsed().as_millis();
             let nodes = self.total_nodes();
             let nps = (u128::from(nodes) * 1000) / millis.max(1);
-            println!("info nodes {nodes} nps {nps} time {millis}");
+            say!("info nodes {nodes} nps {nps} time {millis}");
         }
         outcome
     }
@@ -2315,7 +2316,7 @@ impl<'a> Search<'a> {
                 String::new()
             };
             let pv: Vec<String> = pv.iter().map(Move::to_string).collect();
-            println!(
+            say!(
                 "info depth {depth} seldepth {seldepth}{number} score {}{wdl} nodes {nodes} nps {nps} hashfull {hashfull}{tb_hits} time {millis} pv {}",
                 uci_score(shown),
                 pv.join(" ")

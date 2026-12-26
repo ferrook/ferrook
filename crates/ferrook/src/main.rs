@@ -21,6 +21,7 @@ mod datagen;
 mod eval;
 mod memory;
 mod nnue;
+mod output;
 #[cfg(test)]
 mod packed;
 mod perft;
@@ -36,6 +37,8 @@ mod tune;
 mod uci;
 
 use std::process::ExitCode;
+
+use output::say;
 
 const USAGE: &str =
     "usage: ferrook [bench | perft <depth> [<fen>] | datagen <options> | eval [<fen>]]";
@@ -62,7 +65,7 @@ fn main() -> ExitCode {
             };
             match ferrook_core::Position::from_fen(&fen) {
                 Ok(position) => {
-                    println!("{}", nnue::evaluate(&position));
+                    say!("{}", nnue::evaluate(&position));
                     ExitCode::SUCCESS
                 }
                 Err(error) => {

@@ -13,6 +13,8 @@ use std::time::Instant;
 
 use ferrook_core::{Position, divide};
 
+use crate::output::say;
+
 pub fn run(depth: &str, fen: &[&str]) -> ExitCode {
     let Ok(depth) = depth.parse::<u32>() else {
         eprintln!("ferrook perft: the depth must be a whole number, not {depth:?}");
@@ -35,16 +37,16 @@ pub fn run(depth: &str, fen: &[&str]) -> ExitCode {
     let seconds = start.elapsed().as_secs_f64();
 
     for (mv, nodes) in &counts {
-        println!("{mv}: {nodes}");
+        say!("{mv}: {nodes}");
     }
     let total: u64 = if depth == 0 {
         1
     } else {
         counts.iter().map(|&(_, nodes)| nodes).sum()
     };
-    println!();
-    println!("Nodes: {total}");
-    println!(
+    say!("");
+    say!("Nodes: {total}");
+    say!(
         "Time: {seconds:.3} s, {:.1} million nodes per second",
         total as f64 / seconds.max(1e-9) / 1e6
     );

@@ -330,7 +330,7 @@ pub fn set(name: &str, value: &str) -> bool {
     let (option, _, min, max) = OPTIONS[index];
     match value.trim().parse::<i32>() {
         Ok(number) => VALUES[index].store(number.clamp(min, max), Ordering::Relaxed),
-        Err(_) => println!("info string ignoring {option}: {value} is not a number"),
+        Err(_) => crate::output::say!("info string ignoring {option}: {value} is not a number"),
     }
     true
 }
