@@ -362,15 +362,16 @@ impl Engine {
                     crate::nnue::choose(None);
                     self.forget();
                 } else {
-                    match crate::nnue::Network::from_file(std::path::Path::new(&value)) {
-                        Ok(network) => {
+                    match crate::nnue::choose_file(std::path::Path::new(&value)) {
+                        Ok((network, another)) => {
                             println!(
                                 "info string using the network {} ({:016x})",
                                 network.name, network.hash
                             );
-                            crate::nnue::choose(Some(network));
                             // The table's scores are the old network's.
-                            self.forget();
+                            if another {
+                                self.forget();
+                            }
                         }
                         Err(why) => println!("info string ignoring EvalFile: {why}"),
                     }

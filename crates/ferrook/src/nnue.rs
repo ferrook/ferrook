@@ -37,7 +37,11 @@
 //! network, changes every input of its side's view; that side is then summed
 //! again, through a [`Cache`] that holds the sums last made for each bucket.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::SystemTime;
 
 use ferrook_core::threats::{self, ThreatList};
 use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
@@ -137,6 +141,47 @@ pub fn choose(network: Option<Network>) {
     *chosen = network.map(Arc::new);
 }
 
+/// Makes the network of the file at `path` the one later searches use, and
+/// says whether it is another one than before. The file in use is read again
+/// only if it has changed: fastchess names it before every game.
+pub fn choose_file(path: &Path) -> Result<(Arc<Network>, bool), String> {
+    let now = current();
+    let Some(network) = read_if_changed(&now, path)? else {
+        return Ok((now, false));
+    };
+    choose(Some(network));
+    Ok((current(), true))
+}
+
+/// The network of the file at `path`, unless `now` was read from it and it has
+/// not changed since.
+fn read_if_changed(now: &Network, path: &Path) -> Result<Option<Network>, String> {
+    let state = file_state(path);
+    if state.is_some() && now.file == state && now.name == path.display().to_string() {
+        return Ok(None);
+    }
+    Network::from_file(path).map(Some)
+}
+
+/// What tells a file that has changed: its length, when it was last written
+/// to, and a hash of samples from all over it, as networks of one shape are of
+/// one length, and one copied over another may keep its time.
+fn file_state(path: &Path) -> Option<(u64, SystemTime, u64)> {
+    const SAMPLES: u64 = 64;
+    const SAMPLE: u64 = 4096;
+    let mut file = File::open(path).ok()?;
+    let about = file.metadata().ok()?;
+    let last = about.len().saturating_sub(SAMPLE);
+    let mut samples = Vec::new();
+    for i in 0..SAMPLES {
+        let from = SeekFrom::Start(last * i / (SAMPLES - 1));
+        file.seek(from).ok()?;
+        let mut sample = file.by_ref().take(SAMPLE);
+        sample.read_to_end(&mut samples).ok()?;
+    }
+    Some((about.len(), about.modified().ok()?, fnv1a(&samples)))
+}
+
 /// A hidden layer, or a column of hidden weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
@@ -177,6 +222,8 @@ fn rows_in<T: Row>(bytes: &'static [u8]) -> Option<&'static [T]> {
 pub struct Network {
     /// Where it came from: a file name, or "built-in".
     pub name: String,
+    /// The state of the file it was read from, if any.
+    file: Option<(u64, SystemTime, u64)>,
     /// A 64-bit FNV-1a hash of the weights, the file after its header, to
     /// tell networks apart in logs: the same hash as the whole file had
     /// before files had headers, so logs of older data still match.
@@ -612,6 +659,7 @@ impl Network {
         };
         let network = Network {
             name: name.to_string(),
+            file: None,
             hash: fnv1a(weights),
             buckets,
             bucket_count,
@@ -633,10 +681,12 @@ impl Network {
     }
 
     /// Reads a network file.
-    pub fn from_file(path: &std::path::Path) -> Result<Network, String> {
+    pub fn from_file(path: &Path) -> Result<Network, String> {
+        let file = file_state(path);
         let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        Network::from_bytes(&bytes, &path.display().to_string())
-            .map_err(|why| format!("{}: {why}", path.display()))
+        let network = Network::from_bytes(&bytes, &path.display().to_string())
+            .map_err(|why| format!("{}: {why}", path.display()))?;
+        Ok(Network { file, ..network })
     }
 
     /// Checks that no sum can overflow. An accumulator value is a bias plus
@@ -2666,6 +2716,35 @@ mod tests {
                 assert!(score > 100, "{}, {fen}: {score}", network.name);
             }
         }
+    }
+
+    #[test]
+    fn a_file_is_read_again_only_if_it_has_changed() {
+        let path = std::env::temp_dir().join(format!("ferrook-{}.nnue", std::process::id()));
+        std::fs::write(&path, BUILT_IN).unwrap();
+        // The network of the process stays as it is: other tests search.
+        let read = |now: &Network| read_if_changed(now, &path);
+        let first = read(&NETWORK).unwrap().expect("another file");
+        assert!(read(&first).unwrap().is_none());
+        // Written to again, it may hold other weights.
+        let later = SystemTime::now() + std::time::Duration::from_secs(10);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        let second = read(&first).unwrap().expect("written to again");
+        assert!(read(&second).unwrap().is_none());
+        // So does another network of the same length and time.
+        let mut other = BUILT_IN.to_vec();
+        let place = other.len() - 100;
+        other[place] ^= 1;
+        std::fs::write(&path, &other).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(later).unwrap();
+        drop(file);
+        let third = read(&second).unwrap().expect("other weights");
+        assert!(third.hash != second.hash);
+        std::fs::remove_file(&path).unwrap();
+        assert!(read(&third).is_err());
     }
 
     #[test]
