@@ -25,6 +25,7 @@ mod output;
 #[cfg(test)]
 mod packed;
 mod perft;
+mod sample;
 mod search;
 mod see;
 #[cfg(test)]

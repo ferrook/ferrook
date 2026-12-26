@@ -29,6 +29,16 @@
 //! the output directory, and draws its own random numbers from the seed, so
 //! the games a thread plays depend only on the options. `<seed>.txt` records
 //! the options.
+//!
+//! With `--searched <dir>`, `--take` of the positions that a move's search
+//! evaluated are drawn at random as well (see [`crate::sample`]). Each is
+//! searched in its turn, with the same limits but tables of its own, so that
+//! the games stay as they are without it, and goes to a file of the same name
+//! in that directory as a game of one move, its best one. Nobody played on
+//! from there, so the record's result, a draw, means nothing. The trainer
+//! takes such positions with `--scored`, but not those whose best move
+//! captures or promotes, more than a third: a position is left out as soon as
+//! a tenth of the nodes says so.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -43,7 +53,8 @@ use ferrook_core::{Color, Position};
 
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Network};
-use crate::search::{Histories, MATE_BOUND, Search};
+use crate::sample::Sample;
+use crate::search::{Histories, MATE_BOUND, Outcome, Search};
 use crate::time::Limits;
 use crate::tt::TranspositionTable;
 
@@ -61,7 +72,8 @@ pub const DRAW_PLIES: u32 = 10;
 pub const MAX_PLIES: usize = 1_000;
 
 const USAGE: &str = "usage: ferrook datagen --out <dir> --games <n> [--threads <n>] \
-                     [--nodes <n>] [--seed <n>] [--plies <n>] [--hash <MiB>] [--book <file>] [--net <file>]";
+                     [--nodes <n>] [--seed <n>] [--plies <n>] [--hash <MiB>] [--book <file>] [--net <file>] \
+                     [--searched <dir>] [--take <n>]";
 
 /// What `ferrook datagen` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,6 +93,10 @@ pub struct Options {
     /// The network to evaluate with, instead of the built-in one. The clean
     /// lineage's data must come from a clean network.
     pub net: Option<PathBuf>,
+    /// Where to write positions that the searches evaluated, if anywhere.
+    pub searched: Option<PathBuf>,
+    /// How many of them each move brings.
+    pub take: usize,
 }
 
 impl Options {
@@ -96,6 +112,8 @@ impl Options {
             hash_megabytes: 8,
             book: None,
             net: None,
+            searched: None,
+            take: 8,
         };
         let mut out = None;
         let mut games = None;
@@ -119,11 +137,16 @@ impl Options {
                 "--hash" => options.hash_megabytes = number()?.max(1) as usize,
                 "--book" => options.book = Some(PathBuf::from(value)),
                 "--net" => options.net = Some(PathBuf::from(value)),
+                "--searched" => options.searched = Some(PathBuf::from(value)),
+                "--take" => options.take = number()?.max(1) as usize,
                 _ => return Err(format!("unknown option {name}")),
             }
         }
         options.out = out.ok_or("--out is required")?;
         options.games = games.ok_or("--games is required")?;
+        if options.searched.as_ref() == Some(&options.out) {
+            return Err("--searched needs a folder of its own".into());
+        }
         Ok(options)
     }
 }
@@ -151,6 +174,8 @@ pub fn run(args: &[&str]) -> ExitCode {
 pub struct Totals {
     pub games: u64,
     pub positions: u64,
+    /// Positions that the games' searches evaluated.
+    pub searched: u64,
     /// Games won by White, drawn, won by Black.
     pub results: [u64; 3],
 }
@@ -159,6 +184,7 @@ impl Totals {
     fn add(&mut self, other: Totals) {
         self.games += other.games;
         self.positions += other.positions;
+        self.searched += other.searched;
         for (sum, count) in self.results.iter_mut().zip(other.results) {
             *sum += count;
         }
@@ -167,6 +193,9 @@ impl Totals {
 
 fn generate(options: &Options) -> io::Result<()> {
     fs::create_dir_all(&options.out)?;
+    if let Some(folder) = &options.searched {
+        fs::create_dir_all(folder)?;
+    }
     let book = match &options.book {
         Some(path) => read_book(path)?,
         None => Vec::new(),
@@ -177,11 +206,16 @@ fn generate(options: &Options) -> io::Result<()> {
         nnue::choose(Some(network));
     }
     let network = nnue::current();
-    let mut log = File::create_new(options.out.join(format!("{}.txt", options.seed)))?;
-    writeln!(
-        log,
+    let folders = [Some(&options.out), options.searched.as_ref()];
+    let mut logs = folders
+        .into_iter()
+        .flatten()
+        .map(|folder| File::create_new(folder.join(format!("{}.txt", options.seed))))
+        .collect::<io::Result<Vec<_>>>()?;
+    let mut note = |line: &str| logs.iter_mut().try_for_each(|log| writeln!(log, "{line}"));
+    note(&format!(
         "ferrook {} datagen: games {}, threads {}, soft nodes {} (hard {}), seed {}, random plies {}, \
-         hash {} MiB, book {} ({} positions), network {} ({:016x})",
+         hash {} MiB, book {} ({} positions), network {} ({:016x}){}",
         env!("CARGO_PKG_VERSION"),
         options.games,
         options.threads,
@@ -197,7 +231,14 @@ fn generate(options: &Options) -> io::Result<()> {
         book.len(),
         network.name,
         network.hash,
-    )?;
+        options.searched.as_ref().map_or(String::new(), |folder| {
+            let take = options.take;
+            format!(
+                "; {take} positions of each move's search in {}",
+                folder.display()
+            )
+        }),
+    ))?;
 
     let next_game = AtomicU64::new(0);
     let positions = AtomicU64::new(0);
@@ -225,7 +266,7 @@ fn generate(options: &Options) -> io::Result<()> {
         failure.map_or(Ok(totals), Err)
     })?;
     let seconds = start.elapsed().as_secs_f64();
-    let summary = format!(
+    let mut summary = format!(
         "{} games, {} positions in {:.0} s ({:.0} positions/s); White won {}, drew {}, Black won {}",
         totals.games,
         totals.positions,
@@ -235,9 +276,11 @@ fn generate(options: &Options) -> io::Result<()> {
         totals.results[1],
         totals.results[2],
     );
+    if options.searched.is_some() {
+        summary += &format!("; {} positions of their searches", totals.searched);
+    }
     eprintln!("{summary}");
-    writeln!(log, "{summary}")?;
-    Ok(())
+    note(&summary)
 }
 
 /// Prints progress every 30 seconds until `done`.
@@ -296,25 +339,38 @@ fn worker(
     next_game: &AtomicU64,
     positions: &AtomicU64,
 ) -> io::Result<Totals> {
-    let path = options.out.join(format!("{}-{thread}.games", options.seed));
-    let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    let mut file = BufWriter::new(file);
-    let mut rng = SplitMix64::new(
-        options
-            .seed
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            .wrapping_add(thread as u64),
-    );
+    let create = |folder: &Path| {
+        let path = folder.join(format!("{}-{thread}.games", options.seed));
+        let file = OpenOptions::new().create_new(true).write(true).open(path)?;
+        io::Result::Ok(BufWriter::new(file))
+    };
+    let mut file = create(&options.out)?;
+    let mut searched_file = options.searched.as_deref().map(create).transpose()?;
+    let seed = options
+        .seed
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add(thread as u64);
+    let mut rng = SplitMix64::new(seed);
     let mut table = TranspositionTable::new(options.hash_megabytes);
+    let mut searched = searched_file
+        .is_some()
+        .then(|| Searched::new(options, seed));
     let mut totals = Totals::default();
     while next_game.fetch_add(1, Ordering::Relaxed) < options.games {
         let record = loop {
-            if let Some(record) = play_game(&mut rng, &mut table, options, book) {
+            if let Some(record) = play_game(&mut rng, &mut table, options, book, &mut searched) {
                 break record;
             }
         };
         record.write_to(&mut file)?;
         file.flush()?;
+        if let (Some(searched), Some(file)) = (&mut searched, &mut searched_file) {
+            totals.searched += searched.records.len() as u64;
+            for record in searched.records.drain(..) {
+                record.write_to(file)?;
+            }
+            file.flush()?;
+        }
         totals.games += 1;
         totals.positions += record.moves.len() as u64;
         totals.results[match record.result {
@@ -327,12 +383,107 @@ fn worker(
     Ok(totals)
 }
 
+/// Searches positions that the searches of a thread's games evaluated.
+pub struct Searched {
+    take: usize,
+    rng: SplitMix64,
+    table: TranspositionTable,
+    histories: Histories,
+    /// The present game's, each as a game of one move.
+    records: Vec<GameRecord>,
+}
+
+impl Searched {
+    fn new(options: &Options, seed: u64) -> Searched {
+        Searched {
+            take: options.take,
+            // Another stream than the games' own.
+            rng: SplitMix64::new(!seed),
+            table: TranspositionTable::new(options.hash_megabytes),
+            histories: Histories::new(),
+            records: Vec::new(),
+        }
+    }
+
+    /// Forgets the last game.
+    fn new_game(&mut self) {
+        self.table.clear();
+        self.histories = Histories::new();
+        self.records.clear();
+    }
+
+    /// Somewhere to put positions that the next move's search evaluates.
+    fn sample(&mut self) -> Box<Sample> {
+        Box::new(Sample::new(self.take, self.rng.next_u64()))
+    }
+
+    /// Records the quiet ones of `positions`, each with its best move and its
+    /// score.
+    fn label(&mut self, positions: Vec<Position>, limits: &Limits) {
+        // Once for them all: for searches this short it takes a while.
+        self.histories.age();
+        let short = Limits {
+            soft_nodes: limits.soft_nodes.map(|nodes| nodes / 10),
+            ..limits.clone()
+        };
+        for position in positions {
+            let mut found = None;
+            // The full search goes on from what the short one left in the
+            // table. Neither has a best move in mate and stalemate.
+            for limits in [&short, limits] {
+                let (table, histories) = (&self.table, &self.histories);
+                let (outcome, _) = search(&position, &[], table, histories, limits, None);
+                found = outcome
+                    .best_move
+                    .filter(|mv| !mv.is_capture() && mv.promotion().is_none())
+                    .map(|mv| (mv, recorded(outcome.score)));
+                if found.is_none() {
+                    break;
+                }
+            }
+            if let Some(found) = found {
+                self.records.push(GameRecord {
+                    start: position,
+                    moves: vec![found],
+                    result: GameResult::Draw,
+                });
+            }
+        }
+    }
+}
+
+/// A score as a record holds it.
+fn recorded(score: Score) -> i16 {
+    score.clamp(-32_000, 32_000) as i16
+}
+
+/// Searches `position`, which the game reached through the positions `keys`,
+/// and fills `sample`, if there is one, from those that the search evaluates.
+fn search(
+    position: &Position,
+    keys: &[u64],
+    table: &TranspositionTable,
+    histories: &Histories,
+    limits: &Limits,
+    sample: Option<Box<Sample>>,
+) -> (Outcome, Option<Box<Sample>>) {
+    let (stop, start) = (AtomicBool::new(false), Instant::now());
+    let mut search = Search::new(
+        table, histories, &stop, limits, position, keys, start, false,
+    );
+    search.sample = sample;
+    let outcome = search.run(position);
+    (outcome, search.sample.take())
+}
+
 /// Plays one game, or returns `None` if its random opening is unusable.
+/// `searched` gets positions that its searches evaluated.
 pub fn play_game(
     rng: &mut SplitMix64,
     table: &mut TranspositionTable,
     options: &Options,
     book: &[Position],
+    searched: &mut Option<Searched>,
 ) -> Option<GameRecord> {
     let mut position = if book.is_empty() {
         Position::startpos()
@@ -352,27 +503,17 @@ pub fn play_game(
 
     table.clear();
     let mut histories = Histories::new();
-    let stop = AtomicBool::new(false);
+    if let Some(searched) = searched {
+        searched.new_game();
+    }
     let limits = Limits {
         nodes: Some(options.nodes * 10),
         soft_nodes: Some(options.nodes),
         ..Limits::default()
     };
-    let search = |position: &Position, keys: &[u64], histories: &mut Histories| {
-        histories.age();
-        Search::new(
-            &*table,
-            histories,
-            &stop,
-            &limits,
-            position,
-            keys,
-            Instant::now(),
-            false,
-        )
-        .run(position)
-    };
-    if search(&position, &[], &mut histories).score.abs() > OPENING_MAX_SCORE {
+    histories.age();
+    let (opening, _) = search(&position, &[], table, &histories, &limits, None);
+    if opening.score.abs() > OPENING_MAX_SCORE {
         return None;
     }
 
@@ -396,12 +537,17 @@ pub fn play_game(
         {
             break GameResult::Draw;
         }
-        let outcome = search(&position, &keys, &mut histories);
+        let sample = searched.as_mut().map(Searched::sample);
+        histories.age();
+        let (outcome, sample) = search(&position, &keys, table, &histories, &limits, sample);
+        if let (Some(searched), Some(sample)) = (searched.as_mut(), sample) {
+            searched.label(sample.into_kept(), &limits);
+        }
         let mv = outcome
             .best_move
             .expect("a position with legal moves has a best move");
         let score = outcome.score;
-        moves.push((mv, score.clamp(-32_000, 32_000) as i16));
+        moves.push((mv, recorded(score)));
 
         let us = position.side_to_move();
         let leader = if score > 0 { us } else { !us };
@@ -470,6 +616,19 @@ mod tests {
         assert!(Options::parse(&["--out", "data", "--games"]).is_err());
         assert!(Options::parse(&["--out", "data", "--games", "x"]).is_err());
         assert!(Options::parse(&["--out", "data", "--games", "1", "--colour", "red"]).is_err());
+        assert!(Options::parse(&["--out", "x", "--games", "1", "--searched", "x"]).is_err());
+        let args = [
+            "--out",
+            "x",
+            "--games",
+            "1",
+            "--searched",
+            "y",
+            "--take",
+            "3",
+        ];
+        let options = Options::parse(&args).unwrap();
+        assert_eq!((options.searched, options.take), (Some("y".into()), 3));
     }
 
     #[test]
@@ -502,22 +661,40 @@ mod tests {
             hash_megabytes: 1,
             book: None,
             net: None,
+            searched: None,
+            take: 3,
         };
         let mut table = TranspositionTable::new(1);
-        let play = |table: &mut TranspositionTable| {
+        let play = |table: &mut TranspositionTable, searched: &mut Option<Searched>| {
             let mut rng = SplitMix64::new(options.seed);
             (0..2)
                 .map(|_| {
                     loop {
-                        if let Some(record) = play_game(&mut rng, table, &options, &[]) {
+                        if let Some(record) = play_game(&mut rng, table, &options, &[], searched) {
                             break record;
                         }
                     }
                 })
                 .collect::<Vec<_>>()
         };
-        let first = play(&mut table);
-        assert_eq!(first, play(&mut table));
+        let first = play(&mut table, &mut None);
+        // Positions drawn from the searches leave the games as they are.
+        let mut searched = Some(Searched::new(&options, 7));
+        assert_eq!(first, play(&mut table, &mut searched));
+        let records = searched.unwrap().records;
+        // Three were drawn for each move of the last game, some of them noisy.
+        let moves = first.last().unwrap().moves.len();
+        assert!((moves..3 * moves).contains(&records.len()));
+        let mut again = Some(Searched::new(&options, 7));
+        play(&mut table, &mut again);
+        assert_eq!(records, again.unwrap().records);
+        for record in &records {
+            let replay = record.positions().expect("the move is legal");
+            let [(_, mv, _)] = replay[..] else {
+                panic!("{} moves", replay.len());
+            };
+            assert!(!mv.is_capture() && mv.promotion().is_none());
+        }
         for record in &first {
             let replay = record.positions().expect("every move is legal");
             assert!(!replay.is_empty());

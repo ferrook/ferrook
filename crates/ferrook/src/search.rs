@@ -96,6 +96,7 @@ use crate::chances;
 use crate::eval::{Score, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
 use crate::output::say;
+use crate::sample::Sample;
 use crate::see;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits, Signs};
@@ -192,6 +193,9 @@ pub struct Search<'a> {
     /// The key of the last position evaluated for a reduction, and its
     /// evaluation.
     known: Option<(u64, Score)>,
+    /// Draws from the positions that the network evaluates, for `datagen`.
+    /// In a box, as a play search carries it for nothing.
+    pub sample: Option<Box<Sample>>,
     /// Per ply, the move a singular-extension search leaves out there.
     excluded: [Option<Move>; MAX_PLY],
     /// Per ply, how many plies beyond the first the extensions of the current
@@ -513,6 +517,7 @@ impl<'a> Search<'a> {
             histories,
             evals: [None; MAX_PLY],
             known: None,
+            sample: None,
             excluded: [None; MAX_PLY],
             doubles: [0; MAX_PLY],
             cutoffs: [0; MAX_PLY + 2],
@@ -2028,6 +2033,9 @@ impl<'a> Search<'a> {
     fn evaluate(&mut self, position: &Position, ply: usize) -> Score {
         if is_insufficient_material(position) {
             return DRAW;
+        }
+        if let Some(sample) = &mut self.sample {
+            sample.offer(position);
         }
         let mut valid = ply;
         while !self.computed[valid] {
