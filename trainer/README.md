@@ -63,7 +63,10 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--superbatches 40` | The length, in units of 100 million positions. |
 | `--lr 0.001`, `--lr-step 18` | The learning rate, and after how many superbatches it falls to a tenth. |
 | `--lr-end <x>` | Lets the learning rate fall along a cosine to `x` instead. |
-| `--lr-last <n>` | The superbatch at which that cosine ends, if not this run's last: for a long training in several runs whose data change in between. |
+| `--lr-geometric` | With `--lr-end`, by the same factor every superbatch instead of along a cosine: a training that goes on from a finished network keeps more of what it had learned. |
+| `--lr-last <n>` | The superbatch at which the rate reaches `--lr-end`, if not this run's last: for a long training in several runs whose data change in between. |
+| `--batch 16384` | The positions of a batch, a divisor of a superbatch's 100 million. Larger batches train faster, as each moves every weight once; four times larger ones go with twice the learning rate, `--beta1 0.6` and `--beta2 0.996` (the scaling rule of Malladi and others, NeurIPS 2022, https://arxiv.org/abs/2205.10287). |
+| `--beta1 0.9`, `--beta2 0.999` | How much of each of AdamW's two averages, of the gradients and of their squares, stays from one batch to the next. |
 | `--power 2` | The loss is the distance to the target, to this power. |
 | `--sparsity <x>` | Adds `x` times the mean of the stacks' inputs to the loss. More of them are then zero, and the engine skips the groups of four that are. bullet's `examples/advanced` takes 0.005. |
 | `--threads 4` | The processor threads that prepare batches. |
