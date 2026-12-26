@@ -89,9 +89,11 @@ fn measure() -> (u64, u128) {
     for fen in POSITIONS {
         let position = Position::from_fen(fen).expect("a valid bench position");
         table.clear();
+        let mut histories = Histories::new();
+        histories.age();
         nodes += Search::new(
             &table,
-            &mut Histories::new(),
+            &histories,
             &stop,
             &limits,
             &position,
@@ -144,9 +146,11 @@ mod tests {
             let table = TranspositionTable::new(HASH_MEGABYTES);
             let mut history = Vec::new();
             for ply in 1..=48 {
+                let mut histories = Histories::new();
+                histories.age();
                 let outcome = Search::new(
                     &table,
-                    &mut Histories::new(),
+                    &histories,
                     &stop,
                     &limits,
                     &position,

@@ -359,6 +359,7 @@ pub fn play_game(
         ..Limits::default()
     };
     let search = |position: &Position, keys: &[u64], histories: &mut Histories| {
+        histories.age();
         Search::new(
             &*table,
             histories,

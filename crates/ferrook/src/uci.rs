@@ -18,8 +18,9 @@
 //! With the Threads option above 1, the search thread starts helpers that
 //! search the same position through the shared transposition table (Lazy
 //! SMP); it keeps the clock, reports for all of them, stops them when its
-//! own search ends, and plays its own move. Each thread keeps its own
-//! histories from one search to the next.
+//! own search ends, and plays its own move. All threads learn together what
+//! moves and evaluations are worth, and what they have learnt is kept from
+//! one search to the next.
 //!
 //! Each `bestmove` names the reply that the search expects, and a GUI that
 //! lets the engine ponder has it search the position after that reply with
@@ -29,13 +30,13 @@
 
 use std::io::{self, BufRead};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use ferrook_core::Position;
 
-use crate::search::{Histories, Search};
+use crate::search::{Company, Histories, Search};
 use crate::time::{Limits, MOVE_OVERHEAD};
 use crate::tt::TranspositionTable;
 
@@ -85,9 +86,9 @@ struct Engine {
     history: Vec<u64>,
     /// `None` while a search has it.
     table: Option<TranspositionTable>,
-    /// What the game's searches have learnt about moves and evaluations,
-    /// one set per search thread; `None` while a search has them.
-    histories: Option<Vec<Histories>>,
+    /// What the game's searches have learnt about moves and evaluations;
+    /// `None` while a search has it.
+    histories: Option<Histories>,
     hash_megabytes: usize,
     /// The Threads option.
     threads: usize,
@@ -104,14 +105,7 @@ struct Engine {
     stop: Arc<AtomicBool>,
     /// Set from `go ponder` until `ponderhit`.
     pondering: Arc<AtomicBool>,
-    worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
-}
-
-/// Empty histories for `threads` search threads, for a new game.
-fn new_histories(threads: usize) -> Vec<Histories> {
-    let mut histories = Vec::new();
-    Histories::resize(&mut histories, threads);
-    histories
+    worker: Option<JoinHandle<(TranspositionTable, Histories)>>,
 }
 
 impl Engine {
@@ -120,7 +114,7 @@ impl Engine {
             position: Position::startpos(),
             history: Vec::new(),
             table: Some(TranspositionTable::new(DEFAULT_HASH)),
-            histories: Some(new_histories(1)),
+            histories: Some(Histories::new()),
             hash_megabytes: DEFAULT_HASH,
             threads: 1,
             move_overhead: MOVE_OVERHEAD,
@@ -193,7 +187,7 @@ impl Engine {
     /// Forgets everything that earlier searches found.
     fn forget(&mut self) {
         self.table_mut().clear();
-        self.histories = Some(new_histories(self.threads));
+        self.histories = Some(Histories::new());
     }
 
     /// Stops the running search, if any, and waits for it to print its
@@ -209,7 +203,7 @@ impl Engine {
                 );
                 (
                     TranspositionTable::new(self.hash_megabytes),
-                    new_histories(self.threads),
+                    Histories::new(),
                 )
             });
             self.table = Some(table);
@@ -266,39 +260,30 @@ impl Engine {
             .take()
             .unwrap_or_else(|| TranspositionTable::new(self.hash_megabytes));
         let mut histories = self.histories.take().unwrap_or_default();
-        // Threads added since the last search start with empty histories, but
-        // for the evaluation's corrections, which all threads share.
-        Histories::resize(&mut histories, self.threads);
+        histories.age();
+        let helpers = self.threads - 1;
         self.stop.store(false, Ordering::Relaxed);
         self.pondering.store(limits.ponder, Ordering::Relaxed);
         let (stop, pondering) = (Arc::clone(&self.stop), Arc::clone(&self.pondering));
         let position = self.position.clone();
         let history = self.history.clone();
         self.worker = Some(thread::spawn(move || {
-            let (table, mut histories) = (table, histories);
-            let helper_nodes = AtomicU64::new(0);
-            let (main, helpers) = histories
-                .split_first_mut()
-                .expect("one set of histories per thread, at least one");
-            let outcome = thread::scope(|scope| {
-                let count = helpers.len();
-                for (histories, number) in helpers.iter_mut().zip(1..) {
-                    let (table, stop, limits) = (&table, &*stop, &limits);
-                    let (position, history, nodes) = (&position, &history, &helper_nodes);
-                    scope.spawn(move || {
-                        Search::new(
-                            table, histories, stop, limits, position, history, start, false,
-                        )
-                        .helper(number, nodes)
-                        .run(position);
-                    });
-                }
-                let outcome = Search::new(
-                    &table, main, &stop, &limits, &position, &history, start, true,
+            let (table, histories) = (table, histories);
+            let company = Company::new(1 + helpers);
+            let search = |verbose| {
+                Search::new(
+                    &table, &histories, &stop, &limits, &position, &history, start, verbose,
                 )
-                .with_helpers(count, &helper_nodes)
-                .pondering(&pondering)
-                .run(&position);
+            };
+            let outcome = thread::scope(|scope| {
+                for number in 1..=helpers {
+                    let (search, position, company) = (&search, &position, &company);
+                    scope.spawn(move || search(false).helper(number, company).run(position));
+                }
+                let outcome = search(true)
+                    .with_helpers(&company)
+                    .pondering(&pondering)
+                    .run(&position);
                 // No bestmove before stop in these modes, or before ponderhit
                 // in the second. Spurious wake-ups just go around the loop.
                 while !stop.load(Ordering::Relaxed)
@@ -587,9 +572,7 @@ mod tests {
             engine
                 .histories
                 .as_ref()
-                .unwrap()
-                .iter()
-                .any(|histories| !histories.are_new())
+                .is_some_and(|histories| !histories.are_new())
         };
         assert!(learnt(&engine));
         // The next move of the game keeps them; a new game starts afresh.
