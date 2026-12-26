@@ -13,6 +13,12 @@
 //!   push. Ferrook keeps it only when an en passant capture is legal, as
 //!   FIDE's rule on repeated positions implies (see [`Position`]), and
 //!   writes it back the same way.
+//!
+//! For Chess960, [`Position::from_chess960_fen`] reads the castling field as
+//! X-FEN and Shredder-FEN write it (CPW, "Forsyth-Edwards Notation"): `K` and
+//! `Q` stand for the outermost rook on their side of the king, the letter of
+//! a file for the rook there. Positions are written in X-FEN, which is FEN for
+//! those of the standard game.
 
 use std::error::Error;
 use std::fmt;
@@ -37,7 +43,8 @@ pub enum FenError {
     Placement(&'static str),
     /// The side to move is neither `w` nor `b`.
     SideToMove,
-    /// The castling field is neither `-` nor a set of `KQkq`.
+    /// The castling field is neither `-` nor a set of `KQkq`; in Chess960
+    /// the letters of files may be among them.
     Castling,
     /// The en passant field is neither `-` nor a square where a pawn could
     /// have just passed.
@@ -58,7 +65,9 @@ impl fmt::Display for FenError {
             FenError::TooManyFields => f.write_str("a FEN has at most six fields"),
             FenError::Placement(why) => write!(f, "bad piece placement: {why}"),
             FenError::SideToMove => f.write_str("the side to move must be w or b"),
-            FenError::Castling => f.write_str("the castling field must be - or a set of KQkq"),
+            FenError::Castling => {
+                f.write_str("the castling field must be -, or KQkq or (in Chess960) rooks' files")
+            }
             FenError::EnPassant => f.write_str("bad en passant square"),
             FenError::HalfmoveClock => f.write_str("bad half-move clock"),
             FenError::FullmoveNumber => f.write_str("bad move number"),
@@ -70,8 +79,18 @@ impl fmt::Display for FenError {
 impl Error for FenError {}
 
 impl Position {
-    /// Parses a position in FEN.
+    /// Parses a position of the standard game in FEN.
     pub fn from_fen(fen: &str) -> Result<Position, FenError> {
+        Position::parse(fen, false)
+    }
+
+    /// Parses a position of Chess960, in X-FEN or Shredder-FEN: the king and
+    /// the rooks that may castle can stand on any file of the back rank.
+    pub fn from_chess960_fen(fen: &str) -> Result<Position, FenError> {
+        Position::parse(fen, true)
+    }
+
+    fn parse(fen: &str, chess960: bool) -> Result<Position, FenError> {
         let fields: Vec<&str> = fen.split_ascii_whitespace().collect();
         if fields.len() < 4 {
             return Err(FenError::MissingFields);
@@ -86,7 +105,7 @@ impl Position {
             "b" => Color::Black,
             _ => return Err(FenError::SideToMove),
         };
-        position.castling = parse_castling(fields[2])?;
+        position.castling = parse_castling(&position, fields[2], chess960)?;
         let en_passant = match fields[3] {
             "-" => None,
             text => Some(Square::parse(text).ok_or(FenError::EnPassant)?),
@@ -101,7 +120,7 @@ impl Position {
                 .filter(|&number| number >= 1)
                 .ok_or(FenError::FullmoveNumber)?;
         }
-        position.validate(en_passant)?;
+        position.validate(en_passant, chess960)?;
         position.key = position.compute_key();
         position.checkers = position.compute_checkers();
         Ok(position)
@@ -114,7 +133,7 @@ impl Position {
 
     /// Checks the parsed pieces and rights, and records the en passant
     /// square if the side to move can legally capture there.
-    fn validate(&mut self, en_passant: Option<Square>) -> Result<(), FenError> {
+    fn validate(&mut self, en_passant: Option<Square>, chess960: bool) -> Result<(), FenError> {
         for color in Color::ALL {
             if self.pieces(color, PieceKind::King).count() != 1 {
                 return Err(FenError::IllegalPosition(
@@ -139,21 +158,10 @@ impl Position {
             ));
         }
         for color in Color::ALL {
-            let back = match color {
-                Color::White => 0,
-                Color::Black => 7,
-            };
-            let at = |file: u8| self.board[usize::from(back * 8 + file)];
-            let king_home = at(4) == Some(Piece::new(color, PieceKind::King));
-            let rook_home = |file: u8| at(file) == Some(Piece::new(color, PieceKind::Rook));
-            let kingside = self.castling.contains(CastlingRights::kingside(color));
-            let queenside = self.castling.contains(CastlingRights::queenside(color));
-            if (kingside && !(king_home && rook_home(7)))
-                || (queenside && !(king_home && rook_home(0)))
-            {
-                return Err(FenError::IllegalPosition(
-                    "a castling right without the king and rook on their starting squares",
-                ));
+            let may_castle = self.castling.rooks(color).any();
+            let king_home = chess960 || self.king(color).file() == 4;
+            if may_castle && !(king_home && self.castling_fits(color)) {
+                return Err(NOT_AT_HOME);
             }
         }
         let us = self.side_to_move;
@@ -183,6 +191,10 @@ impl Position {
         Ok(())
     }
 }
+
+const NOT_AT_HOME: FenError = FenError::IllegalPosition(
+    "a castling right without the king and rook on their starting squares",
+);
 
 fn parse_placement(position: &mut Position, text: &str) -> Result<(), FenError> {
     let rows: Vec<&str> = text.split('/').collect();
@@ -217,17 +229,35 @@ fn parse_placement(position: &mut Position, text: &str) -> Result<(), FenError> 
     Ok(())
 }
 
-fn parse_castling(text: &str) -> Result<CastlingRights, FenError> {
+/// The castling field `text` for the pieces of `position`, whose rooks tell in
+/// Chess960 what `K` and `Q` mean.
+fn parse_castling(
+    position: &Position,
+    text: &str,
+    chess960: bool,
+) -> Result<CastlingRights, FenError> {
     if text == "-" {
         return Ok(CastlingRights::NONE);
     }
     let mut rights = CastlingRights::NONE;
     for letter in text.chars() {
-        let right = match letter {
-            'K' => CastlingRights::WHITE_KINGSIDE,
-            'Q' => CastlingRights::WHITE_QUEENSIDE,
-            'k' => CastlingRights::BLACK_KINGSIDE,
-            'q' => CastlingRights::BLACK_QUEENSIDE,
+        let color = if letter.is_ascii_uppercase() {
+            Color::White
+        } else {
+            Color::Black
+        };
+        let right = match letter.to_ascii_lowercase() {
+            'k' if !chess960 => CastlingRights::kingside(color),
+            'q' if !chess960 => CastlingRights::queenside(color),
+            side @ ('k' | 'q') => {
+                let [kingside, queenside] = position.outermost_rooks(color);
+                let rook = if side == 'k' { kingside } else { queenside };
+                CastlingRights::with_rook(rook.ok_or(NOT_AT_HOME)?)
+            }
+            file @ 'a'..='h' if chess960 => {
+                let square = Square::from_index(u32::from(file) - u32::from('a'));
+                CastlingRights::with_rook(square.relative_to(color))
+            }
             _ => return Err(FenError::Castling),
         };
         if rights.contains(right) {
@@ -238,7 +268,44 @@ fn parse_castling(text: &str) -> Result<CastlingRights, FenError> {
     Ok(rights)
 }
 
-/// The position in FEN.
+impl Position {
+    /// `color`'s rooks on its back rank that are the outermost to the right
+    /// of its king, seen from White, and to its left.
+    fn outermost_rooks(&self, color: Color) -> [Option<Square>; 2] {
+        let Some(king) = self.pieces(color, PieceKind::King).first() else {
+            return [None; 2];
+        };
+        let back = Bitboard::rank(Square::A1.relative_to(color).rank());
+        let rooks = self.pieces(color, PieceKind::Rook) & back;
+        [
+            rooks.into_iter().last().filter(|&rook| rook > king),
+            rooks.first().filter(|&rook| rook < king),
+        ]
+    }
+
+    /// The castling field, in X-FEN.
+    fn write_castling(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.castling.is_empty() {
+            return f.write_str("-");
+        }
+        for color in Color::ALL {
+            let outermost = self.outermost_rooks(color);
+            for (side, kingside) in [('k', true), ('q', false)] {
+                if let Some(rook) = self.castling.rook(color, self.king(color), kingside) {
+                    let letter = if outermost.contains(&Some(rook)) {
+                        side
+                    } else {
+                        char::from(b'a' + rook.file())
+                    };
+                    write!(f, "{}", color.letter_case(letter))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The position in FEN, or in X-FEN if only Chess960 has it.
 impl fmt::Display for Position {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for rank in (0..8).rev() {
@@ -266,7 +333,9 @@ impl fmt::Display for Position {
             Color::White => 'w',
             Color::Black => 'b',
         };
-        write!(f, " {side} {} ", self.castling)?;
+        write!(f, " {side} ")?;
+        self.write_castling(f)?;
+        f.write_str(" ")?;
         match self.en_passant {
             Some(square) => write!(f, "{square}")?,
             None => f.write_str("-")?,
@@ -363,6 +432,60 @@ mod tests {
         ];
         for (fen, error) in cases {
             assert_eq!(Position::from_fen(fen), Err(error), "{fen:?}");
+        }
+    }
+
+    #[test]
+    fn reads_and_writes_chess960() {
+        // Each castling field, and how it is written: K and Q for the
+        // outermost rook on their side of the king, else the rook's file.
+        for (placement, fields) in [
+            (
+                "1rk2r2/8/8/8/8/8/8/1RK2R2",
+                [["FBfb", "KQkq"], ["KQkq", "KQkq"], ["Bf", "Qk"]],
+            ),
+            (
+                "1rkr1r2/8/8/8/8/8/8/1RKR1R2",
+                [["DBdb", "DQdq"], ["KQkq", "KQkq"], ["Kd", "Kd"]],
+            ),
+            (
+                "rr1k3r/8/8/8/8/8/8/RR1K3R",
+                [["HBhb", "KBkb"], ["KAq", "KQq"], ["-", "-"]],
+            ),
+        ] {
+            for [field, written] in fields {
+                let fen = |field| format!("{placement} w {field} - 0 1");
+                let position = Position::from_chess960_fen(&fen(field)).unwrap();
+                assert_eq!(position.to_fen(), fen(written));
+                assert_eq!(position.check_invariants(), Ok(()));
+                assert_eq!(
+                    Position::from_chess960_fen(&fen(written)).as_ref(),
+                    Ok(&position)
+                );
+            }
+        }
+        // The standard game reads the same in both notations, and its own
+        // reader takes nothing else.
+        for fen in [STARTPOS_FEN, KIWIPETE] {
+            let position = Position::from_fen(fen).unwrap();
+            assert_eq!(Position::from_chess960_fen(fen).as_ref(), Ok(&position));
+            let files = fen.replace("KQkq", "HAha");
+            assert_eq!(Position::from_chess960_fen(&files).as_ref(), Ok(&position));
+            assert_eq!(Position::from_fen(&files), Err(FenError::Castling));
+        }
+        let elsewhere = "1rk2r2/8/8/8/8/8/8/1RK2R2 w KQkq - 0 1";
+        assert_eq!(Position::from_fen(elsewhere), Err(NOT_AT_HOME));
+        for (fen, error) in [
+            // No rook on that side or file, the king off its back rank, two
+            // rooks on one side, the same rook twice, no such file.
+            ("4k3/8/8/8/8/8/8/R3K3 w K - 0 1", NOT_AT_HOME),
+            ("4k3/8/8/8/8/8/8/R3K3 w B - 0 1", NOT_AT_HOME),
+            ("4k3/8/8/8/8/8/4K3/R7 w A - 0 1", NOT_AT_HOME),
+            ("4k3/8/8/8/8/8/8/RR2K3 w AB - 0 1", NOT_AT_HOME),
+            ("4k3/8/8/8/8/8/8/R3K3 w AQ - 0 1", FenError::Castling),
+            ("4k3/8/8/8/8/8/8/R3K3 w I - 0 1", FenError::Castling),
+        ] {
+            assert_eq!(Position::from_chess960_fen(fen), Err(error), "{fen}");
         }
     }
 

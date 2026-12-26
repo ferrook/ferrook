@@ -17,13 +17,15 @@
 //! - En passant is made on a copy of the occupancy and kept only if the king
 //!   is then not attacked, since the capture empties two squares of a rank.
 //! - Castling needs the king not to be in check and not to pass through or
-//!   land on an attacked square.
+//!   land on an attacked square, and nothing but the two in either's way. In
+//!   Chess960 the rook that leaves may uncover an attack along the rank, so
+//!   the king's way is judged with both of them lifted off the board.
 
 use crate::attacks;
 use crate::bitboard::Bitboard;
 use crate::moves::{Move, MoveList};
 use crate::piece::{Color, PieceKind};
-use crate::position::{CastlingRights, Position};
+use crate::position::Position;
 use crate::square::Square;
 
 impl Position {
@@ -237,13 +239,17 @@ impl Position {
         }
     }
 
-    /// The legal move written `text` in UCI notation, with castling written
-    /// as the king's two-square move, if there is one.
+    /// The legal move written `text` in UCI notation, if there is one. A
+    /// castling move may be written as the king's to its rook's square, as in
+    /// Chess960, or to its destination, as in the standard game; where the
+    /// king can also step there, `text` means that step.
     pub fn parse_move(&self, text: &str) -> Option<Move> {
-        self.legal_moves()
-            .iter()
-            .copied()
-            .find(|mv| mv.to_string() == text)
+        let moves = self.legal_moves();
+        let written = |chess960| {
+            let mut moves = moves.iter().copied();
+            moves.find(|mv| mv.to_uci(chess960) == text)
+        };
+        written(true).or_else(|| written(false))
     }
 
     /// Our pieces that stand alone between our king and an enemy slider on
@@ -335,24 +341,27 @@ impl Position {
 
     fn castling_moves(&self, moves: &mut MoveList, occupied: Bitboard) {
         let us = self.side_to_move();
-        let them = !us;
-        let rank: u32 = match us {
-            Color::White => 0,
-            Color::Black => 7,
-        };
-        let square = |file: u32| Square::from_index(rank * 8 + file);
-        let empty = |files: &[u32]| files.iter().all(|&file| !occupied.contains(square(file)));
-        let safe = |files: &[u32]| {
-            files
-                .iter()
-                .all(|&file| !self.is_attacked(square(file), them, occupied))
-        };
         let rights = self.castling_rights();
-        if rights.contains(CastlingRights::kingside(us)) && empty(&[5, 6]) && safe(&[5, 6]) {
-            moves.push(Move::new(square(4), square(7), Move::KINGSIDE_CASTLE));
+        if rights.rooks(us).is_empty() {
+            return;
         }
-        if rights.contains(CastlingRights::queenside(us)) && empty(&[1, 2, 3]) && safe(&[3, 2]) {
-            moves.push(Move::new(square(4), square(0), Move::QUEENSIDE_CASTLE));
+        let king = self.king(us);
+        for flag in [Move::KINGSIDE_CASTLE, Move::QUEENSIDE_CASTLE] {
+            let Some(rook) = rights.rook(us, king, flag == Move::KINGSIDE_CASTLE) else {
+                continue;
+            };
+            let mv = Move::new(king, rook, flag);
+            let [king_to, rook_to] = mv.castled();
+            let kings_way = attacks::between(king, king_to).with(king_to);
+            let rooks_way = attacks::between(rook, rook_to).with(rook_to);
+            let others = occupied.without(king).without(rook);
+            if ((kings_way | rooks_way) & others).is_empty()
+                && !kings_way
+                    .into_iter()
+                    .any(|square| self.is_attacked(square, !us, others))
+            {
+                moves.push(mv);
+            }
         }
     }
 }
@@ -607,6 +616,66 @@ mod tests {
         let moves = moves_of("4r2k/8/8/8/8/5n2/8/R3K3 w Q - 0 1");
         assert!(moves.iter().all(|m| m.starts_with("e1")));
         assert!(!moves.contains(&"e1c1".to_string()));
+    }
+
+    #[test]
+    fn castling_in_chess960_ends_on_the_usual_squares() {
+        // From, the move as UCI writes it in Chess960, and what it leads to.
+        for (from, mv, to) in [
+            // The king and the rook change places; only the rook moves; the
+            // king lands where the rook stood; both go the same way.
+            (
+                "4k3/8/8/8/8/8/8/5KR1 w G - 4 9",
+                "f1g1",
+                "4k3/8/8/8/8/8/8/5RK1 b - - 5 9",
+            ),
+            (
+                "4k3/8/8/8/8/8/8/6KR w H - 4 9",
+                "g1h1",
+                "4k3/8/8/8/8/8/8/5RK1 b - - 5 9",
+            ),
+            (
+                "1k4r1/8/8/8/8/8/8/4K3 b g - 4 9",
+                "b8g8",
+                "5rk1/8/8/8/8/8/8/4K3 w - - 5 10",
+            ),
+            (
+                "4k3/8/8/8/8/8/8/RK6 w A - 4 9",
+                "b1a1",
+                "4k3/8/8/8/8/8/8/2KR4 b - - 5 9",
+            ),
+        ] {
+            let mut position = Position::from_chess960_fen(from).unwrap();
+            let before = position.clone();
+            let mv = position.parse_move(mv).unwrap();
+            assert!(mv.is_castling(), "{mv} in {from}");
+            let undo = position.make(mv);
+            assert_eq!(position, Position::from_chess960_fen(to).unwrap());
+            assert_eq!(position.check_invariants(), Ok(()));
+            position.unmake(mv, undo);
+            assert_eq!(position, before);
+        }
+        let castles = |fen: &str| {
+            let position = Position::from_chess960_fen(fen).unwrap();
+            position.legal_moves().iter().any(|mv| mv.is_castling())
+        };
+        // The rook on b1 hides the king from the queen on a1 until it leaves.
+        assert!(castles("4k3/8/8/8/8/8/8/1RK5 w B - 0 1"));
+        assert!(!castles("4k3/8/8/8/8/8/8/qRK5 w B - 0 1"));
+        // A piece in the rook's way, and one beside it.
+        assert!(!castles("4k3/8/8/8/8/8/8/R1NK4 w A - 0 1"));
+        assert!(!castles("4k3/8/8/8/8/8/8/RN2K3 w A - 0 1"));
+        assert!(castles("4k3/8/8/8/8/8/8/NR2K3 w B - 0 1"));
+        // Where the king can also step to its destination, the plain move is
+        // that step.
+        let position = Position::from_chess960_fen("4k3/8/8/8/8/8/8/RK6 w A - 0 1").unwrap();
+        assert!(!position.parse_move("b1c1").unwrap().is_castling());
+        // Both notations work where they cannot be confused.
+        let position = Position::startpos();
+        assert_eq!(position.parse_move("e1h1"), None);
+        let open = Position::from_fen("4k3/8/8/8/8/8/8/4K2R w K - 0 1").unwrap();
+        assert_eq!(open.parse_move("e1h1"), open.parse_move("e1g1"));
+        assert!(open.parse_move("e1g1").is_some());
     }
 
     #[test]

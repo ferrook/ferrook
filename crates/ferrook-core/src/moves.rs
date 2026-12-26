@@ -28,7 +28,7 @@ use crate::square::Square;
 /// Bit 2 of the flag marks every capture and bit 3 every promotion. A
 /// castling move goes from the king's square to the rook's square; its UCI
 /// form, which [`Display`](fmt::Display) prints, names the king's
-/// destination instead.
+/// destination instead, but for Chess960 (see [`Move::to_uci`]).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Move(u16);
 
@@ -107,13 +107,37 @@ impl Move {
         }
     }
 
+    /// Where a castling move, which this must be, takes the king and the rook:
+    /// to the g- and the f-file kingside, to the c- and the d-file queenside,
+    /// from wherever they stood.
+    pub const fn castled(self) -> [Square; 2] {
+        debug_assert!(self.is_castling());
+        let first = self.from().rank() as u32 * 8;
+        if self.flag() == Move::KINGSIDE_CASTLE {
+            [Square::from_index(first + 6), Square::from_index(first + 5)]
+        } else {
+            [Square::from_index(first + 2), Square::from_index(first + 3)]
+        }
+    }
+
     /// The king's destination for a castling move, else the to-square.
     const fn uci_target(self) -> Square {
-        let rank = self.from().rank();
-        match self.flag() {
-            Move::KINGSIDE_CASTLE => Square::from_index(rank as u32 * 8 + 6),
-            Move::QUEENSIDE_CASTLE => Square::from_index(rank as u32 * 8 + 2),
-            _ => self.to(),
+        if self.is_castling() {
+            self.castled()[0]
+        } else {
+            self.to()
+        }
+    }
+
+    /// The move in UCI notation, as [`Display`](fmt::Display) prints it, or
+    /// with `chess960` as the protocol wants it in a game of Chess960:
+    /// castling as the king's move to its rook's square, such as `e1h1`, since
+    /// the king's destination may be a square that it can also step to.
+    pub fn to_uci(self, chess960: bool) -> String {
+        if chess960 && self.is_castling() {
+            format!("{}{}", self.from(), self.to())
+        } else {
+            self.to_string()
         }
     }
 }
@@ -189,6 +213,28 @@ mod tests {
             "e8c8"
         );
         assert!(Move::new(Square::E8, Square::A8, Move::QUEENSIDE_CASTLE).is_castling());
+    }
+
+    #[test]
+    fn castling_goes_to_the_rook_in_chess960() {
+        let mv = Move::new(Square::F1, Square::G1, Move::KINGSIDE_CASTLE);
+        assert_eq!(mv.castled(), [Square::G1, Square::F1]);
+        assert_eq!(
+            (mv.to_uci(true), mv.to_uci(false)),
+            ("f1g1".into(), "f1g1".into())
+        );
+        let mv = Move::new(Square::G8, Square::B8, Move::QUEENSIDE_CASTLE);
+        assert_eq!(mv.castled(), [Square::C8, Square::D8]);
+        assert_eq!(
+            (mv.to_uci(true), mv.to_uci(false)),
+            ("g8b8".into(), "g8c8".into())
+        );
+        // Other moves are written alike.
+        let mv = Move::new(Square::E2, Square::E4, Move::DOUBLE_PUSH);
+        assert_eq!(
+            (mv.to_uci(true), mv.to_uci(false)),
+            ("e2e4".into(), "e2e4".into())
+        );
     }
 
     #[test]

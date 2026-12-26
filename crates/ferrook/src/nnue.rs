@@ -1336,20 +1336,12 @@ impl Change {
         let us = moving.color();
         let on_rank = |file: u8, rank: u8| Square::from_coords(file, rank).expect("a square");
         if mv.is_castling() {
-            // The move goes from the king to the rook; both end up on the
-            // g- and f-files, or on the c- and d-files.
-            let (king_file, rook_file) = if to.file() > from.file() {
-                (6, 5)
-            } else {
-                (2, 3)
-            };
+            // The move goes from the king to the rook.
+            let [king_to, rook_to] = mv.castled();
             let rook = Piece::new(us, PieceKind::Rook);
             return Change {
                 removed: [(moving, from), (rook, to)],
-                added: [
-                    (moving, on_rank(king_file, from.rank())),
-                    (rook, on_rank(rook_file, from.rank())),
-                ],
+                added: [(moving, king_to), (rook, rook_to)],
                 counts: [2, 2],
                 against: [None; 2],
             };
@@ -1414,8 +1406,7 @@ impl Change {
             (&[from], &[to]) => board.list_move(from, None, to, list),
             (&[from, captured], &[to]) => board.list_move(from, Some(captured), to, list),
             (&[king, rook], &[king_to, rook_to]) => {
-                board.list_move(king, None, king_to, list);
-                board.list_move(rook, None, rook_to, list);
+                board.list_castling([king, rook], [king_to, rook_to], list);
             }
             // A null move.
             _ => {}
@@ -1476,13 +1467,19 @@ mod tests {
     ];
 
     /// Positions where the kings castle, walk across buckets and across the
-    /// middle of the board, and where pawns take en passant and promote.
+    /// middle of the board, and where pawns take en passant and promote; some
+    /// are of Chess960.
     const KING_FENS: &[&str] = &[
         "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
         "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
         "8/2k5/8/8/8/8/5K2/8 b - - 0 1",
         "8/1P4k1/8/8/8/8/6p1/4K3 w - - 0 1",
         "2r3k1/5ppp/8/8/8/8/5PPP/2R3K1 w - - 0 1",
+        // Chess960: the king or the rook lands on the other's square, or the
+        // king stays.
+        "1r3kr1/1p1n1ppb/3q4/8/4Q3/8/1P1N1PPB/1R3KR1 w GBgb - 0 1",
+        "rk4r1/pp1n1ppb/3q4/8/4Q3/8/PP1N1PPB/RK4R1 w GAga - 0 1",
+        "1r4kr/1p3npp/8/8/8/8/1P3NPP/1R4KR w HBhb - 0 1",
     ];
 
     /// The four buckets of the trainer's `kb4` layout.
@@ -1813,7 +1810,7 @@ mod tests {
         let mut positions = Vec::new();
         for fen in fens {
             for _ in 0..games {
-                let mut position = Position::from_fen(fen).unwrap();
+                let mut position = Position::from_chess960_fen(fen).unwrap();
                 for _ in 0..plies {
                     positions.push(position.clone());
                     let moves = position.legal_moves();
@@ -1849,8 +1846,8 @@ mod tests {
             assert_eq!(updated, Accumulator::new(network, &child), "{mv}");
             (child, updated)
         };
-        for fen in FENS {
-            let position = Position::from_fen(fen).unwrap();
+        for fen in FENS.iter().chain(KING_FENS) {
+            let position = Position::from_chess960_fen(fen).unwrap();
             let start = Accumulator::new(network, &position);
             for &mv in &position.legal_moves() {
                 let (child, updated) = update(&start, &position, mv);
@@ -1909,7 +1906,7 @@ mod tests {
         for fen in FENS.iter().chain(KING_FENS) {
             for _ in 0..6 {
                 let mut cache = Cache::new(network);
-                let mut position = Position::from_fen(fen).unwrap();
+                let mut position = Position::from_chess960_fen(fen).unwrap();
                 let mut accumulator = Accumulator::new(network, &position);
                 for _ in 0..120 {
                     let moves = position.legal_moves();
@@ -1953,7 +1950,7 @@ mod tests {
         // board, every change taken back in turn gives each earlier one.
         let mut rng = SplitMix64::new(9);
         for fen in FENS.iter().chain(KING_FENS) {
-            let mut position = Position::from_fen(fen).unwrap();
+            let mut position = Position::from_chess960_fen(fen).unwrap();
             let mut boards = vec![pieces(&position)];
             let mut changes = Vec::new();
             for _ in 0..80 {
@@ -2177,7 +2174,7 @@ mod tests {
         let mut moves = Vec::new();
         for fen in FENS.iter().chain(KING_FENS) {
             for _ in 0..20 {
-                let mut position = Position::from_fen(fen).unwrap();
+                let mut position = Position::from_chess960_fen(fen).unwrap();
                 for _ in 0..100 {
                     let legal = position.legal_moves();
                     if legal.is_empty() {
@@ -2473,7 +2470,7 @@ mod tests {
             let (mut moves, mut fresh) = (0, 0);
             for fen in FENS.iter().chain(KING_FENS) {
                 for _ in 0..games {
-                    let mut position = Position::from_fen(fen).unwrap();
+                    let mut position = Position::from_chess960_fen(fen).unwrap();
                     let mut board = threats::Board::from_position(&position);
                     let mut sums = ThreatSums::new(&network, &board);
                     for _ in 0..120 {

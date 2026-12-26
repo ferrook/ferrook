@@ -34,7 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use ferrook_core::Position;
+use ferrook_core::{Move, Position};
 
 use crate::output::say;
 use crate::search::{Company, Histories, Search};
@@ -100,9 +100,10 @@ struct Engine {
     syzygy_probe_limit: u32,
     syzygy_probe_depth: u32,
     syzygy_rule50: bool,
-    /// The UCI_ShowWDL and MultiPV options.
+    /// The UCI_ShowWDL, MultiPV and UCI_Chess960 options.
     show_wdl: bool,
     multi_pv: usize,
+    chess960: bool,
     stop: Arc<AtomicBool>,
     /// Set from `go ponder` until `ponderhit`.
     pondering: Arc<AtomicBool>,
@@ -124,6 +125,7 @@ impl Engine {
             syzygy_rule50: true,
             show_wdl: false,
             multi_pv: 1,
+            chess960: false,
             stop: Arc::new(AtomicBool::new(false)),
             pondering: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -220,7 +222,13 @@ impl Engine {
                     .iter()
                     .position(|&word| word == "moves")
                     .unwrap_or(args.len());
-                match Position::from_fen(&args[1..end].join(" ")) {
+                let fen = args[1..end].join(" ");
+                let parsed = if self.chess960 {
+                    Position::from_chess960_fen(&fen)
+                } else {
+                    Position::from_fen(&fen)
+                };
+                match parsed {
                     Ok(position) => (position, &args[end..]),
                     Err(error) => {
                         say!("info string ignoring the position: {error}");
@@ -256,6 +264,7 @@ impl Engine {
         limits.syzygy_rule50 = self.syzygy_rule50;
         limits.show_wdl = self.show_wdl;
         limits.multi_pv = self.multi_pv;
+        limits.chess960 = self.chess960;
         let table = self
             .table
             .take()
@@ -296,9 +305,12 @@ impl Engine {
                 stop.store(true, Ordering::Relaxed);
                 outcome
             });
+            let written = |mv: Move| mv.to_uci(limits.chess960);
             match (outcome.best_move, outcome.pv.get(1)) {
-                (Some(mv), Some(reply)) => say!("bestmove {mv} ponder {reply}"),
-                (Some(mv), None) => say!("bestmove {mv}"),
+                (Some(mv), Some(&reply)) => {
+                    say!("bestmove {} ponder {}", written(mv), written(reply));
+                }
+                (Some(mv), None) => say!("bestmove {}", written(mv)),
                 (None, _) => say!("bestmove 0000"),
             }
             (table, histories)
@@ -389,6 +401,11 @@ impl Engine {
                 "false" => self.show_wdl = false,
                 _ => say!("info string ignoring UCI_ShowWDL: {value} is not true or false"),
             },
+            "uci_chess960" => match value.trim().to_ascii_lowercase().as_str() {
+                "true" => self.chess960 = true,
+                "false" => self.chess960 = false,
+                _ => say!("info string ignoring UCI_Chess960: {value} is not true or false"),
+            },
             #[cfg(feature = "tune")]
             other if crate::tune::set(other, &value) => {}
             _ => say!("info string ignoring the unknown option {name}"),
@@ -417,6 +434,7 @@ fn identify() {
     say!("option name SyzygyProbeDepth type spin default 1 min 1 max {MAX_SYZYGY_DEPTH}");
     say!("option name Syzygy50MoveRule type check default true");
     say!("option name UCI_ShowWDL type check default false");
+    say!("option name UCI_Chess960 type check default false");
     #[cfg(feature = "tune")]
     for &(name, default, min, max) in crate::tune::OPTIONS {
         say!("option name {name} type spin default {default} min {min} max {max}");

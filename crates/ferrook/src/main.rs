@@ -64,7 +64,7 @@ fn main() -> ExitCode {
             } else {
                 fen.join(" ")
             };
-            match ferrook_core::Position::from_fen(&fen) {
+            match ferrook_core::Position::from_chess960_fen(&fen) {
                 Ok(position) => {
                     say!("{}", nnue::evaluate(&position));
                     ExitCode::SUCCESS

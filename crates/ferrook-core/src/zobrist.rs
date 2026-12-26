@@ -11,6 +11,7 @@
 //! removes and XORing in the ones it adds.
 
 use crate::piece::Piece;
+use crate::position::CastlingRights;
 use crate::rng::SplitMix64;
 use crate::square::Square;
 
@@ -20,8 +21,8 @@ const SEED: u64 = 0x5A4F_4252_4953_5400;
 
 struct Keys {
     pieces: [[u64; 64]; 12],
-    /// One entry per set of castling rights: the XOR of the keys of the
-    /// rights in the set, so the empty set has key 0.
+    /// One key per rook that a king may castle with: White's by the file of
+    /// the first rank, then Black's by that of the last.
     castling: [u64; 16],
     en_passant_file: [u64; 8],
     black_to_move: u64,
@@ -41,35 +42,33 @@ const fn generate() -> Keys {
         }
         piece += 1;
     }
-    let rights = [
-        rng.next_u64(),
-        rng.next_u64(),
-        rng.next_u64(),
-        rng.next_u64(),
-    ];
+    // The rooks of the standard game: h1, a1, h8 and a8.
     let mut castling = [0; 16];
-    let mut set = 0;
-    while set < 16 {
-        let mut bit = 0;
-        while bit < 4 {
-            if set & (1 << bit) != 0 {
-                castling[set] ^= rights[bit];
-            }
-            bit += 1;
-        }
-        set += 1;
-    }
+    castling[7] = rng.next_u64();
+    castling[0] = rng.next_u64();
+    castling[15] = rng.next_u64();
+    castling[8] = rng.next_u64();
     let mut en_passant_file = [0; 8];
     let mut file = 0;
     while file < 8 {
         en_passant_file[file] = rng.next_u64();
         file += 1;
     }
+    let black_to_move = rng.next_u64();
+    // Chess960's other rooks come last, so that the standard game's keys are
+    // what they were before Ferrook knew them.
+    let mut rook = 0;
+    while rook < 16 {
+        if castling[rook] == 0 {
+            castling[rook] = rng.next_u64();
+        }
+        rook += 1;
+    }
     Keys {
         pieces,
         castling,
         en_passant_file,
-        black_to_move: rng.next_u64(),
+        black_to_move,
     }
 }
 
@@ -79,10 +78,17 @@ pub(crate) fn piece(piece: Piece, square: Square) -> u64 {
     KEYS.pieces[piece.index()][square.index()]
 }
 
-/// The key of a set of castling rights, given as its four bits.
+/// The key of a set of castling rights: the XOR of the keys of its rooks, 0
+/// for none.
 #[inline]
-pub(crate) fn castling(rights: u8) -> u64 {
-    KEYS.castling[usize::from(rights & 15)]
+pub(crate) fn castling(rights: CastlingRights) -> u64 {
+    let mut rooks = rights.bits();
+    let mut key = 0;
+    while rooks != 0 {
+        key ^= KEYS.castling[rooks.trailing_zeros() as usize & 15];
+        rooks &= rooks - 1;
+    }
+    key
 }
 
 /// The key of an en passant square on `file`.
@@ -105,20 +111,23 @@ mod tests {
     #[test]
     fn keys_are_distinct_and_nonzero() {
         let mut keys: Vec<u64> = KEYS.pieces.iter().flatten().copied().collect();
-        keys.extend([1, 2, 4, 8].map(|bit| KEYS.castling[bit]));
+        keys.extend(KEYS.castling);
         keys.extend(KEYS.en_passant_file);
         keys.push(KEYS.black_to_move);
-        assert_eq!(keys.len(), 12 * 64 + 4 + 8 + 1);
+        assert_eq!(keys.len(), 12 * 64 + 16 + 8 + 1);
         assert!(keys.iter().all(|&key| key != 0));
         assert_eq!(keys.iter().collect::<HashSet<_>>().len(), keys.len());
     }
 
     #[test]
     fn castling_keys_combine_by_xor() {
-        assert_eq!(castling(0), 0);
-        assert_eq!(
-            castling(0b1011),
-            castling(0b1000) ^ castling(0b0010) ^ castling(0b0001)
-        );
+        assert_eq!(castling(CastlingRights::NONE), 0);
+        let rooks = [Square::B1, Square::H1, Square::A8, Square::F8];
+        let rights = rooks.map(CastlingRights::with_rook);
+        let all = rights
+            .into_iter()
+            .fold(CastlingRights::NONE, CastlingRights::union);
+        let keys = rights.map(castling);
+        assert_eq!(castling(all), keys[0] ^ keys[1] ^ keys[2] ^ keys[3]);
     }
 }

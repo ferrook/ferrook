@@ -476,6 +476,29 @@ fn a_new_network_starts_afresh() {
 }
 
 #[test]
+fn castles_onto_the_rook_in_chess960() {
+    let mut engine = Engine::start();
+    engine.send("setoption name UCI_Chess960 value true");
+    engine.send("position fen 4k3/8/8/8/8/8/8/5KR1 w G - 0 1");
+    engine.send("go searchmoves f1g1 depth 3");
+    assert_eq!(best_move(&engine.until("bestmove")), "f1g1");
+    engine.send("position fen r3k3/8/8/8/8/8/8/R3K2R w HAa - 0 1 moves e1h1");
+    engine.send("go searchmoves e8a8 depth 3");
+    let lines = engine.until("bestmove");
+    assert_eq!(best_move(&lines), "e8a8");
+    let line = lines.iter().rfind(|line| line.contains(" pv ")).unwrap();
+    assert!(line.contains(" pv e8a8"), "{line}");
+    engine.send("setoption name UCI_Chess960 value false");
+    engine.send("position fen r3k3/8/8/8/8/8/8/R3K2R w KQq - 0 1 moves e1g1");
+    engine.send("go searchmoves e8c8 depth 3");
+    assert_eq!(best_move(&engine.until("bestmove")), "e8c8");
+    // Without the option, only the standard game's positions are taken.
+    engine.send("position fen 4k3/8/8/8/8/8/8/5KR1 w G - 0 1");
+    let refused = engine.until("info string ignoring the position");
+    assert!(refused.last().unwrap().contains("castling"), "{refused:?}");
+}
+
+#[test]
 fn quits_even_during_a_search() {
     let mut engine = Engine::start();
     engine.send("go infinite");

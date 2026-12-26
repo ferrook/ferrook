@@ -508,8 +508,7 @@ impl Board {
     /// pairs that this breaks and makes: `mover` leaves its square; what it
     /// captures, if anything, disappears from the square it goes to or, en
     /// passant, from the one beside that; and `piece` arrives, the mover or
-    /// what it promotes to. Castling is two such moves, the king's and the
-    /// rook's.
+    /// what it promotes to. For castling see [`Board::list_castling`].
     ///
     /// A piece that leaves breaks its threats and those on it, and one that
     /// arrives makes them. Besides, a slider reaches past a square that a
@@ -563,6 +562,38 @@ impl Board {
             self.take(square);
         }
         self.put(to, piece);
+    }
+
+    /// Castles on this board, and adds to `list` what that breaks and makes, as
+    /// [`Board::list_move`] does for other moves. In Chess960 the king or the
+    /// rook may land on the other's square, so both leave before either arrives.
+    pub fn list_castling(
+        &mut self,
+        leaving: [(Piece, Square); 2],
+        arriving: [(Piece, Square); 2],
+        list: &mut ThreatList,
+    ) {
+        let tables = list.tables;
+        let mut broken = Adder::to(&mut list.broken);
+        let mut made = Adder::to(&mut list.made);
+        for (piece, square) in leaving {
+            let occupied = self.occupied();
+            let lines = self.lines(tables, square, occupied);
+            self.touching(tables, piece, square, lines, occupied, &mut broken);
+            self.blocked(square, lines, occupied, &mut made);
+            self.take(square);
+        }
+        for (piece, square) in arriving {
+            let occupied = self.occupied();
+            let lines = self.lines(tables, square, occupied);
+            self.touching(tables, piece, square, lines, occupied, &mut made);
+            self.blocked(square, lines, occupied, &mut broken);
+            self.put(square, piece);
+        }
+        let (broken, made) = (broken.count, made.count);
+        debug_assert!(broken.max(made) + 3 <= LISTED);
+        list.broken.count = broken;
+        list.made.count = made;
     }
 
     /// Which piece stands on `square`, by its index: a number of no piece on
@@ -1044,13 +1075,9 @@ mod tests {
         list.clear();
         if mv.is_castling() {
             let rook = before.at(to);
-            let (king_file, rook_file) = if to.file() > from.file() {
-                (6, 5)
-            } else {
-                (2, 3)
-            };
-            board.list_move((mover, from), None, (mover, on(king_file)), list);
-            board.list_move((rook, to), None, (rook, on(rook_file)), list);
+            let [king_to, rook_to] = mv.castled();
+            let arriving = [(mover, king_to), (rook, rook_to)];
+            board.list_castling([(mover, from), (rook, to)], arriving, list);
         } else {
             let square = if mv.is_en_passant() {
                 on(to.file())
@@ -1101,13 +1128,18 @@ mod tests {
             "4k3/4n3/r5n1/R1pP2n1/8/B7/8/4K3 w - c6 0 1",
             "4k3/b7/8/8/r1pP2N1/R5N1/5N2/4K3 b - d3 0 1",
             "6rk/6pp/2n1n3/1NQQQN2/2QqQ3/1NQQQN2/2N1N3/7K w - - 0 1",
+            // Chess960, where the king or the rook lands on the other's
+            // square, or the king stays.
+            "1r3kr1/1p1n1ppb/3q4/8/4Q3/8/1P1N1PPB/1R3KR1 w GBgb - 0 1",
+            "rk4r1/pp1n1ppb/3q4/8/4Q3/8/PP1N1PPB/RK4R1 w GAga - 0 1",
+            "1r4kr/1p3npp/8/8/8/8/1P3NPP/1R4KR w HBhb - 0 1",
         ];
         // Less under Miri and in debug builds, as the other tests here.
         let every = if cfg!(miri) { 12 } else { 1 };
         let mut list = ThreatList::new();
         let mut special = [0; 4];
         for start in starts {
-            let position = Position::from_fen(start).unwrap();
+            let position = Position::from_chess960_fen(start).unwrap();
             for &mv in position.legal_moves().iter().step_by(every) {
                 follow(&mut position.clone(), mv, &mut list);
                 special[0] += usize::from(mv.is_castling());
@@ -1131,7 +1163,7 @@ mod tests {
         let (mut moves, mut changed) = (0, 0);
         for start in starts {
             for _ in 0..games {
-                let mut position = Position::from_fen(start).unwrap();
+                let mut position = Position::from_chess960_fen(start).unwrap();
                 for _ in 0..plies {
                     let legal = position.legal_moves();
                     if legal.is_empty() {

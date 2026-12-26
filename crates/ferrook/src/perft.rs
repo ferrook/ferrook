@@ -6,7 +6,8 @@
 //! position by default, broken down by first move ("divide").
 //!
 //! Each line is `<move>: <count>`, then the total and the speed. The FEN may
-//! be given as one argument or as several.
+//! be given as one argument or as several. One that the standard game does not
+//! have is taken for Chess960's, and castling is then written as UCI does there.
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -20,12 +21,14 @@ pub fn run(depth: &str, fen: &[&str]) -> ExitCode {
         eprintln!("ferrook perft: the depth must be a whole number, not {depth:?}");
         return ExitCode::from(2);
     };
-    let position = if fen.is_empty() {
-        Position::startpos()
+    let fen = fen.join(" ");
+    let (position, chess960) = if fen.is_empty() {
+        (Position::startpos(), false)
     } else {
-        match Position::from_fen(&fen.join(" ")) {
-            Ok(position) => position,
-            Err(error) => {
+        match (Position::from_fen(&fen), Position::from_chess960_fen(&fen)) {
+            (Ok(position), _) => (position, false),
+            (_, Ok(position)) => (position, true),
+            (_, Err(error)) => {
                 eprintln!("ferrook perft: {error}");
                 return ExitCode::from(2);
             }
@@ -37,7 +40,7 @@ pub fn run(depth: &str, fen: &[&str]) -> ExitCode {
     let seconds = start.elapsed().as_secs_f64();
 
     for (mv, nodes) in &counts {
-        say!("{mv}: {nodes}");
+        say!("{}: {nodes}", mv.to_uci(chess960));
     }
     let total: u64 = if depth == 0 {
         1

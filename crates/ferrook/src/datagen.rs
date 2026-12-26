@@ -5,14 +5,14 @@
 //! `ferrook datagen`: self-play games that become training data for the
 //! evaluation network.
 //!
-//! Each game starts from the standard position, or from a random position
-//! of a book, followed by a few uniformly random legal moves, so that games
-//! differ. An opening that a short search already scores beyond
-//! [`OPENING_MAX_SCORE`] for either side is thrown away. Then the engine
-//! plays both sides, searching each move to a soft limit of nodes, after
-//! which no new iteration starts, with a hard limit ten times larger. Each
-//! move is recorded with the score of the position it was played from, in
-//! the format of [`ferrook_core::record`].
+//! Each game starts from the standard position, or from a random position of a
+//! book, which may hold positions of Chess960 too, followed by a few uniformly
+//! random legal moves, so that games differ. An opening that a short search
+//! already scores beyond [`OPENING_MAX_SCORE`] for either side is thrown away.
+//! Then the engine plays both sides, searching each move to a soft limit of
+//! nodes, after which no new iteration starts, with a hard limit ten times
+//! larger. Each move is recorded with the score of the position it was played
+//! from, in the format of [`ferrook_core::record`].
 //!
 //! A game ends by the rules (checkmate, stalemate, threefold repetition, the
 //! fifty-move rule, insufficient material) or by adjudication:
@@ -319,7 +319,7 @@ fn read_book(path: &Path) -> io::Result<Vec<Position>> {
         } else {
             fields[..fields.len().min(4)].join(" ")
         };
-        let position = Position::from_fen(&fen).map_err(|error| {
+        let position = Position::from_chess960_fen(&fen).map_err(|error| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{}:{}: {error}", path.display(), number + 1),
@@ -629,6 +629,25 @@ mod tests {
         ];
         let options = Options::parse(&args).unwrap();
         assert_eq!((options.searched, options.take), (Some("y".into()), 3));
+    }
+
+    #[test]
+    fn a_book_may_hold_positions_of_chess960() {
+        let path = std::env::temp_dir().join(format!("ferrook-book-{}.epd", std::process::id()));
+        let lines = "# A comment, an opening with an operation, and an arrangement\n\n\
+            rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - id \"1. e4 e5\";\n\
+            bqnbrknr/pppppppp/8/8/8/8/PPPPPPPP/BQNBRKNR w HEhe - 0 1\n";
+        fs::write(&path, lines).unwrap();
+        let book = read_book(&path);
+        fs::remove_file(&path).unwrap();
+        let fens: Vec<_> = book.unwrap().iter().map(Position::to_fen).collect();
+        assert_eq!(
+            fens,
+            [
+                "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1",
+                "bqnbrknr/pppppppp/8/8/8/8/PPPPPPPP/BQNBRKNR w KQkq - 0 1",
+            ]
+        );
     }
 
     #[test]

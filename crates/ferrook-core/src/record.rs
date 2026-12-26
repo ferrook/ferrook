@@ -9,7 +9,8 @@
 //! A file holds records one after another, with no header. Each record is,
 //! with numbers little-endian:
 //! - one byte for the result: 0 if Black won, 1 for a draw, 2 if White won;
-//! - one byte `n`, then `n` bytes of the starting position's FEN;
+//! - one byte `n`, then `n` bytes of the starting position's FEN, which may be
+//!   one of Chess960;
 //! - a `u16` count of moves;
 //! - per move, a `u16` with the move's bits ([`Move::to_bits`]) and an `i16`
 //!   with the score, in centipawns from the side to move's point of view.
@@ -137,7 +138,7 @@ impl GameRecord {
         reader.read_exact(&mut fen)?;
         let fen =
             String::from_utf8(fen).map_err(|_| invalid(RecordError::Fen("not UTF-8".into())))?;
-        let start = Position::from_fen(&fen)
+        let start = Position::from_chess960_fen(&fen)
             .map_err(|error| invalid(RecordError::Fen(error.to_string())))?;
         let mut count = [0u8; 2];
         reader.read_exact(&mut count)?;
@@ -182,7 +183,7 @@ mod tests {
     use super::*;
 
     fn game(fen: &str, moves: &[(&str, i16)], result: GameResult) -> GameRecord {
-        let start = Position::from_fen(fen).unwrap();
+        let start = Position::from_chess960_fen(fen).unwrap();
         let mut position = start.clone();
         let moves = moves
             .iter()
@@ -219,6 +220,13 @@ mod tests {
                 GameResult::WhiteWins,
             ),
             game("4k3/8/8/8/8/8/8/4K3 b - - 0 1", &[], GameResult::BlackWins),
+            // Chess960: castling with the king on the f-file and with an
+            // inner rook.
+            game(
+                "1r1r2k1/6p1/8/8/8/8/5PP1/1R3KR1 w KQd - 0 1",
+                &[("f1g1", 25), ("g8d8", -30), ("b1b8", 40)],
+                GameResult::Draw,
+            ),
         ];
         let mut bytes = Vec::new();
         for game in &games {

@@ -463,15 +463,12 @@ impl<'a> Search<'a> {
         verbose: bool,
     ) -> Search<'a> {
         let legal = root.legal_moves();
+        let named = limits.search_moves.iter();
+        let named: Vec<Move> = named.filter_map(|text| root.parse_move(text)).collect();
         let chosen: Vec<Move> = legal
             .iter()
             .copied()
-            .filter(|mv| {
-                limits
-                    .search_moves
-                    .iter()
-                    .any(|text| *text == mv.to_string())
-            })
+            .filter(|mv| named.contains(mv))
             .collect();
         let mut root_moves = if chosen.is_empty() {
             legal.to_vec()
@@ -2325,7 +2322,10 @@ impl<'a> Search<'a> {
             } else {
                 String::new()
             };
-            let pv: Vec<String> = pv.iter().map(Move::to_string).collect();
+            let pv: Vec<String> = pv
+                .iter()
+                .map(|mv| mv.to_uci(self.limits.chess960))
+                .collect();
             say!(
                 "info depth {depth} seldepth {seldepth}{number} score {}{wdl} nodes {nodes} nps {nps} hashfull {hashfull}{tb_hits} time {millis} pv {}",
                 uci_score(shown),

@@ -22,6 +22,15 @@ impl Color {
         self as usize
     }
 
+    /// A lower-case `letter` as FEN writes it for what is this side's: in
+    /// upper case for White, as it is for Black.
+    pub(crate) const fn letter_case(self, letter: char) -> char {
+        match self {
+            Color::White => letter.to_ascii_uppercase(),
+            Color::Black => letter,
+        }
+    }
+
     /// The other side.
     pub const fn opponent(self) -> Color {
         match self {
@@ -156,11 +165,7 @@ impl Piece {
 
     /// The FEN letter: upper case for White, lower case for Black.
     pub const fn fen_letter(self) -> char {
-        let letter = self.kind().letter();
-        match self.color() {
-            Color::White => letter.to_ascii_uppercase(),
-            Color::Black => letter,
-        }
+        self.color().letter_case(self.kind().letter())
     }
 
     /// The piece with the given FEN letter.

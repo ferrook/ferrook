@@ -8,12 +8,13 @@
 //! shakmaty (GPL-3.0-or-later) is an independent implementation of the
 //! rules. It is a dev-dependency only; nothing of it is in the engine.
 //!
-//! A release build checks 1,000,000 positions; run it with
+//! A release build checks 1,000,000 positions of the standard game and
+//! 300,000 of Chess960; run it with
 //! `cargo test --release -p ferrook-core --test shakmaty -- --nocapture` to
 //! see how often each special case came up.
 
 use ferrook_core::rng::SplitMix64;
-use ferrook_core::{Attacked, Bitboard, Color, Move, PieceKind, Position, Square};
+use ferrook_core::{Attacked, Bitboard, Color, FenError, PieceKind, Position, Square};
 use shakmaty::fen::Fen;
 use shakmaty::uci::UciMove;
 use shakmaty::{CastlingMode, Chess, EnPassantMode, Position as _};
@@ -47,33 +48,46 @@ struct Coverage {
     stalemate: u64,
     en_passant_available: u64,
     castling_available: u64,
+    /// Castling moves after which the king stands where it stood, or where
+    /// the rook did, or the rook where the king did.
+    king_stays: u64,
+    king_on_rooks_square: u64,
+    rook_on_kings_square: u64,
     promotion_available: u64,
 }
 
-#[test]
-fn legal_moves_agree_on_random_games() {
-    // Under Miri most of the time goes to interpreting shakmaty, so only a
-    // few positions.
-    let target = if cfg!(miri) {
+/// How many positions to check. Under Miri most of the time goes to
+/// interpreting shakmaty, so only a few.
+fn target(in_release: u64) -> u64 {
+    if cfg!(miri) {
         10
     } else if cfg!(debug_assertions) {
         20_000
     } else {
-        1_000_000
-    };
-    let mut rng = SplitMix64::new(0xD1FF);
+        in_release
+    }
+}
+
+/// Plays random games from the positions of `starts` until `target` of their
+/// positions are checked.
+fn compare_games(
+    target: u64,
+    mode: CastlingMode,
+    rng: &mut SplitMix64,
+    mut starts: impl FnMut(&mut SplitMix64, u64) -> String,
+) -> Coverage {
     let mut coverage = Coverage::default();
     while coverage.positions < target {
-        let fen = STARTS[(coverage.games % STARTS.len() as u64) as usize];
+        let fen = starts(rng, coverage.games);
         coverage.games += 1;
-        let mut ours = Position::from_fen(fen).expect("a valid FEN");
+        let mut ours = parse(&fen, mode).expect("a valid FEN");
         let mut theirs: Chess = fen
             .parse::<Fen>()
             .expect("shakmaty parses the FEN")
-            .into_position(CastlingMode::Standard)
+            .into_position(mode)
             .expect("shakmaty accepts the position");
         for _ in 0..MAX_PLIES {
-            let moves = compare(&ours, &theirs, &mut coverage);
+            let moves = compare(&ours, &theirs, mode, &mut coverage);
             if moves.is_empty() || coverage.positions >= target {
                 break;
             }
@@ -83,7 +97,24 @@ fn legal_moves_agree_on_random_games() {
             theirs.play_unchecked(uci.to_move(&theirs).expect("a legal move for shakmaty"));
         }
     }
-    println!("{coverage:#?}");
+    println!("{mode:?}: {coverage:#?}");
+    coverage
+}
+
+fn parse(fen: &str, mode: CastlingMode) -> Result<Position, FenError> {
+    match mode {
+        CastlingMode::Standard => Position::from_fen(fen),
+        CastlingMode::Chess960 => Position::from_chess960_fen(fen),
+    }
+}
+
+#[test]
+fn legal_moves_agree_on_random_games() {
+    let target = target(1_000_000);
+    let mut rng = SplitMix64::new(0xD1FF);
+    let coverage = compare_games(target, CastlingMode::Standard, &mut rng, |_, game| {
+        STARTS[(game % STARTS.len() as u64) as usize].to_string()
+    });
     if target >= 1_000_000 {
         // With this many positions, every special case should have come up.
         assert!(coverage.double_check > 0 && coverage.checkmate > 0 && coverage.stalemate > 0);
@@ -92,16 +123,87 @@ fn legal_moves_agree_on_random_games() {
     }
 }
 
+/// A back rank of Chess960, in lower case, and the files of its rooks: the
+/// king between them, the bishops on squares of both colours. Of the other
+/// pieces about half are left out, or few games would come to castling.
+fn back_rank(rng: &mut SplitMix64) -> (String, [usize; 2]) {
+    let mut pick = |from: &mut Vec<usize>| from.remove(rng.below(from.len() as u64) as usize);
+    let mut rank = ['1'; 8];
+    let mut free: Vec<usize> = (0..8).collect();
+    for colour in 0..2 {
+        let bishop = pick(&mut (colour..8).step_by(2).collect());
+        rank[bishop] = 'b';
+        free.retain(|&file| file != bishop);
+    }
+    for piece in ['q', 'n', 'n'] {
+        rank[pick(&mut free)] = piece;
+    }
+    let [queenside, king, kingside] = free[..] else {
+        unreachable!("three files are left")
+    };
+    for piece in &mut rank {
+        if rng.below(2) == 0 {
+            *piece = '1';
+        }
+    }
+    (rank[queenside], rank[king], rank[kingside]) = ('r', 'k', 'r');
+    (rank.iter().collect(), [queenside, kingside])
+}
+
+#[test]
+fn legal_moves_agree_on_random_games_of_chess960() {
+    let target = target(300_000);
+    let mut rng = SplitMix64::new(0x0960);
+    let coverage = compare_games(target, CastlingMode::Chess960, &mut rng, |rng, game| {
+        loop {
+            // The two sides may stand differently ("double" Chess960). Every
+            // other game has no pawns on the first files, for checks along
+            // files and ranks; there Black can be in check from the start.
+            let (white, white_rooks) = back_rank(rng);
+            let (black, black_rooks) = back_rank(rng);
+            let files = |rooks: [usize; 2]| -> String {
+                let files = rooks.map(|file| char::from(b'a' + file as u8));
+                files.iter().collect()
+            };
+            let pawns = ["pppppppp", "3ppppp"][game as usize % 2];
+            let fen = format!(
+                "{black}/{pawns}/8/8/8/8/{}/{} w {}{} - 0 1",
+                pawns.to_uppercase(),
+                white.to_uppercase(),
+                files(white_rooks).to_uppercase(),
+                files(black_rooks),
+            );
+            let in_check = FenError::IllegalPosition("the side not to move is in check");
+            if Position::from_chess960_fen(&fen) != Err(in_check) {
+                return fen;
+            }
+        }
+    });
+    if target >= 300_000 {
+        assert!(coverage.castling_available > 5_000);
+        assert!(coverage.king_stays > 0);
+        assert!(coverage.king_on_rooks_square > 0 && coverage.rook_on_kings_square > 0);
+    }
+}
+
 /// Checks one position against shakmaty and against Ferrook's own
 /// invariants, and returns its legal moves in UCI notation, sorted.
-fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<String> {
+fn compare(
+    ours: &Position,
+    theirs: &Chess,
+    mode: CastlingMode,
+    coverage: &mut Coverage,
+) -> Vec<String> {
     let fen = ours.to_fen();
     let legal = ours.legal_moves();
-    let mut our_moves: Vec<String> = legal.iter().map(Move::to_string).collect();
+    let mut our_moves: Vec<String> = legal
+        .iter()
+        .map(|mv| mv.to_uci(mode == CastlingMode::Chess960))
+        .collect();
     let mut their_moves: Vec<String> = theirs
         .legal_moves()
         .iter()
-        .map(|mv| mv.to_uci(CastlingMode::Standard).to_string())
+        .map(|mv| mv.to_uci(mode).to_string())
         .collect();
     our_moves.sort_unstable();
     their_moves.sort_unstable();
@@ -135,7 +237,7 @@ fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<Stri
         assert_eq!(ours.gives_check(mv), child.in_check(), "{mv} in {fen}");
     }
     assert_eq!(
-        Position::from_fen(&fen).as_ref(),
+        parse(&fen, mode).as_ref(),
         Ok(ours),
         "{fen} does not round-trip"
     );
@@ -157,6 +259,12 @@ fn compare(ours: &Position, theirs: &Chess, coverage: &mut Coverage) -> Vec<Stri
     }
     if legal.iter().any(|mv| mv.is_castling()) {
         coverage.castling_available += 1;
+    }
+    for mv in legal.iter().filter(|mv| mv.is_castling()) {
+        let [king, rook] = mv.castled();
+        coverage.king_stays += u64::from(king == mv.from());
+        coverage.king_on_rooks_square += u64::from(king == mv.to());
+        coverage.rook_on_kings_square += u64::from(rook == mv.from());
     }
     if legal.iter().any(|mv| mv.promotion().is_some()) {
         coverage.promotion_available += 1;

@@ -64,14 +64,9 @@ impl Position {
         let from = mv.from();
         let to = mv.to();
         if mv.is_castling() {
-            let (king_file, rook_file) = if mv.flag() == Move::KINGSIDE_CASTLE {
-                (6, 5)
-            } else {
-                (2, 3)
-            };
-            let rank = u32::from(from.rank());
-            self.shift(Square::from_index(rank * 8 + king_file), from);
-            self.shift(Square::from_index(rank * 8 + rook_file), to);
+            let [king, rook] = mv.castled().map(|square| self.lift(square));
+            self.place(king, from);
+            self.place(rook, to);
         } else {
             if mv.promotion().is_some() {
                 self.lift(to);

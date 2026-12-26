@@ -13,25 +13,68 @@ use crate::piece::{Color, Piece, PieceKind};
 use crate::square::Square;
 use crate::zobrist;
 
-/// Which castling moves each side may still make later in the game.
+/// The rooks with which each side's king may still castle, now or later in
+/// the game: White's on the first rank and Black's on the last.
+///
+/// In the standard game they come from the a- and the h-file. In Chess960
+/// they can stand on any file, one at most on either side of the king; to
+/// castle with the one on its right, seen from White, is to castle kingside.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct CastlingRights(u8);
+pub struct CastlingRights(u16);
 
 impl CastlingRights {
     /// No castling rights.
     pub const NONE: CastlingRights = CastlingRights(0);
-    /// White may castle kingside.
-    pub const WHITE_KINGSIDE: CastlingRights = CastlingRights(1);
-    /// White may castle queenside.
-    pub const WHITE_QUEENSIDE: CastlingRights = CastlingRights(2);
-    /// Black may castle kingside.
-    pub const BLACK_KINGSIDE: CastlingRights = CastlingRights(4);
-    /// Black may castle queenside.
-    pub const BLACK_QUEENSIDE: CastlingRights = CastlingRights(8);
-    /// All four rights.
-    pub const ALL: CastlingRights = CastlingRights(15);
+    /// White may castle with the rook on h1: kingside in the standard game.
+    pub const WHITE_KINGSIDE: CastlingRights = CastlingRights::with_rook(Square::H1);
+    /// White may castle with the rook on a1: queenside in the standard game.
+    pub const WHITE_QUEENSIDE: CastlingRights = CastlingRights::with_rook(Square::A1);
+    /// Black may castle with the rook on h8: kingside in the standard game.
+    pub const BLACK_KINGSIDE: CastlingRights = CastlingRights::with_rook(Square::H8);
+    /// Black may castle with the rook on a8: queenside in the standard game.
+    pub const BLACK_QUEENSIDE: CastlingRights = CastlingRights::with_rook(Square::A8);
+    /// All four rights of the standard game.
+    pub const ALL: CastlingRights = CastlingRights(
+        CastlingRights::WHITE_KINGSIDE.0
+            | CastlingRights::WHITE_QUEENSIDE.0
+            | CastlingRights::BLACK_KINGSIDE.0
+            | CastlingRights::BLACK_QUEENSIDE.0,
+    );
 
-    /// The kingside right of `color`.
+    /// The right to castle with the rook on `square`: White's on the first
+    /// rank and Black's on the last. No right for any other square.
+    pub const fn with_rook(square: Square) -> CastlingRights {
+        CastlingRights::with_rooks(square.bitboard())
+    }
+
+    /// The rights to castle with the rooks on `squares`: a bit for each file
+    /// of the first rank, then of the last.
+    const fn with_rooks(squares: Bitboard) -> CastlingRights {
+        CastlingRights((squares.0 & 0xff) as u16 | (squares.0 >> 48) as u16 & 0xff00)
+    }
+
+    /// The rooks with which `color` may still castle.
+    pub const fn rooks(self, color: Color) -> Bitboard {
+        match color {
+            Color::White => Bitboard((self.0 & 0xff) as u64),
+            Color::Black => Bitboard(((self.0 >> 8) as u64) << 56),
+        }
+    }
+
+    /// The rook with which `color`, its king on `king`, may still castle
+    /// `kingside`, or else queenside.
+    pub fn rook(self, color: Color, king: Square, kingside: bool) -> Option<Square> {
+        let right_of_king = Bitboard(!0 << king.index());
+        let rooks = self.rooks(color);
+        let side = if kingside {
+            rooks & right_of_king
+        } else {
+            rooks & !right_of_king
+        };
+        side.first()
+    }
+
+    /// The kingside right of `color` in the standard game.
     pub const fn kingside(color: Color) -> CastlingRights {
         match color {
             Color::White => CastlingRights::WHITE_KINGSIDE,
@@ -39,7 +82,7 @@ impl CastlingRights {
         }
     }
 
-    /// The queenside right of `color`.
+    /// The queenside right of `color` in the standard game.
     pub const fn queenside(color: Color) -> CastlingRights {
         match color {
             Color::White => CastlingRights::WHITE_QUEENSIDE,
@@ -67,40 +110,39 @@ impl CastlingRights {
         CastlingRights(self.0 & !other.0)
     }
 
-    pub(crate) const fn bits(self) -> u8 {
+    /// The bits of the rooks' files, White's in the low byte.
+    pub(crate) const fn bits(self) -> u16 {
         self.0
     }
 
-    /// The rights lost when a piece leaves or lands on `square`: a king or
-    /// rook leaving its starting square, or a rook captured on it.
-    const fn lost_at(square: Square) -> CastlingRights {
-        match square {
-            Square::A1 => CastlingRights::WHITE_QUEENSIDE,
-            Square::E1 => CastlingRights(3),
-            Square::H1 => CastlingRights::WHITE_KINGSIDE,
-            Square::A8 => CastlingRights::BLACK_QUEENSIDE,
-            Square::E8 => CastlingRights(12),
-            Square::H8 => CastlingRights::BLACK_KINGSIDE,
-            _ => CastlingRights::NONE,
-        }
+    /// The right with the rook of the highest file first, White's before
+    /// Black's: kingside before queenside.
+    fn in_order(self) -> impl Iterator<Item = (Color, u8)> {
+        Color::ALL.into_iter().flat_map(move |color| {
+            let files = (self.0 >> (8 * color.index())) as u8;
+            (0..8)
+                .rev()
+                .filter(move |file| files >> file & 1 != 0)
+                .map(move |file| (color, file))
+        })
     }
 }
 
-/// The rights as FEN writes them: some of `KQkq` in that order, or `-`.
+/// The rights of the standard game as FEN writes them, some of `KQkq` in that
+/// order, or `-` for none. Others, which only Chess960 has, are given by the
+/// letters of their rooks' files (Shredder-FEN).
 impl fmt::Display for CastlingRights {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.is_empty() {
             return f.write_str("-");
         }
-        for (right, letter) in [
-            (CastlingRights::WHITE_KINGSIDE, 'K'),
-            (CastlingRights::WHITE_QUEENSIDE, 'Q'),
-            (CastlingRights::BLACK_KINGSIDE, 'k'),
-            (CastlingRights::BLACK_QUEENSIDE, 'q'),
-        ] {
-            if self.contains(right) {
-                write!(f, "{letter}")?;
-            }
+        for (color, file) in self.in_order() {
+            let letter = match file {
+                0 => 'q',
+                7 => 'k',
+                _ => char::from(b'a' + file),
+            };
+            write!(f, "{}", color.letter_case(letter))?;
         }
         Ok(())
     }
@@ -359,16 +401,13 @@ impl Position {
         let mut passed = None;
 
         if mv.is_castling() {
-            // The move goes from the king to the rook; both end up on the
-            // g- and f-files, or on the c- and d-files.
-            let (king_file, rook_file) = if flag == Move::KINGSIDE_CASTLE {
-                (6, 5)
-            } else {
-                (2, 3)
-            };
-            let rank = u32::from(from.rank());
-            self.move_piece(from, Square::from_index(rank * 8 + king_file));
-            self.move_piece(to, Square::from_index(rank * 8 + rook_file));
+            // The move goes from the king to the rook. In Chess960 either may
+            // land where the other one stood, so both are lifted first.
+            let [king_to, rook_to] = mv.castled();
+            let king = self.remove_piece(from);
+            let rook = self.remove_piece(to);
+            self.put_piece(king, king_to);
+            self.put_piece(rook, rook_to);
         } else {
             if flag == Move::EN_PASSANT {
                 // The captured pawn stands beside the capturing one.
@@ -392,11 +431,18 @@ impl Position {
             }
         }
 
-        let lost = CastlingRights::lost_at(from).union(CastlingRights::lost_at(to));
-        let rights = self.castling.without(lost);
-        if rights != self.castling {
-            self.key ^= zobrist::castling(self.castling.bits()) ^ zobrist::castling(rights.bits());
-            self.castling = rights;
+        if !self.castling.is_empty() {
+            // A rook that moves or is captured takes one right with it, a king
+            // that moves all of its own.
+            let mut rooks = from.bitboard() | to.bitboard();
+            if moving.kind() == PieceKind::King {
+                rooks |= self.castling.rooks(us);
+            }
+            let rights = self.castling.without(CastlingRights::with_rooks(rooks));
+            if rights != self.castling {
+                self.key ^= zobrist::castling(self.castling) ^ zobrist::castling(rights);
+                self.castling = rights;
+            }
         }
 
         if us == Color::Black {
@@ -466,7 +512,7 @@ impl Position {
 
     /// The Zobrist key computed from scratch.
     pub(crate) fn compute_key(&self) -> u64 {
-        let mut key = zobrist::castling(self.castling.bits());
+        let mut key = zobrist::castling(self.castling);
         for square in self.occupied() {
             if let Some(piece) = self.board[square.index()] {
                 key ^= zobrist::piece(piece, square);
@@ -485,6 +531,19 @@ impl Position {
     pub(crate) fn compute_checkers(&self) -> Bitboard {
         let us = self.side_to_move;
         self.attackers_to(self.king(us), self.occupied()) & self.by_color(!us)
+    }
+
+    /// Whether `color`'s pieces, among them one king, stand as its castling
+    /// rights say: the king and the rooks on the back rank, no two of these
+    /// on the same side of the king.
+    pub(crate) fn castling_fits(&self, color: Color) -> bool {
+        let rooks = self.castling.rooks(color);
+        let king = self.king(color);
+        let of_king = |kingside| self.castling.rook(color, king, kingside);
+        rooks.is_empty()
+            || king.relative_to(color).rank() == 0
+                && (rooks & !self.pieces(color, PieceKind::Rook)).is_empty()
+                && of_king(true).into_iter().chain(of_king(false)).count() as u32 == rooks.count()
     }
 
     /// Checks that the position is consistent: that the bitboards and the
@@ -521,18 +580,7 @@ impl Position {
             if self.pieces(color, PieceKind::King).count() != 1 {
                 return Err("a side does not have exactly one king");
             }
-            let back = match color {
-                Color::White => 0,
-                Color::Black => 7,
-            };
-            let at = |file: u8| self.board[usize::from(back * 8 + file)];
-            let king_home = at(4) == Some(Piece::new(color, PieceKind::King));
-            let rook_home = |file: u8| at(file) == Some(Piece::new(color, PieceKind::Rook));
-            let kingside = self.castling.contains(CastlingRights::kingside(color));
-            let queenside = self.castling.contains(CastlingRights::queenside(color));
-            if (kingside && !(king_home && rook_home(7)))
-                || (queenside && !(king_home && rook_home(0)))
-            {
+            if !self.castling_fits(color) {
                 return Err("a castling right without its king and rook at home");
             }
         }

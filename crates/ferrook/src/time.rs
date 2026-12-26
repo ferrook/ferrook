@@ -96,6 +96,9 @@ pub struct Limits {
     /// How many of the root's moves get a line of their own, the best ones:
     /// the MultiPV option. 0 counts as 1.
     pub multi_pv: usize,
+    /// Whether castling is printed as the king's move to its rook's square:
+    /// the UCI_Chess960 option.
+    pub chess960: bool,
 }
 
 /// How long the search may run.
