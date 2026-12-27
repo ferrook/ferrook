@@ -397,11 +397,11 @@ fn a_fixed_time_starts_with_ponderhit() {
 
 #[test]
 fn after_ponderhit_the_search_goes_on_by_the_clock() {
-    // Four seconds are planned for the move: a quarter of a second in, the
-    // search has not had enough.
+    // A second or two are planned for the move: a quarter of a second in,
+    // the search has not had enough.
     let mut engine = Engine::start();
     engine.send("position startpos");
-    engine.send("go ponder wtime 100000 btime 100000");
+    engine.send("go ponder wtime 30000 btime 30000");
     no_bestmove_for(&engine, Duration::from_millis(100));
     engine.send("ponderhit");
     no_bestmove_for(&engine, Duration::from_millis(150));

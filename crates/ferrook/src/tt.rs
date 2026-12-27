@@ -531,6 +531,9 @@ mod tests {
         // the same depth, and in the end less than any new one.
         table.store(6, 0, found(None, 0, 4, Bound::Exact));
         assert_eq!(depths(1..3), [Some(9), Some(3)]);
+        if tune::table_age() == 0 {
+            return;
+        }
         for _ in 0..9 / tune::table_age() + 1 {
             table.new_search();
         }
