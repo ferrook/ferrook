@@ -107,8 +107,11 @@ use crate::tune;
 pub const MAX_PLY: usize = 128;
 /// The score of mating now; mating in `n` plies scores `MATE - n`.
 pub const MATE: Score = 32_000;
-/// Scores this far from zero are mates.
-pub const MATE_BOUND: Score = MATE - MAX_PLY as Score;
+/// Scores this far from zero are mates. The table hands on mates found at the
+/// end of other lines, so one can be more plies away than the deepest ply. It
+/// has to count as a mate all the same: taken for an evaluation, it would hide
+/// every way to win behind one score.
+pub const MATE_BOUND: Score = MATE - 1_000;
 const INFINITY: Score = MATE + 1;
 const DRAW: Score = 0;
 
@@ -1027,7 +1030,11 @@ impl<'a> Search<'a> {
         } else {
             position.key()
         };
-        let hit = self.table.probe(key, ply);
+        let clock = position.halfmove_clock();
+        let hit = self
+            .table
+            .probe(key, ply)
+            .map(|hit| hit.believed(clock, ply));
         // Whether the position is on the principal variation, or has been.
         let was_pv = beta - alpha > 1 || hit.is_some_and(|hit| hit.was_pv);
         if let Some(hit) = hit
@@ -1954,7 +1961,11 @@ impl<'a> Search<'a> {
             best_score = DRAW;
         }
         let key = position.key();
-        let hit = self.table.probe(key, ply);
+        let clock = position.halfmove_clock();
+        let hit = self
+            .table
+            .probe(key, ply)
+            .map(|hit| hit.believed(clock, ply));
         let was_pv = beta - alpha > 1 || hit.is_some_and(|hit| hit.was_pv);
         if let Some(hit) = hit
             && beta - alpha == 1
@@ -3640,6 +3651,12 @@ mod tests {
         ] {
             let score = search(fen, depth).score;
             assert!(!(20_000..MATE_BOUND).contains(&score), "{fen}: {score}");
+        }
+        // Here it was mates more plies away than the deepest ply, which were
+        // taken for evaluations. That needs a million nodes.
+        if !cfg!(debug_assertions) {
+            let score = search("8/8/3k4/8/8/8/8/RN2K3 w - - 0 1", 28).score;
+            assert!(!(20_000..MATE_BOUND).contains(&score), "{score}");
         }
     }
 

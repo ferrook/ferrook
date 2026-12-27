@@ -164,6 +164,26 @@ impl Hit {
         self.score <= MATE
     }
 
+    /// The entry of a position `ply` plies from the root and `clock` plies
+    /// after the last capture or pawn move, without its score if that is a mate
+    /// which cannot come before the fifty-move rule makes the game a draw. The
+    /// table knows nothing of the counter, and claims of far mates can rest on
+    /// one another in a circle, each a little farther than the one before (CPW,
+    /// "Graph History Interaction"), while the game makes no progress. A mate
+    /// with the hundredth ply still counts. The idea is Stockfish's (since
+    /// November 2019), which lowers such a score to just below the wins, as
+    /// Caissa, Reckless, PlentyChess, Viridithas, Stormphrax and Cinder do,
+    /// too.
+    pub fn believed(mut self, clock: u16, ply: usize) -> Hit {
+        let plies = MATE - self.score.abs() - ply as i32;
+        if self.score.abs() >= MATE_BOUND && plies > 100 - i32::from(clock) {
+            self.score = i32::from(i16::MAX);
+            self.depth = 0;
+            self.bound = Bound::Upper;
+        }
+        self
+    }
+
     /// Whether the score settles a search with the window from `alpha` to
     /// `beta`: it fails high or low there. An exact score inside the window
     /// does not count: it would put the node on the principal variation, and
@@ -449,6 +469,37 @@ mod tests {
         assert_eq!(table.probe(43, 1).unwrap().score, -(MATE - 6));
         table.store(44, 3, found(None, 123, 10, Bound::Exact));
         assert_eq!(table.probe(44, 9).unwrap().score, 123);
+        // A mate 120 plies from a node at ply 8, met again at ply 100, is
+        // farther away than the deepest ply, and still no evaluation.
+        table.store(45, 8, found(None, MATE - 128, 10, Bound::Lower));
+        let hit = table.probe(45, 100).unwrap();
+        assert_eq!((hit.score, hit.refine(30)), (MATE - 220, 30));
+    }
+
+    #[test]
+    fn a_mate_beyond_the_fifty_move_limit_is_not_believed() {
+        let table = TranspositionTable::new(1);
+        let mv = Position::startpos().parse_move("e2e4").unwrap();
+        // 40 plies from a node at ply 6, for either side, met again at ply 2.
+        for (key, score) in [(50, MATE - 46), (51, 46 - MATE)] {
+            table.store(key, 6, found(Some(mv), score, 10, Bound::Exact));
+            let hit = table.probe(key, 2).unwrap();
+            // It ends the game with the hundredth ply, or comes too late.
+            let kept = hit.believed(60, 2);
+            assert_eq!((kept.score.abs(), kept.depth), (MATE - 42, 10));
+            let lost = hit.believed(61, 2);
+            assert!(!lost.has_score() && lost.depth == 0 && lost.refine(30) == 30);
+            assert!(!lost.fails(-MATE, MATE) && lost.best_move == Some(mv));
+        }
+        // Everything else stays as it is, whatever the counter says.
+        for score in [900, -900, MATE - 3] {
+            table.store(52, 0, found(None, score, 10, Bound::Lower));
+            let hit = table.probe(52, 0).unwrap().believed(97, 0);
+            assert_eq!((hit.score, hit.depth), (score, 10));
+        }
+        table.store_eval(53, 25, false);
+        let hit = table.probe(53, 0).unwrap().believed(99, 0);
+        assert!(!hit.has_score() && hit.eval == Some(25));
     }
 
     #[test]
