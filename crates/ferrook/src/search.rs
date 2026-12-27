@@ -198,6 +198,9 @@ pub struct Search<'a> {
     pub sample: Option<Box<Sample>>,
     /// Per ply, the move a singular-extension search leaves out there.
     excluded: [Option<Move>; MAX_PLY],
+    /// The ply at which the main search handed over to the quiescence search
+    /// under way.
+    quiet_from: usize,
     /// Per ply, how many plies beyond the first the extensions of the current
     /// line's moves had, up to the move searched from there.
     doubles: [i32; MAX_PLY],
@@ -316,6 +319,8 @@ struct Corrections {
     /// Per side to move and arrangement of both sides' knights, bishops and
     /// kings: see [`minor_index`].
     minor: Box<[AtomicI32]>,
+    /// Per side to move and squares of both kings.
+    kings: Box<[AtomicI32]>,
     /// Per last two moves, each by its piece and destination: see
     /// [`Search::move_correction_index`].
     moves: Box<[AtomicI16]>,
@@ -327,6 +332,7 @@ impl Corrections {
             pawns: zeros(2 * CORRECTION_SIZE),
             pieces: zeros(4 * CORRECTION_SIZE),
             minor: zeros(2 * CORRECTION_SIZE),
+            kings: zeros(2 * 64 * 64),
             moves: zeros(CONTINUATIONS * CONTINUATIONS),
         }
     }
@@ -337,12 +343,13 @@ impl Corrections {
         whole(&self.pawns)
             && whole(&self.pieces)
             && whole(&self.minor)
+            && whole(&self.kings)
             && self.moves.iter().all(|e| e.load(Ordering::Relaxed) == 0)
     }
 
     /// The entries for `position` itself: its pawn structure's, White's and
-    /// Black's pieces' and the minor pieces'.
-    fn entries(&self, position: &Position) -> [&AtomicI32; 4] {
+    /// Black's pieces', the minor pieces' and the kings'.
+    fn entries(&self, position: &Position) -> [&AtomicI32; 5] {
         let side = position.side_to_move().index() * CORRECTION_SIZE;
         let pieces = |owner: Color| {
             let table = 2 * owner.index() * CORRECTION_SIZE + side;
@@ -353,6 +360,7 @@ impl Corrections {
             pieces(Color::White),
             pieces(Color::Black),
             &self.minor[side + minor_index(position)],
+            &self.kings[kings_index(position)],
         ]
     }
 }
@@ -517,6 +525,7 @@ impl<'a> Search<'a> {
             known: None,
             sample: None,
             excluded: [None; MAX_PLY],
+            quiet_from: usize::MAX,
             doubles: [0; MAX_PLY],
             cutoffs: [0; MAX_PLY + 2],
             played: [None; MAX_PLY],
@@ -960,7 +969,10 @@ impl<'a> Search<'a> {
     ) -> Score {
         self.pv_length[ply] = ply;
         if depth <= 0 {
-            return self.quiescence(position, ply, alpha, beta);
+            self.quiet_from = ply;
+            let score = self.quiescence(position, ply, alpha, beta);
+            self.quiet_from = usize::MAX;
+            return score;
         }
         self.nodes += 1;
         if self.should_abort() {
@@ -1180,8 +1192,13 @@ impl<'a> Search<'a> {
             && depth <= tune::rfp_depth() + tune::rfp_improve_depth() * i32::from(improving)
             && beta.abs() < MATE_BOUND
         {
+            // The margin is another at an expected cut node that the table does
+            // not hold (as in Stockfish from version 16.1 to 17.1; since
+            // version 18 Stockfish has such a term at every node that the table
+            // does not hold, and so has Caissa).
             let margin = tune::rfp_margin() * depth + tune::rfp_quadratic() * depth * depth / 8
-                - tune::rfp_improving() * i32::from(improving);
+                - tune::rfp_improving() * i32::from(improving)
+                - tune::rfp_fresh() * depth * i32::from(cut_node && hit.is_none());
             // Below zero, a node could fail high with less than beta.
             if eval - margin.max(0) >= beta {
                 return beta + (eval - beta) * tune::rfp_blend() / 64;
@@ -1207,15 +1224,16 @@ impl<'a> Search<'a> {
             return (hit.score * blend + beta * (64 - blend)) / 64;
         }
 
-        // Razoring: near the horizon, an evaluation this far below alpha is
-        // unlikely to be lifted by a quiet move, so the quiescence search
-        // decides, and if it fails low too, the node fails low with it (CPW,
-        // "Razoring").
+        // Razoring: near the horizon, an evaluation this far below alpha (by
+        // the square of the depth, too, as in Stockfish, Reckless, Hobbes and
+        // Pawnocchio) is unlikely to be lifted by a quiet move, so the
+        // quiescence search decides, and if it fails low too, the node fails
+        // low with it (CPW, "Razoring").
         if let Some(eval) = node_eval
             && excluded.is_none()
             && depth <= tune::razor_depth()
             && alpha.abs() < MATE_BOUND
-            && eval + tune::razor_margin() * depth < alpha
+            && eval + tune::razor_margin() * depth + tune::razor_quadratic() * depth * depth < alpha
         {
             let score = self.quiescence(position, ply, alpha, alpha + 1);
             if self.aborted {
@@ -1229,7 +1247,7 @@ impl<'a> Search<'a> {
         // Null-move pruning, never twice in a row, never in check, and only
         // with a knight, bishop, rook or queen to move: with pawns and king
         // alone, passing could be the best move (zugzwang) and the test would
-        // mislead.
+        // mislead. Depth 4 has a number of its own.
         let mut near_miss = false;
         if let Some(eval) = node_eval
             && excluded.is_none()
@@ -1237,7 +1255,7 @@ impl<'a> Search<'a> {
             && self.null_barrier != self.keys.len() - 1
             && beta.abs() < MATE_BOUND
             && has_pieces(position)
-            && eval + tune::null_move_margin() >= beta
+            && eval + tune::null_move_margin() + tune::null_four() * i32::from(depth == 4) >= beta
         {
             let mut child = position.clone();
             child.play_null();
@@ -1253,7 +1271,10 @@ impl<'a> Search<'a> {
             let captures = hit
                 .and_then(|hit| hit.best_move)
                 .is_some_and(|mv| mv.is_capture());
-            let reduced = depth - 1 - null_move_reduction(depth, eval - beta) - i32::from(captures);
+            // It is less shallow for a side that is improving.
+            let further = tune::null_deep_improving() * i32::from(improving);
+            let reduced =
+                depth - 1 - null_move_reduction(depth, eval - beta, further) - i32::from(captures);
             let score = -self.negamax(&child, reduced, ply + 1, -beta, -beta + 1, !cut_node);
             self.null_barrier = barrier;
             self.keys.pop();
@@ -1288,7 +1309,10 @@ impl<'a> Search<'a> {
             && depth >= tune::probcut_depth()
             && beta.abs() < MATE_BOUND
         {
-            let raised = beta + tune::probcut_margin();
+            // The raised beta lies higher the deeper the node: there the search
+            // that is saved is the larger one, and so is the harm of a wrong
+            // cut.
+            let raised = beta + tune::probcut_margin() + tune::probcut_per_depth() * (depth - 6);
             let short = hit.is_some_and(|hit| {
                 i32::from(hit.depth) >= depth - tune::probcut_reduction()
                     && hit.score < raised
@@ -1368,20 +1392,22 @@ impl<'a> Search<'a> {
         });
 
         // Singular extension: when the table's move scored at least so much
-        // from nearly this depth, the node is searched again without it, at
-        // a share of the depth, on a null window a margin below that score. If
-        // every other move fails low there, the table's move is singular and
-        // is searched one ply deeper (CPW, "Singular Extensions"), or two off
-        // the principal variation if the others fall short by a further
-        // margin, and a quiet one three if they do by far (the M4 clean-room
-        // report found the third ply in Reckless; Berserk, Hobbes, Integral,
-        // Renegade, Sirius and Tarnished, too, give it to quiet moves only).
-        // A line gets only so many of these further plies. If instead another
-        // move reaches beta too, the node fails high at once with that move's
-        // score (CPW, "Multi-Cut"; the second clean-room report of M7 found
-        // this score returned in Hobbes). Failing that, where the table's
-        // move should fail high but is not alone, it is searched one ply
-        // shallower. Not at the root, nor past twice the iteration's depth.
+        // from nearly this depth, the node is searched again without it, at a
+        // share of the depth, on a null window a margin below that score. If
+        // every other move fails low there, the table's move is singular and is
+        // searched one ply deeper (CPW, "Singular Extensions"), or two off the
+        // principal variation if the others fall short by a further margin, and
+        // a quiet one three if they do by far (the M4 clean-room report found
+        // the third ply in Reckless; Berserk, Hobbes, Integral, Renegade,
+        // Sirius and Tarnished, too, give it to quiet moves only). A line gets
+        // only so many of these further plies. If instead another move reaches
+        // beta too, the node fails high at once with that move's score (CPW,
+        // "Multi-Cut"; the second clean-room report of M7 found this score
+        // returned in Hobbes). Failing that, where the table's move should fail
+        // high but is not alone, it is searched one ply shallower. Not at the
+        // root, nor past twice the iteration's depth, nor near the fifty-move
+        // limit, where the table's score says little and a search at a share of
+        // the depth may not see the draw.
         let mut extension = 0;
         if let Some(hit) = hit
             && let Some(table_move) = table_move_here
@@ -1392,8 +1418,13 @@ impl<'a> Search<'a> {
             && hit.bound != Bound::Upper
             && i32::from(hit.depth) >= depth - tune::se_table_depth()
             && hit.score.abs() < MATE_BOUND
+            && position.halfmove_clock() < TABLE_CUTOFF_MAX_CLOCK
         {
-            let singular_beta = hit.score - tune::se_margin() * depth / 16;
+            // What else moves the score that the others must reach, in 1/16 of
+            // a centipawn: it lies closer to it the deeper the table's search
+            // was than this test asks for.
+            let further = tune::se_deeper() * (i32::from(hit.depth) - depth + 3).clamp(0, 8);
+            let singular_beta = hit.score - tune::se_margin() * depth / 16 - further / 16;
             self.excluded[ply] = Some(table_move);
             let score = self.negamax(
                 position,
@@ -1515,21 +1546,34 @@ impl<'a> Search<'a> {
                 && depth <= tune::lmp_depth()
                 && best_score > -MATE_BOUND
                 && is_quiet(mv)
-                && quiets_tried.len() >= late_move_count(depth, improving)
+                && {
+                    // More of them are searched at an expected cut node.
+                    let count = late_move_count(depth, improving) as i32;
+                    let count = if cut_node {
+                        count * tune::lmp_cut() / 64
+                    } else {
+                        count
+                    };
+                    quiets_tried.len() as i32 >= count
+                }
             {
                 next += picker.skip_quiets();
                 continue;
             }
-            // History pruning: near the horizon and out of check, a quiet
-            // move whose history is worse than a bound that falls with the
-            // depth is skipped. Again not at the root, and only after a move
-            // that does not lose to mate.
+            // History pruning: near the horizon and out of check, a quiet move
+            // whose history is worse than a bound that falls with the depth is
+            // skipped. Again not at the root, and only after a move that does
+            // not lose to mate. The bound is lower for a side that is
+            // improving.
             if !root
                 && !in_check
                 && quiet_depth <= HISTORY_PRUNING_MAX_DEPTH
                 && best_score > -MATE_BOUND
                 && is_quiet(mv)
-                && order < -tune::history_pruning_margin() * depth - tune::history_pruning_base()
+                && order
+                    < -tune::history_pruning_margin() * depth
+                        - tune::history_pruning_base()
+                        - tune::prune_improving() * i32::from(improving)
             {
                 continue;
             }
@@ -1582,7 +1626,21 @@ impl<'a> Search<'a> {
                 && see_depth <= tune::see_depth()
                 && best_score > -MATE_BOUND
                 && !(mv.is_capture() && order > 0 && order < TABLE_MOVE_ORDER)
-                && !see::reaches(position, mv, see_pruning_margin(see_depth, is_quiet(mv)))
+                && {
+                    // A quiet move may lose more the better its history is (as
+                    // in Ethereal, Reckless, Stormphrax and many others; the M4
+                    // clean-room report and the second of M7 describe it). A
+                    // move may lose more at an expected cut node, and where the
+                    // opponent's last move left it worse off.
+                    let further = if is_quiet(mv) {
+                        order.clamp(-HISTORY_MAX, HISTORY_MAX) * tune::see_history() / 65_536
+                    } else {
+                        0
+                    } + tune::see_cut_node() * i32::from(cut_node)
+                        + tune::see_worsening() * i32::from(worsening);
+                    let least = see_pruning_margin(see_depth, is_quiet(mv)) - further;
+                    !see::reaches(position, mv, least)
+                }
                 && (!position.gives_check(mv)
                     || is_quiet(mv) && !see::reaches(position, mv, see_check_margin(depth)))
             {
@@ -1604,6 +1662,15 @@ impl<'a> Search<'a> {
             // for its exact score.
             let next_cuts = !pv_node && !cut_node;
             let mut searches = 1;
+            // On the principal variation, a later move must beat alpha by a
+            // little more than nothing, or it counts as no better: that saves
+            // the searches which only tell two moves of nearly equal worth
+            // apart.
+            let bar = if pv_node {
+                (alpha + tune::pv_step()).min(beta - 1)
+            } else {
+                alpha
+            };
             let mut score = if i == 0 {
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, next_cuts)
             } else {
@@ -1643,8 +1710,8 @@ impl<'a> Search<'a> {
                     &child,
                     new_depth - reduction,
                     ply + 1,
-                    -alpha - 1,
-                    -alpha,
+                    -bar - 1,
+                    -bar,
                     reduction > 0 || !cut_node,
                 );
                 // A move that beats alpha is searched again, but one ply less
@@ -1654,7 +1721,7 @@ impl<'a> Search<'a> {
                 // the first in Stockfish, Reckless, Viridithas and Ethereal,
                 // and the second, for a move that was not reduced, in
                 // Stockfish.)
-                if score > alpha && !self.aborted {
+                if score > bar && !self.aborted {
                     let reduced = new_depth - reduction;
                     if score < best_score + tune::lmr_shallower_margin()
                         && (reduction > 0 || pv_node && new_depth > 1)
@@ -1663,20 +1730,16 @@ impl<'a> Search<'a> {
                     }
                     if reduction > 0 && new_depth > reduced {
                         searches += 1;
-                        score = -self.negamax(
-                            &child,
-                            new_depth,
-                            ply + 1,
-                            -alpha - 1,
-                            -alpha,
-                            !cut_node,
-                        );
+                        score =
+                            -self.negamax(&child, new_depth, ply + 1, -bar - 1, -bar, !cut_node);
                     }
                 }
                 score
             };
-            if i > 0 && pv_node && score > alpha && score < beta && !self.aborted {
+            if i > 0 && pv_node && score > bar && score < beta && !self.aborted {
                 score = -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, false);
+            } else if i > 0 && pv_node && score <= bar {
+                score = score.min(alpha);
             }
             self.keys.pop();
             // Only the first line's: the others' say nothing about how sure
@@ -1929,20 +1992,33 @@ impl<'a> Search<'a> {
         let last_move = ply.checked_sub(1).and_then(|before| self.played[before]);
         let last_to = last_move.map(|(_, to)| to);
         let mut tried = 0;
+        // What a capture may lose by exchange, or, below zero, what it must
+        // win.
+        let given = tune::qs_give_first() * i32::from(self.quiet_from == ply);
+        // How many captures are searched, beside the exceptions below: some
+        // more at the ply where the main search hands over, as what is missed
+        // there is missed for its whole last ply.
+        let most = tune::qs_moves() + tune::qs_first() * i32::from(self.quiet_from == ply);
         while let Some((mv, order)) = picker.pick(position, &self.histories.capture, || None) {
             // Out of check, only captures and queen promotions are here, and
             // the order gives negative scores to the captures that lose
-            // material, and puts them last. Such a capture is unlikely to
-            // raise the score above standing pat, so the search stops there.
-            if !in_check && order < 0 {
+            // material, and puts them last. One that does not win enough is not
+            // searched, unless the table named it.
+            if !in_check && order < 0 && given <= 0 {
                 break;
+            }
+            if !in_check
+                && (order < 0 || given < 0 && Some(mv) != table_move)
+                && !see::reaches(position, mv, -given)
+            {
+                continue;
             }
             // The best captures come first, so after a few of them only those
             // are searched that take on the square where the last move went,
             // or that give check (the second clean-room report of M7 found
             // this in Stockfish and Quanticade).
             if !in_check
-                && tried >= tune::qs_moves()
+                && tried >= most
                 && last_to != Some(mv.to().index())
                 && !position.gives_check(mv)
             {
@@ -2007,16 +2083,16 @@ impl<'a> Search<'a> {
     /// The correction learnt for `position` at `ply`, in centipawns: the
     /// weighted sum of what the tables hold for its side to move and its pawn
     /// structure, each side's other pieces, both sides' knights and bishops,
-    /// and the last two moves (CPW, "Static Evaluation Correction History";
-    /// the M4 clean-room report found keys for the pieces other than pawns,
-    /// one per colour, and for the last moves in Weiss, Stockfish, Reckless
-    /// and Viridithas, and for the minor pieces in Weiss, Stockfish and
-    /// Viridithas). Each table learns from the error left after the
-    /// correction, so together they settle where it is right, whatever their
-    /// weights.
+    /// the squares of both kings (found in no other engine), and the last two
+    /// moves (CPW, "Static Evaluation Correction History"; the M4 clean-room
+    /// report found keys for the pieces other than pawns, one per colour, and
+    /// for the last moves in Weiss, Stockfish, Reckless and Viridithas, and for
+    /// the minor pieces in Weiss, Stockfish and Viridithas). Each table learns
+    /// from the error left after the correction, so together they settle where
+    /// it is right, whatever their weights.
     fn correction(&self, position: &Position, ply: usize) -> Score {
         let corrections = &self.histories.corrections;
-        let [pawns, white, black, minor] = corrections
+        let [pawns, white, black, minor, kings] = corrections
             .entries(position)
             .map(|entry| entry.load(Ordering::Relaxed));
         let moves = self.move_correction_index(ply).map_or(0, |index| {
@@ -2025,6 +2101,7 @@ impl<'a> Search<'a> {
         let sum = tune::correction_pawns() * pawns
             + tune::correction_pieces() * (white + black)
             + tune::correction_minor() * minor
+            + tune::correction_kings() * kings
             + tune::correction_moves() * moves;
         sum / (64 * CORRECTION_GRAIN)
     }
@@ -2120,7 +2197,8 @@ impl<'a> Search<'a> {
     /// moving average of the static evaluation's error, in which deeper
     /// searches weigh more.
     fn update_correction(&self, position: &Position, ply: usize, error: Score, depth: i32) {
-        let weight = (depth + 1).min(tune::correction_weight_max());
+        let weight = depth * tune::correction_per_depth() / 64 + 1;
+        let weight = weight.min(tune::correction_weight_max());
         let largest = tune::correction_error_limit();
         let step = error.clamp(-largest, largest) * weight;
         let limit = tune::correction_limit() * CORRECTION_GRAIN;
@@ -2221,6 +2299,11 @@ impl<'a> Search<'a> {
     /// that count at `ply`, of a move by its piece and destination.
     fn update_continuations(&mut self, (piece, to): (usize, usize), ply: usize, bonus: Score) {
         let bonus = bonus * tune::continuation_bonus() / 64;
+        let bonus = if bonus < 0 {
+            bonus * tune::continuation_malus() / 64
+        } else {
+            bonus
+        };
         for earlier in self.earlier_moves(ply) {
             let index = continuation_index(earlier, piece, to);
             update_history(&self.histories.continuation[index], bonus);
@@ -2487,14 +2570,16 @@ const LN_1024: [i32; 64] = [
 ];
 
 /// The reduction of the move at `index` (from 0) at `depth`, before
-/// adjustments, in 1/1024 ply: `lmr_base` + 1024 · ln(depth) · ln(index + 1)
-/// · 100 / `lmr_divisor`. It grows slowly with both, so that a late move at a
-/// deep node loses a few plies.
+/// adjustments, in 1/1024 ply: `lmr_base` + 1024 · ln(depth) · ln(index + 1) ·
+/// 100 / `lmr_divisor` + `lmr_by_depth` · ln(depth). It grows slowly with both,
+/// so that a late move at a deep node loses a few plies. (That the depth's
+/// logarithm counts by itself, too, is so in Pawnocchio and Cinder.)
 fn late_move_reduction(depth: i32, index: usize) -> i32 {
     let depth = LN_1024[depth.clamp(1, 63) as usize];
     let number = LN_1024[(index + 1).min(63)];
     // At most 4243 * 4243 * 100 < 2^31.
-    tune::lmr_base() + ((depth * number * 100 / tune::lmr_divisor()) >> 10)
+    let both = (depth * number * 100 / tune::lmr_divisor()) >> 10;
+    tune::lmr_base() + both + ((tune::lmr_by_depth() * depth) >> 10)
 }
 
 /// How much more a late move is reduced off the principal variation, in 1/1024
@@ -2515,13 +2600,15 @@ fn futility_margin(depth: i32) -> Score {
 }
 
 /// The least static exchange value a move must have at `depth` to escape SEE
-/// pruning: a quiet move may lose some centipawns per ply of depth, a
-/// capture or promotion some per ply squared.
+/// pruning: a quiet move may lose some centipawns per ply of depth, a capture
+/// or promotion some per ply squared. So near the horizon, where most nodes
+/// are, a capture at depth 2 has a number of its own.
 fn see_pruning_margin(depth: i32, quiet: bool) -> Score {
     if quiet {
         -tune::see_quiet_margin() * depth
     } else {
         -tune::see_capture_margin() * depth * depth
+            - tune::see_capture_two() * i32::from(depth == 2)
     }
 }
 
@@ -2558,6 +2645,28 @@ const CORRECTION_SIZE: usize = 16_384;
 const CORRECTION_GRAIN: Score = 256;
 const _: () = assert!(CORRECTION_SIZE.is_power_of_two());
 
+/// The network's evaluation `eval` of `position`, scaled and shifted by the
+/// number of pieces: each stack of the network's output layers serves four
+/// numbers of them, and games said that not all stacks speak on the same scale.
+fn calibrated(position: &Position, eval: Score) -> Score {
+    let (scale, shift) = match position.occupied().count().saturating_sub(2) / 4 {
+        0 => (256, tune::stack_shift0()),
+        4 => (tune::stack_scale4(), 0),
+        7 => (tune::stack_scale7(), 0),
+        _ => (256, 0),
+    };
+    eval * scale / 256 + shift
+}
+
+/// The points of both sides' pieces other than pawns and kings: three for a
+/// knight or a bishop, five for a rook and nine for a queen.
+fn officers(position: &Position) -> Score {
+    let count = |kind| position.by_kind(kind).count() as Score;
+    3 * (count(PieceKind::Knight) + count(PieceKind::Bishop))
+        + 5 * count(PieceKind::Rook)
+        + 9 * count(PieceKind::Queen)
+}
+
 /// The network's evaluation `eval` of `position` plus the `correction` learnt
 /// for it (see [`Search::correction`]), short of a mate. The sum fades as the
 /// fifty-move counter rises, to about half at the draw: a side that has made no
@@ -2565,6 +2674,8 @@ const _: () = assert!(CORRECTION_SIZE.is_power_of_two());
 /// clean-room reports found this in Stockfish, Weiss and Viridithas, and in
 /// PlentyChess, which also applies it after the stored evaluation is read).
 fn corrected(position: &Position, eval: Score, correction: Score) -> Score {
+    let eval = eval * (8192 + tune::eval_officers() * (officers(position) - 35)) / 8192;
+    let eval = calibrated(position, eval);
     let clock = Score::from(position.halfmove_clock().min(100));
     let scale = tune::fifty_scale();
     ((eval + correction) * (scale - clock) / scale).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
@@ -2623,14 +2734,20 @@ fn minor_index(position: &Position) -> usize {
 #[cfg(not(feature = "tune"))]
 const _: () = assert!((tune::se_min_depth() - 1) * tune::se_depth() >= 64);
 
-/// How much shallower the search after a null move is than a normal one:
-/// a few plies, more with the depth, and up to three more the further the
-/// evaluation lies above beta (CPW, "Null Move Pruning", on adaptive
-/// reductions; the M4 clean-room report found the last term in Stockfish,
-/// Reckless, Viridithas, Ethereal and Weiss).
-fn null_move_reduction(depth: i32, lead: Score) -> i32 {
+/// The slot of `position`'s side to move and kings in their correction table.
+fn kings_index(position: &Position) -> usize {
+    let [white, black] = Color::ALL.map(|side| position.king(side).index());
+    (position.side_to_move().index() * 64 + white) * 64 + black
+}
+
+/// How much shallower the search after a null move is than a normal one: a few
+/// plies, more with the depth, and up to three more the further the evaluation
+/// lies above beta (CPW, "Null Move Pruning", on adaptive reductions; the M4
+/// clean-room report found the last term in Stockfish, Reckless, Viridithas,
+/// Ethereal and Weiss). `further` is what the node adds, in 1/1024 ply.
+fn null_move_reduction(depth: i32, lead: Score, further: i32) -> i32 {
     let lead = (lead * 1024 / tune::null_move_lead()).min(3 * 1024);
-    (tune::null_move_base() + tune::null_move_per_depth() * depth + lead) >> 10
+    (tune::null_move_base() + tune::null_move_per_depth() * depth + lead + further) >> 10
 }
 
 /// Whether the side to move has a piece other than pawns and the king.
@@ -3539,9 +3656,11 @@ mod tests {
         // The reduction follows its formula, up to the rounding of the table,
         // where a depth or a move has no number of its own.
         for (depth, index) in [(6, 5), (10, 19), (63, 200)] {
-            let exact = f64::from(tune::lmr_base()) / 1024.0
-                + f64::from(depth).ln() * ((index + 1).min(63) as f64).ln() * 100.0
-                    / f64::from(tune::lmr_divisor());
+            let by_depth = f64::from(depth).ln();
+            let by_number = ((index + 1).min(63) as f64).ln();
+            let exact = (f64::from(tune::lmr_base()) + f64::from(tune::lmr_by_depth()) * by_depth)
+                / 1024.0
+                + by_depth * by_number * 100.0 / f64::from(tune::lmr_divisor());
             let reduction = f64::from(late_move_reduction(depth, index)) / 1024.0;
             assert!((reduction - exact).abs() < 0.01, "{depth} {index}");
         }
@@ -3777,9 +3896,10 @@ mod tests {
         let knights_out =
             Position::from_fen("r1bqkbnr/pppppppp/2n5/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2")
                 .unwrap();
-        let weights =
-            tune::correction_pawns() + 2 * tune::correction_pieces() + tune::correction_minor();
-        let shared = 50 * tune::correction_pawns() / weights;
+        // So do the kings, which have not moved.
+        let kept = tune::correction_pawns() + tune::correction_kings();
+        let weights = kept + 2 * tune::correction_pieces() + tune::correction_minor();
+        let shared = 50 * kept / weights;
         assert!((search.correction(&knights_out, 0) - shared).abs() <= 1);
         let black =
             Position::from_fen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 0 1").unwrap();
