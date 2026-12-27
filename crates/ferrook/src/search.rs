@@ -93,7 +93,7 @@ use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, P
 use ferrook_core::{cycles, threats};
 
 use crate::chances;
-use crate::eval::{Score, against_bare_king, is_insufficient_material};
+use crate::eval::{Score, is_insufficient_material, won_ending};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
 use crate::output::say;
 use crate::sample::Sample;
@@ -2374,7 +2374,7 @@ impl<'a> Search<'a> {
         if is_insufficient_material(position) {
             return DRAW;
         }
-        if let Some(score) = against_bare_king(position) {
+        if let Some(score) = won_ending(position) {
             return score;
         }
         if let Some(sample) = &mut self.sample {
@@ -3687,7 +3687,7 @@ mod tests {
             let histories = Histories::new();
             let limits = Limits {
                 depth: Some(12),
-                nodes: Some(50_000),
+                nodes: Some(100_000),
                 ..Limits::default()
             };
             let start = Instant::now();
@@ -3983,6 +3983,27 @@ mod tests {
             }
             let mated = position.in_check() && position.legal_moves().is_empty();
             assert!(mated || moves < 100, "{start}: {}", position.to_fen());
+        }
+    }
+
+    #[test]
+    fn a_queen_wins_against_one_piece() {
+        // Without a build that is optimised, a few moves have to do.
+        let moves = if cfg!(debug_assertions) { 6 } else { 100 };
+        for start in [
+            "8/3k4/8/3n4/8/8/8/KQ6 w - - 0 1",
+            "8/8/3k4/3r4/8/8/8/KQ6 w - - 0 1",
+        ] {
+            let mut position = Position::from_fen(start).unwrap();
+            let mut played = 0;
+            while position.by_color(Color::Black).count() > 1 && played < moves {
+                let best = search(&position.to_fen(), 11).best_move.unwrap();
+                position.play(best);
+                played += 1;
+            }
+            let queens = position.pieces(Color::White, PieceKind::Queen).count();
+            let won = queens == 1 && position.by_color(Color::Black).count() == 1;
+            assert!(won || moves < 100, "{start}: {}", position.to_fen());
         }
     }
 
