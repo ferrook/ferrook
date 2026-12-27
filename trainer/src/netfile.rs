@@ -26,7 +26,8 @@
 //! | 58 | what each stack's layers read: 1 for [`Stacks::dual`], plus 2 for [`Stacks::skip`]; 0 otherwise |
 //! | 59 | how many more sets of the buckets there are than one: see [`Layout::sets`] |
 //! | 60 | 1 in the form in which the engine's source holds the built-in network (`pack --small`, `crates/ferrook/src/packed.rs`), 0 in a network file |
-//! | 61–63 | reserved, 0 |
+//! | 61 | 1 if the threat and pawn-pair weights stand at twice QA, as `finish` writes those of networks with stacks; 0 if at QA |
+//! | 62–63 | reserved, 0 |
 
 /// The threat and pawn-pair inputs' columns, after the bucketed ones, in a
 /// network that has them (`train --threats`; header byte 41 is

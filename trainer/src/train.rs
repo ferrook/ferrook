@@ -81,6 +81,21 @@
 //! bullet's `examples/advanced` does with 0.005: more of them are zero then,
 //! and the engine skips the groups of four that are.
 //!
+//! `--rounded`, for networks with stacks, trains with the numbers that the
+//! engine calculates with, so that the network learns to do with them: the
+//! first layer's weights in steps of 1/255, those of the threat inputs in
+//! steps of 1/510, as `finish` writes them, the products in steps of 1/254,
+//! what the small layers pass on in steps of 1/127, and their weights in
+//! steps of 1/64. The gradient goes through each rounding as if it were not
+//! there ("straight through": Bengio, Léonard and Courville, "Estimating or
+//! propagating gradients through stochastic neurons for conditional
+//! computation", arXiv:1308.3432, 2013), by bullet's `faux_quantise`, so the
+//! exact weights go on moving. The trainers of Stockfish (nnue-pytorch),
+//! Caissa and Cinder do so for all or nearly all of a training, as the
+//! clean-room reports say. Here it is meant for the last part of a long one:
+//! the longer that is, the more finely the weights balance each other, and
+//! the more their rounding costs.
+//!
 //! `--threats`, with king buckets, adds the threat and pawn-pair inputs of
 //! `ferrook_core::threats`. They are an input of their own, with lists and
 //! weights beside the piece squares' (`threat_inputs.rs`), and feed the
@@ -218,7 +233,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
+                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
                      [--lr-step <n> | --lr-end <x> [--lr-geometric] [--lr-last <n>]] [--batch <n>] [--beta1 <x>] [--beta2 <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
@@ -248,6 +263,9 @@ struct Options {
     shared_stacks: bool,
     /// What the mean of the stacks' inputs weighs in the loss.
     sparsity: f32,
+    /// Whether the training computes with the numbers that the engine will
+    /// have (`--rounded`).
+    rounded: bool,
     /// Whether the network has the threat and pawn-pair inputs
     /// (`--threats`; needs king buckets).
     threats: bool,
@@ -306,6 +324,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         stacks: None,
         shared_stacks: false,
         sparsity: 0.0,
+        rounded: false,
         threats: false,
         threat_width: None,
         threat_clip: THREAT_CLIP,
@@ -341,6 +360,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if arg == "--shared-stacks" {
             options.shared_stacks = true;
+            continue;
+        }
+        if arg == "--rounded" {
+            options.rounded = true;
             continue;
         }
         if arg == "--threats" {
@@ -414,6 +437,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
         || options.sparsity > 0.0 && options.stacks.is_none()
     {
         return Err("--sparsity needs --stacks, and cannot be negative".into());
+    }
+    if options.rounded && options.stacks.is_none() {
+        return Err("--rounded needs --stacks".into());
     }
     if !(1..=127).contains(&options.threat_clip) {
         return Err(format!(
@@ -610,6 +636,22 @@ fn merge_shared(shared: &[f32], rows: usize, mut values: Vec<f32>) -> Vec<f32> {
 /// The names of the threat inputs' lists, the side to move's first.
 const THREAT_LISTS: [&str; 2] = ["stm_threats", "nstm_threats"];
 
+/// `weights` in the steps of 1/`scale` in which the engine has them, for the
+/// forward pass alone: the gradient moves them as they are (`--rounded`).
+fn as_stored(weights: ModelNode, scale: i16) -> ModelNode {
+    weights.faux_quantise(f32::from(scale), true)
+}
+
+/// What a small layer passes on, from 0 to 1, in the steps of 1/127 of the
+/// engine's bytes, if the training is `rounded`.
+fn passed_on(values: ModelNode, rounded: bool) -> ModelNode {
+    if rounded {
+        values.faux_quantise(127.0, true)
+    } else {
+        values
+    }
+}
+
 /// The first layer: each side's hidden units from its piece-square inputs,
 /// and the first of them from its threat inputs too, if there are any.
 #[derive(Clone, Copy)]
@@ -621,6 +663,8 @@ struct Hidden<'a> {
     units: usize,
     /// How many of them the threat inputs feed.
     low: usize,
+    /// Whether the numbers are those that the engine will have.
+    rounded: bool,
 }
 
 impl<'a> Hidden<'a> {
@@ -638,6 +682,10 @@ impl<'a> Hidden<'a> {
             let shared = builder.new_weights("l0f", Shape::new(units, 768), InitSettings::Zeroed);
             squares.weights = squares.weights + shared.repeat(options.layout.buckets);
         }
+        if options.rounded {
+            squares.weights = as_stored(squares.weights, QA);
+            squares.bias = as_stored(squares.bias, QA);
+        }
         let threats = options.threats.then(|| {
             // Started at the scale of the piece squares' weights.
             let init = InitSettings::Normal {
@@ -649,13 +697,18 @@ impl<'a> Hidden<'a> {
                 let shape = Shape::new(threat_inputs::INPUTS, 1);
                 builder.new_sparse_input(name, shape, threat_inputs::ROOM)
             });
-            (builder.new_weights("l0t", shape, init), lists)
+            let mut weights = builder.new_weights("l0t", shape, init);
+            if options.rounded {
+                weights = as_stored(weights, 2 * QA);
+            }
+            (weights, lists)
         });
         Hidden {
             squares,
             threats,
             units,
             low,
+            rounded: options.rounded,
         }
     }
 
@@ -704,7 +757,15 @@ impl<'a> Hidden<'a> {
     fn pairwise(self, side: usize, squares: ModelNode<'a>) -> ModelNode<'a> {
         let half = self.units / 2;
         let first = self.sums(side, squares, 0, half).crelu();
-        first * self.sums(side, squares, half, self.units).crelu()
+        let products = first * self.sums(side, squares, half, self.units).crelu();
+        if self.rounded {
+            // The engine multiplies units of up to 2 * QA with units of up to
+            // QA, takes the nearest multiple of 512, and reads the result, up
+            // to 254, as 1.
+            products.faux_quantise(f32::from(QA).powi(2) / 256.0, true)
+        } else {
+            products
+        }
     }
 }
 
@@ -1105,7 +1166,7 @@ where
         ($n:literal, $stacks:expr) => {{
             let stacks: Stacks = $stacks;
             let shared = options.shared_stacks;
-            let sparsity = options.sparsity;
+            let (sparsity, rounded) = (options.sparsity, options.rounded);
             let mut trainer = ValueTrainerBuilder::default()
                 .dual_perspective()
                 .optimiser(AdamW)
@@ -1122,8 +1183,8 @@ where
                         // which starts at zero (a linear sum, so merged into every
                         // stack when saved, it gives the same network).
                         let layer = |id: &str, inputs: usize, rows: usize| {
-                            let own = builder.new_affine(id, inputs, $n * rows);
-                            let part = shared.then(|| {
+                            let mut own = builder.new_affine(id, inputs, $n * rows);
+                            let mut part = shared.then(|| {
                                 let zeros = |name: String, inputs: usize| {
                                     let shape = Shape::new(rows, inputs);
                                     builder.new_weights(name, shape, InitSettings::Zeroed)
@@ -1133,6 +1194,14 @@ where
                                     zeros(format!("{id}fb"), 1),
                                 )
                             });
+                            if rounded {
+                                // As the engine has them: a matrix a stack.
+                                if let Some((weights, bias)) = part.take() {
+                                    own.weights = own.weights + weights.broadcast_across_rows($n);
+                                    own.bias = own.bias + bias.broadcast_across_rows($n);
+                                }
+                                own.weights = as_stored(own.weights, QW);
+                            }
                             move |read| {
                                 let sums = own.forward(read).select(output_buckets);
                                 match part {
@@ -1153,7 +1222,8 @@ where
                         } else {
                             sums.screlu()
                         };
-                        let deeper = second(read).screlu();
+                        let read = passed_on(read, rounded);
+                        let deeper = passed_on(second(read).screlu(), rounded);
                         let signal = output(if stacks.skip {
                             deeper.concat(read)
                         } else {

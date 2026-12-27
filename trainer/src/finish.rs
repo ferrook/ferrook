@@ -18,13 +18,14 @@
 //!
 //! 1. The mean of the checkpoints' weights, which is better than each alone
 //!    (stochastic weight averaging, Izmailov and others, UAI 2018).
-//! 2. With `--coarse`, coarser steps for the weights of rare threat inputs,
-//!    which make the file smaller once compressed. Rounding an input's
-//!    weights in steps of s adds an error of variance s²/12 to the sum of
-//!    every position that has it. Of all choices with the same error in
-//!    total, steps in proportion to 1/√p, where p is the share of the views
-//!    with that input, save the most bits: c/√p, taken down to one of
-//!    [`STEPS`]. Inputs that no position has become 0.
+//! 2. The rounding: the threat weights in steps of 1/510, half as large as
+//!    those that `train` writes. With `--coarse`, coarser steps for the
+//!    weights of rare threat inputs, which make the file smaller once
+//!    compressed. Rounding an input's weights in steps of s adds an error of
+//!    variance s²/12 to the sum of every position that has it. Of all choices
+//!    with the same error in total, steps in proportion to 1/√p, where p is
+//!    the share of the views with that input, save the most bits: c/√p, taken
+//!    down to one of [`STEPS`]. Inputs that no position has become 0.
 //! 3. The stacks rounded as a whole (`fit.rs`).
 //! 4. The hidden units in an order that lets the engine skip more
 //!    (`order.rs`); the evaluations stay the same.
@@ -48,7 +49,7 @@ use order::Activity;
 const USAGE: &str = "usage: finish --positions <data file> [--coarse <c>] [--per-stack <n>] \
                      [--scale <n> | --like <network>] <network> <checkpoint>... <out>";
 
-/// The steps that a threat input's weights may have.
+/// The steps that a threat input's weights may have, in 1/510.
 const STEPS: [i32; 16] = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48, 64];
 
 /// How many positions tell how the units are active together, and how large

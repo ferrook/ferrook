@@ -64,6 +64,9 @@ const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(simd
 pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
 const QB: i32 = 64;
+/// Header byte 61 of a network with stacks whose threat and pawn-pair weights
+/// stand at twice [`QA`].
+const THREATS_TWICE: u8 = 1;
 /// How many centipawns a unit of a network's output may stand for. The
 /// trainer fits `sigmoid(output)` to `sigmoid(score / 400)` and writes 400;
 /// a file may name another scale, which the search's margins then meet.
@@ -90,7 +93,8 @@ const THREATS_INT8: u8 = 2;
 /// The scale of a stack layer's weights, int8: 64 per 1.0 (bullet's
 /// multi-layer example).
 pub(crate) const QW: i32 = 64;
-/// The scale of a stack layer's inputs, bytes: 127 per 1.0.
+/// The scale of the bytes that a stack's layers pass on: 127 per 1.0 (the
+/// products that the first layer reads stand at 254).
 pub(crate) const QI: i32 = 127;
 /// The scale of a stack layer's sums and biases, int32: 8,128 per 1.0.
 pub(crate) const QS: i32 = QI * QW;
@@ -273,8 +277,9 @@ pub struct Network {
 /// halves are clipped to [0, 1] and multiplied pairwise into bytes (side to
 /// move first, [`HIDDEN`] bytes in all), then a layer of `first` neurons,
 /// one of `second`, and one output, with the squared clipped ReLU between
-/// them. Weights are int8 at [`QW`], inputs bytes at [`QI`], sums and
-/// biases int32 at [`QS`]: integers, so every build gives the same result.
+/// them. Weights are int8 at [`QW`], inputs bytes at [`QI`] (those of the
+/// first layer at twice as much, and its sums of products are halved), sums
+/// and biases int32 at [`QS`]: integers, so every build gives the same result.
 struct Stacks {
     first: usize,
     second: usize,
@@ -359,7 +364,16 @@ impl Stacks {
         };
         let (by_second, by_output) = Stacks::reads(self.first, self.second, self.dual, self.skip);
         let mut first = vec![0; by_second];
-        let sums = layer(&self.first_weights, &self.first_bias, input, self.first);
+        // As in `simd::first_layer`: half the products, to the nearest.
+        let sums: Vec<i32> = self.first_bias[bucket * self.first..][..self.first]
+            .iter()
+            .zip(
+                self.first_weights[bucket * self.first * HIDDEN..]
+                    .as_chunks::<HIDDEN>()
+                    .0,
+            )
+            .map(|(&bias, weights)| (2 * bias + 1 + dot(weights, input)) >> 1)
+            .collect();
         self.activate_first(&sums, &mut first);
         let sums = layer(&self.second_weights, &self.second_bias, &first, self.second);
         // The output reads the second layer, then what that one reads.
@@ -427,8 +441,9 @@ impl Network {
     /// first for a side whose opponent has no queen, then for one whose
     /// opponent has, and 2 if it comes three times, first for a side whose
     /// opponent has neither queen nor rook, then for one whose opponent has a
-    /// rook, but no queen, then for one whose opponent has a queen. Every
-    /// field must be one this engine runs.
+    /// rook, but no queen, then for one whose opponent has a queen; and 1 at
+    /// byte 61 if the threat and pawn-pair weights stand at twice QA, which a
+    /// network with stacks may have. Every field must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
@@ -529,8 +544,16 @@ impl Network {
                     .into(),
             );
         }
-        if bytes[60..HEADER].iter().any(|&byte| byte != 0) {
-            return Err("header bytes 60 to 63, which are unused, are not all zero".into());
+        // In memory, a network with stacks always has them so.
+        let twice = bytes[61] == THREATS_TWICE;
+        if bytes[61] > THREATS_TWICE || twice && !(threat_inputs && format == FORMAT_STACKS) {
+            return Err(format!(
+                "a scale flag of {} for the threat weights",
+                bytes[61]
+            ));
+        }
+        if bytes[60] != 0 || bytes[62..HEADER] != [0, 0] {
+            return Err("header bytes 60, 62 and 63, which are unused, are not all zero".into());
         }
         let outputs = usize::from(word(44));
         if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
@@ -608,13 +631,27 @@ impl Network {
             layer
         };
         let hidden_bias = layer();
-        let threat_rows = in_program.map(|(_, tail)| &tail[..threat_bytes]);
+        let double = threat_inputs && format == FORMAT_STACKS && !twice;
+        let most = i8::MAX / 2;
+        if double
+            && threat_block
+                .iter()
+                .any(|&byte| (byte as i8).unsigned_abs() > most as u8)
+        {
+            return Err(format!(
+                "a threat weight beyond {most} (train with --threat-clip {most})"
+            ));
+        }
+        let threat_rows = in_program
+            .filter(|_| !double)
+            .map(|(_, tail)| &tail[..threat_bytes]);
         let threat_weights = match threat_rows.and_then(rows_in::<Layer8>) {
             Some(rows) => Rows::InProgram(rows),
             None => {
+                let factor = if double { 2 } else { 1 };
                 let columns = threat_block.as_chunks::<THREAT_WIDTH>().0.iter();
                 let columns: Box<[Layer8]> = columns
-                    .map(|column| Layer8(column.map(|byte| byte as i8)))
+                    .map(|column| Layer8(column.map(|byte| factor * byte as i8)))
                     .collect();
                 Rows::Own(Pages::copy_of(&columns))
             }
@@ -703,28 +740,8 @@ impl Network {
                 .max()
                 .unwrap_or(0)
         };
-        // The bucketed columns are summed in 16 bits, and so are the threat
-        // and pair inputs (see `ThreatSums`): at most MAX_THREATS threats and
-        // MAX_PAIRS pairs are present for a side, so a unit's sum stays
-        // within MAX_THREATS times the largest threat weight plus MAX_PAIRS
-        // times the largest pair weight.
-        if self.has_threats() {
-            let largest8 = |columns: &[Layer8]| {
-                columns
-                    .iter()
-                    .flat_map(|column| column.0)
-                    .map(|w| i32::from(w).abs())
-                    .max()
-                    .unwrap_or(0)
-            };
-            let (threat_columns, pair_columns) = self.threat_weights.split_at(threats::THREATS);
-            let bound = MAX_THREATS * largest8(threat_columns) + MAX_PAIRS * largest8(pair_columns);
-            if bound > i32::from(i16::MAX) {
-                return Err(format!(
-                    "threat sums could reach {bound}, beyond 16 bits (train with --threat-clip 64)"
-                ));
-            }
-        }
+        // The bucketed columns are summed in 16 bits. (The threat and pair
+        // inputs, summed apart, need no check: see `ThreatSums`.)
         let weight = self.hidden_weights.iter().map(largest).max().unwrap_or(0);
         let bias = largest(&self.hidden_bias);
         if bias + MAX_PIECES * weight > i32::from(i16::MAX) {
@@ -741,9 +758,9 @@ impl Network {
         {
             return Err(format!("an output weight exceeds {MAX_OUTPUT_WEIGHT}"));
         }
-        // A stack layer's sum is a bias plus at most HIDDEN products of a
-        // byte and an int8 weight, under 2^23: biases within 2^24 keep it
-        // far from overflowing 32 bits.
+        // A stack layer's sum is a bias, in the first layer twice one, plus at
+        // most HIDDEN products of a byte and an int8 weight, under 2^25: biases
+        // within 2^24 keep it far from overflowing 32 bits.
         if let Some(stacks) = &self.stacks {
             let biases = stacks
                 .first_bias
@@ -1107,8 +1124,7 @@ impl Accumulator {
     /// The output of `bucket`'s stack among `stacks`, `network`'s own (see
     /// [`Stacks`]), in centipawns, for `side` to move, `sums` added to the
     /// first [`THREAT_WIDTH`] units of each side's layer in a network with
-    /// threat inputs. The products clip every unit to [0, [`QA`]], so a sum
-    /// may stop at the ends of 16 bits.
+    /// threat inputs (see [`simd::pairwise_shifted`]).
     fn evaluate_stacks(
         &self,
         network: &Network,
@@ -1135,18 +1151,35 @@ impl Accumulator {
     }
 }
 
-/// The most threat inputs present for a side: 30 pieces, kings excluded,
-/// each attacking at most 8 others (a queen or a knight 8, a rook or a bishop
-/// 4, a pawn 2; a slider only the first piece in each direction).
-const MAX_THREATS: i32 = 240;
-/// The most pawn-pair inputs present for a side: the pairs of 16 pawns.
-const MAX_PAIRS: i32 = 16 * 15 / 2;
+/// The most threat and pawn-pair inputs that a side sees in a position with
+/// `pawns` pawns that a game can reach. A queen or a knight attacks at most 8
+/// others, a rook or a bishop 4, a pawn 2 (a slider only the first piece in
+/// each direction): 40 for the queen, rooks, bishops and knights that each
+/// side starts with, and 8 for each of the other pawns, promoted to queens or
+/// knights. And every two pawns are a pair.
+const fn most_inputs(pawns: i32) -> i32 {
+    2 * 40 + 2 * pawns + 8 * (16 - pawns) + pawns * (pawns - 1) / 2
+}
+/// The most with any number of pawns: 232, with all 16.
+const MAX_INPUTS: i32 = {
+    let (mut most, mut pawns) = (0, 0);
+    while pawns <= 16 {
+        if most_inputs(pawns) > most {
+            most = most_inputs(pawns);
+        }
+        pawns += 1;
+    }
+    most
+};
+/// So the sums of int8 weights stay far enough within 16 bits for
+/// [`simd::pairwise_shifted`], too.
+const _: () = assert!(MAX_INPUTS * 128 <= i16::MAX as i32 - 2 * QA);
 
 /// The threat and pawn-pair part of both sides' hidden layers, in a network
 /// with those inputs (see [`ferrook_core::threats`]): the sums of their
-/// columns in 16 bits, exact under the loader's bound (see
-/// [`MAX_THREATS`]), added to the piece-square layers at evaluation
-/// ([`Accumulator::evaluate_with`]).
+/// columns in 16 bits, which hold them whatever the weights are (see
+/// [`MAX_INPUTS`]), added to the piece-square layers at evaluation
+/// ([`Accumulator::evaluate_with`]). With stacks they stand at twice [`QA`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreatSums {
     /// White's, then Black's.
@@ -1155,8 +1188,8 @@ pub struct ThreatSums {
     mirrors: [usize; 2],
 }
 
-/// Adds an int8 `column` to `sums`, wrapping, which the loader's bound
-/// keeps exact.
+/// Adds an int8 `column` to `sums`, wrapping, which changes nothing, as the
+/// sums fit (see [`MAX_INPUTS`]).
 fn add_column(sums: &mut [i16; THREAT_WIDTH], column: &Layer8) {
     for (sum, &weight) in sums.iter_mut().zip(&column.0) {
         *sum = sum.wrapping_add(i16::from(weight));
@@ -1181,16 +1214,10 @@ impl ThreatSums {
         let columns = &network.threat_weights;
         let sums = &mut self.sides[side.index()];
         *sums = [0; THREAT_WIDTH];
-        let (mut threats_seen, mut pairs_seen) = (0, 0);
-        board.threats(side, |input| {
-            threats_seen += 1;
-            add_column(sums, &columns[input]);
-        });
+        board.threats(side, |input| add_column(sums, &columns[input]));
         board.pairs(side, |input| {
-            pairs_seen += 1;
-            add_column(sums, &columns[threats::THREATS + input]);
+            add_column(sums, &columns[threats::THREATS + input])
         });
-        debug_assert!(threats_seen <= MAX_THREATS && pairs_seen <= MAX_PAIRS);
     }
 
     /// The sums after a move, from `parent`, those before it. `board`, the
@@ -1688,17 +1715,19 @@ mod tests {
             .has_threats()
             .then(|| ThreatSums::new(network, &threats::Board::from_position(position)));
         for perspective in [side, !side] {
+            // The first half at 510 per 1.0, where the threat sums stand.
             let mut values = accumulator.sides[perspective.index()].0.map(i64::from);
+            values[..half].iter_mut().for_each(|value| *value *= 2);
             if let Some(sums) = &sums {
                 for (value, &sum) in values.iter_mut().zip(&sums.sides[perspective.index()]) {
                     *value += i64::from(sum);
                 }
             }
             for i in 0..half {
-                let a = values[i].clamp(0, 255);
+                let a = values[i].clamp(0, 510);
                 let b = values[i + half].clamp(0, 255);
                 bytes.push((a * b + 256) / 512);
-                floats.push((a as f64 / 255.0) * (b as f64 / 255.0));
+                floats.push((a as f64 / 510.0) * (b as f64 / 255.0));
             }
         }
         let dense = |inputs: &[i64], weights: &[i8], bias: i32| -> i64 {
@@ -1753,7 +1782,9 @@ mod tests {
             let index = bucket * f + neuron;
             let weights = row(&stacks.first_weights, HIDDEN, index);
             let bias = stacks.first_bias[index];
-            first.push(dense(&bytes, &weights, bias));
+            // The products stand at 254 per 1.0, the sums at 127 * 64.
+            let products = dense(&bytes, &weights, 0);
+            first.push(i64::from(bias) + (products + 1).div_euclid(2));
             first_float.push(dense_float(&floats, &weights, bias));
         }
         let (first, first_float) = (read(&first), read_float(&first_float));
@@ -2094,12 +2125,17 @@ mod tests {
         ] {
             let mut base = synthetic_bytes(&KB4, 4, true, 8, seed);
             if with_threats {
+                // Every other network has them at twice QA, up to the largest.
+                let most = if seed % 2 == 0 { 63 } else { 127 };
                 base = with_threat_columns(&base, |column, row| {
                     let mut rng = SplitMix64::new(seed + (column * HIDDEN + row) as u64);
-                    (rng.below(183) as i64 - 91) as i8
+                    (rng.below(2 * most as u64 + 1) as i64 - most) as i8
                 });
             }
-            let bytes = with_flagged_stacks(&base, widths, flags, largest, seed);
+            let mut bytes = with_flagged_stacks(&base, widths, flags, largest, seed);
+            if with_threats && seed % 2 == 1 {
+                bytes[61] = THREATS_TWICE;
+            }
             let network = Network::from_bytes(&bytes, "stacks").unwrap();
             assert_eq!(network.has_threats(), with_threats);
             for position in &positions {
@@ -2446,13 +2482,49 @@ mod tests {
     }
 
     #[test]
-    fn threat_weights_that_could_pass_16_bits_are_refused() {
-        // 360 present inputs times 92 is 33,120: refused; 91 loads.
-        let base = synthetic_bytes(&KB4, 4, true, 8, 75);
-        let uniform = |weight: i8| with_threat_columns(&base, move |_, _| weight);
-        assert!(Network::from_bytes(&uniform(91), "91").is_ok());
-        assert!(Network::from_bytes(&uniform(92), "92").is_err());
-        assert!(Network::from_bytes(&uniform(-127), "-127").is_err());
+    fn no_position_has_more_threat_inputs_than_the_sums_can_take() {
+        assert_eq!(MAX_INPUTS, 232);
+        for position in random_positions(&[FENS, KING_FENS].concat(), 75, 3, 80) {
+            let board = threats::Board::from_position(&position);
+            for side in Color::ALL {
+                let mut present = 0;
+                board.threats(side, |_| present += 1);
+                board.pairs(side, |_| present += 1);
+                assert!(present <= MAX_INPUTS, "{}", position.to_fen());
+            }
+        }
+    }
+
+    #[test]
+    fn threat_weights_at_either_scale_mean_the_same() {
+        // A file with its threat weights at QA, and one with their doubles at
+        // twice QA.
+        let base = synthetic_bytes(&KB4, 4, true, 8, 76);
+        let file = |factor: i8, flag: u8, largest: i8| {
+            let threats = with_threat_columns(&base, |column, row| {
+                let mut rng = SplitMix64::new((column * HIDDEN + row) as u64);
+                factor * (rng.below(2 * largest as u64 + 1) as i64 - i64::from(largest)) as i8
+            });
+            let mut bytes = with_flagged_stacks(&threats, (16, 32), 3, 16, 76);
+            bytes[61] = flag;
+            Network::from_bytes(&bytes, "threats")
+        };
+        let (coarse, fine) = (file(1, 0, 63).unwrap(), file(2, THREATS_TWICE, 63).unwrap());
+        for position in random_positions(&[FENS, KING_FENS].concat(), 77, 2, 40) {
+            let [a, b] = [&coarse, &fine].map(|network| {
+                Accumulator::new(network, &position).evaluate_position(network, &position)
+            });
+            assert_eq!(a, b, "{}", position.to_fen());
+        }
+        // The double of 64 is no int8.
+        assert!(file(1, 0, 64).is_err());
+        assert!(file(1, THREATS_TWICE, 127).is_ok());
+        assert!(file(1, 2, 1).is_err(), "no such flag");
+        // One output layer after the hidden one reads the sums at QA.
+        let mut bytes = with_threat_columns(&base, |_, _| 1);
+        assert!(Network::from_bytes(&bytes, "format 1").is_ok());
+        bytes[61] = THREATS_TWICE;
+        assert!(Network::from_bytes(&bytes, "format 1").is_err());
     }
 
     #[test]
@@ -2460,11 +2532,10 @@ mod tests {
         // Random games in which kings cross the middle: the threat sums
         // updated along each game, the board played forward by each move,
         // equal sums taken afresh at every ply; with small weights, as
-        // trained, and with the largest the 16-bit bound allows (91: 360 * 91
-        // is 32,760).
+        // trained, and with the largest that there are.
         let mut rng = SplitMix64::new(74);
         let games = if cfg!(debug_assertions) { 1 } else { 6 };
-        for largest in [30, 91] {
+        for largest in [30, 127] {
             let network = threats_network_of(73, largest);
             let mut list = ThreatList::new();
             let (mut moves, mut fresh) = (0, 0);
@@ -2505,11 +2576,11 @@ mod tests {
         let plain = Network::from_bytes(&base, "plain").unwrap();
         // Zero threat weights: the evaluation of the network without them.
         let zero = Network::from_bytes(&with_threat_columns(&base, |_, _| 0), "zero").unwrap();
-        // Random ones up to the 16-bit bound's largest, 91.
+        // Random ones of every size.
         let random = Network::from_bytes(
             &with_threat_columns(&base, |column, row| {
                 let mut rng = SplitMix64::new((column * HIDDEN + row) as u64);
-                (rng.below(183) as i64 - 91) as i8
+                rng.below(256) as u8 as i8
             }),
             "random",
         )
@@ -2810,7 +2881,9 @@ mod tests {
         let copied = Network::read(BUILT_IN, "copied", None).unwrap();
         let lying = Network::read(BUILT_IN, "in the program", Some(BUILT_IN)).unwrap();
         assert!(matches!(lying.hidden_weights, Rows::InProgram(_)));
-        assert!(matches!(lying.threat_weights, Rows::InProgram(_)));
+        // Threat weights at QA are doubled, so they cannot be used there.
+        let lies = matches!(lying.threat_weights, Rows::InProgram(_));
+        assert_eq!(lies, BUILT_IN[61] == THREATS_TWICE);
         assert!(lying.hidden_weights[..] == copied.hidden_weights[..]);
         assert!(lying.threat_weights[..] == copied.threat_weights[..]);
         assert_eq!(lying.hidden_bias, copied.hidden_bias);

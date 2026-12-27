@@ -17,7 +17,13 @@ use crate::netfile::{
     HEADER, QA, QB, Stacks, THREAT_COLUMNS, THREATS_INT8, VERSION_STACKS, set_against,
 };
 
-/// What the stacks read counts this much a unit.
+/// Header byte 61 of a network whose threat weights stand at twice [`QA`].
+const THREATS_TWICE: u8 = 1;
+
+/// What the stacks' first layer reads, the products of the hidden layer,
+/// counts this much a unit.
+pub const PRODUCT: i32 = 254;
+/// What the later layers read counts this much a unit.
 pub const READ: i32 = 127;
 /// Their sums count this much a unit: the weights are stored [`QB`] a unit.
 pub const UNIT: i32 = READ * QB as i32;
@@ -134,6 +140,9 @@ impl Shape {
         let hidden = word(42);
         let width = if word(56) == 0 { hidden } else { word(56) };
         let fours = hidden.is_multiple_of(8) && width.is_multiple_of(4);
+        if 2 * width > hidden {
+            return Err("threat inputs that feed more than half of the hidden units".into());
+        }
         let sets = header[59] <= 2;
         if hidden == 0 || !fours || width > hidden || !(1..=32).contains(&word(44)) || !sets {
             return Err("a network of a shape that no engine has".into());
@@ -186,7 +195,8 @@ pub struct Network {
     pub shape: Shape,
     /// A row of hidden units for each of a bucket's 768 inputs.
     pub squares: Vec<i16>,
-    /// A row of the first [`Shape::width`] units for each threat input.
+    /// A row of the first [`Shape::width`] units for each threat input, in
+    /// steps of half those of the other inputs.
     pub threats: Vec<i8>,
     pub biases: Vec<i16>,
     /// The stacks' weights [`QB`] a unit, their biases [`UNIT`].
@@ -204,8 +214,9 @@ fn steps(value: f64, unit: i32, most: i32) -> Result<i32, String> {
 }
 
 impl Network {
-    /// Rounds `exact` as `train` does, under the header of a network of the
-    /// same training.
+    /// Rounds `exact` under the header of a network of the same training, as
+    /// `train` does, but for the threat weights, whose steps are half as large
+    /// as `train`'s.
     pub fn rounded(header: &[u8], exact: &Exact) -> Result<Network, String> {
         let shape = Shape::of(header)?;
         let unit = i32::from(QA);
@@ -218,7 +229,7 @@ impl Network {
             .map(|(&w, &s)| word(f64::from(w) + f64::from(s)));
         let biases = exact.table("l0b", shape.hidden)?.iter();
         let threats = exact.table("l0t", THREAT_COLUMNS * shape.width)?.iter();
-        let byte = |&w: &f32| steps(w.into(), unit, i8::MAX.into()).map(|w| w as i8);
+        let byte = |&w: &f32| steps(w.into(), 2 * unit, i8::MAX.into()).map(|w| w as i8);
         let round = |stack: Stack<f64>| {
             let mut rounded = Stack::default();
             for layer in 0..3 {
@@ -231,8 +242,10 @@ impl Network {
             }
             Ok::<_, String>(rounded)
         };
+        let mut header: [u8; HEADER] = header[..HEADER].try_into().expect("Shape::of looked");
+        header[61] = THREATS_TWICE;
         Ok(Network {
-            header: header[..HEADER].try_into().expect("Shape::of looked"),
+            header,
             squares: squares.collect::<Result<_, _>>()?,
             threats: threats.map(byte).collect::<Result<_, _>>()?,
             biases: biases.map(|&b| word(b.into())).collect::<Result<_, _>>()?,
@@ -245,7 +258,8 @@ impl Network {
         })
     }
 
-    /// Reads a network file.
+    /// Reads a network file. Threat weights at QA become their doubles, as in
+    /// the engine.
     pub fn from_bytes(bytes: &[u8]) -> Result<Network, String> {
         let shape = Shape::of(bytes)?;
         let (header, mut rest) = bytes.split_at(HEADER);
@@ -272,10 +286,16 @@ impl Network {
                 stack.biases[number] = biases.map(|&b| i32::from_le_bytes(b)).collect();
             }
         }
+        let mut header: [u8; HEADER] = header.try_into().expect("split there");
+        let factor = if header[61] == THREATS_TWICE { 1 } else { 2 };
+        header[61] = THREATS_TWICE;
+        let threats = threats.iter().map(|&w| (w as i8).checked_mul(factor));
         Ok(Network {
-            header: header.try_into().expect("split there"),
+            header,
             squares,
-            threats: threats.iter().map(|&w| w as i8).collect(),
+            threats: threats
+                .collect::<Option<_>>()
+                .ok_or("a threat weight too large to double")?,
             biases,
             stacks,
             shape,
@@ -309,8 +329,9 @@ impl Network {
         self.header[50..52].copy_from_slice(&scale.to_le_bytes());
     }
 
-    /// What feeds the stacks at `position`, [`READ`] a unit: for each side,
-    /// the one to move first, the products of its hidden units in pairs.
+    /// What feeds the stacks at `position`, [`PRODUCT`] a unit: for each side,
+    /// the one to move first, the products of its hidden units in pairs. The
+    /// units of the first half, which the threats feed, are doubled for it.
     pub fn stack_inputs(&self, position: &ChessBoard) -> Vec<u8> {
         let Shape { hidden, width, .. } = self.shape;
         let biases = self.biases.iter().map(|&b| i32::from(b));
@@ -322,6 +343,7 @@ impl Network {
                     .zip(row)
                     .for_each(|(s, &w)| *s += i32::from(w));
             }
+            sums[..hidden / 2].iter_mut().for_each(|sum| *sum *= 2);
         }
         list_threats(position, |side, input| {
             let row = &self.threats[input * width..][..width];
@@ -332,10 +354,11 @@ impl Network {
         });
         let mut products = Vec::with_capacity(hidden);
         for sums in &sums {
-            let clip = |value: i32| value.clamp(0, i32::from(QA));
+            let clip = |value: i32, most: i16| value.clamp(0, i32::from(most));
             let (low, high) = sums.split_at(hidden / 2);
             let pairs = low.iter().zip(high);
-            products.extend(pairs.map(|(&a, &b)| ((clip(a) * clip(b) + 256) >> 9) as u8));
+            let product = |(&a, &b)| ((clip(a, 2 * QA) * clip(b, QA) + 256) >> 9) as u8;
+            products.extend(pairs.map(product));
         }
         products
     }
@@ -453,7 +476,12 @@ impl Stack<i32> {
     /// Evaluates the stack on what [`Network::stack_inputs`] gives.
     pub fn read(&self, inputs: &[u8], stacks: Stacks) -> Reading {
         let inputs: Vec<i32> = inputs.iter().map(|&x| x.into()).collect();
-        let first = self.sums(0, &inputs);
+        // The products stand at twice what the later layers read, so these
+        // sums are taken at twice `UNIT` and halved, rounded to the nearest.
+        let mut first = self.sums(0, &inputs);
+        for (sum, bias) in first.iter_mut().zip(&self.biases[0]) {
+            *sum = (*sum + bias + 1) >> 1;
+        }
         let second: Vec<i32> = if stacks.dual {
             let values = first.iter().map(|&sum| (sum.clamp(0, UNIT) + 32) / 64);
             values
@@ -581,9 +609,27 @@ pub mod tests {
         let (own, shared) = (exact.0["l0w"][768 * 16 + 5], exact.0["l0f"][5]);
         let weight = (255.0 * (f64::from(own) + f64::from(shared))).round();
         assert_eq!(f64::from(network.squares[768 * 16 + 5]), weight);
+        // The threat weights stand at 510. In a file of `train`'s they stand
+        // at 255, and are doubled here.
+        let weight = (510.0 * f64::from(exact.0["l0t"][5])).round();
+        assert_eq!(f64::from(network.threats[5]), weight);
+        assert_eq!(bytes[61], THREATS_TWICE);
+        let mut plain = network.clone();
+        plain.threats.iter_mut().for_each(|weight| *weight /= 2);
+        let mut bytes = plain.to_bytes();
+        bytes[61] = 0;
+        let read = Network::from_bytes(&bytes).unwrap();
+        plain.threats.iter_mut().for_each(|weight| *weight *= 2);
+        assert_eq!(read, plain);
+        plain.threats[7] = 64;
+        let mut bytes = plain.to_bytes();
+        bytes[61] = 0;
+        assert!(Network::from_bytes(&bytes).is_err());
         // Networks without stacks or threat inputs are not for this tool.
         assert!(Shape::of(&Layout::KB4.header(512, 8, None, Some(128))).is_err());
         assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, None)).is_err());
+        assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, Some(256))).is_ok());
+        assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, Some(260))).is_err());
         assert!(Shape::of(&bytes[..HEADER - 1]).is_err());
     }
 
@@ -631,7 +677,7 @@ pub mod tests {
 
     #[test]
     fn the_order_of_the_units_changes_nothing() {
-        for (hidden, width) in [(16, 4), (16, 8), (16, 12), (16, 16)] {
+        for (hidden, width) in [(16, 4), (16, 8)] {
             let network = random_network(hidden, width, 5);
             let mut other = network.clone();
             // Pairs may change places only where the threats feed both alike.

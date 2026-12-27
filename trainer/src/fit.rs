@@ -6,7 +6,7 @@
 //! rather than each weight for itself.
 //!
 //! The engine stores these weights in steps of 1/64 and reads values in
-//! steps of 1/127, so every evaluation is a little off, and rounding each
+//! steps of 1/254 and 1/127, so every evaluation is a little off, and rounding each
 //! weight to the nearest step does not make that error least. To first
 //! order, a step more in one weight adds a known amount to the evaluation of
 //! each position. So the best steps for all weights of a stack together are
@@ -29,7 +29,7 @@ use std::sync::Mutex;
 use ferrook_core::rng::SplitMix64;
 
 use crate::netfile::{QB, Stacks};
-use crate::network::{READ, Stack, UNIT};
+use crate::network::{PRODUCT, Stack, UNIT};
 
 /// With fewer positions than this, a stack stays as it is: they say too
 /// little about thousands of weights.
@@ -82,7 +82,7 @@ struct Exactly {
 fn read_exactly(stack: &Stack<f64>, inputs: &[u8], stacks: Stacks) -> Exactly {
     let inputs: Vec<f64> = inputs
         .iter()
-        .map(|&x| f64::from(x) / f64::from(READ))
+        .map(|&x| f64::from(x) / f64::from(PRODUCT))
         .collect();
     let sums = |layer: usize, inputs: &[f64]| -> Vec<f64> {
         let rows = stack.weights[layer].chunks_exact(inputs.len());
@@ -327,9 +327,11 @@ fn normal_equations(
             let error = f64::from(reading.output) / f64::from(UNIT) - exact.output;
             let [first, second] = &exact.slopes;
             let slopes = first.iter().chain(second).chain([&1.0, &error]);
-            let first = task.inputs[at].iter().map(|&x| i32::from(x));
-            let reads = first.chain(reading.second).chain(reading.last);
-            let reads = reads.map(|x| x as f32 / UNIT as f32);
+            // What a step of 1/64 of a weight adds to its neuron's sum.
+            let step = (PRODUCT * i32::from(QB)) as f32;
+            let first = task.inputs[at].iter().map(|&x| f32::from(x) / step);
+            let later = reading.second.into_iter().chain(reading.last);
+            let reads = first.chain(later.map(|x| x as f32 / UNIT as f32));
             (
                 slopes.map(|s| (weight * s) as f32).collect::<Vec<_>>(),
                 reads.chain([1.0]).collect::<Vec<_>>(),
@@ -530,7 +532,7 @@ mod tests {
         let network = crate::network::Network::rounded(&header, &exact).unwrap();
         let trained = exact.stacks(&shape).unwrap().swap_remove(2);
         let mut rng = SplitMix64::new(8);
-        let mut input = || (rng.below(255) as u8).saturating_sub(127);
+        let mut input = || 2 * (rng.below(255) as u8).saturating_sub(127);
         let inputs = (0..positions).map(|_| (0..16).map(|_| input()).collect());
         (
             trained,

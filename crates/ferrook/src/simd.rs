@@ -19,9 +19,9 @@
 //! - NEON is part of every 64-bit Arm target; its layers use the dot product
 //!   of bytes where the build enables it or the CPU turns out to have it.
 //!
-//! Every version does the same integer arithmetic, with no rounding and no
-//! overflow (the bounds that [`crate::nnue`] checks when it loads a network
-//! see to that), so every version gives the same results: the tests compare
+//! Every version does the same integer arithmetic, rounding included, and
+//! nothing overflows (the bounds in [`crate::nnue`] see to that), so every
+//! version gives the same results: the tests compare
 //! each with the portable one, and the bench node count is the same on
 //! every build. The instructions are used as Intel's and Arm's intrinsics
 //! references describe them.
@@ -85,6 +85,8 @@ pub fn prefetch(address: *const u8) {
     all(target_arch = "aarch64", target_feature = "neon")
 ))]
 const UNROLL: usize = 4;
+/// The threat sums feed units of the first half only (see [`pairwise_shifted`]).
+const _: () = assert!(THREAT_WIDTH <= HIDDEN / 2);
 
 /// Ends a function with the best version of an operation that the build and
 /// the CPU have. An engine built for AVX-512 or AVX2 runs on such CPUs only,
@@ -228,8 +230,9 @@ fn fixed<const S: usize, const A: usize>(
 /// registers while the int8 columns are widened onto them one after another;
 /// it walks `subtract` and `add` once for every 128 sums.
 ///
-/// The arithmetic wraps at 16 bits, which changes nothing: the loader's
-/// bound keeps every threat sum within 16 bits.
+/// The arithmetic wraps at 16 bits, which changes nothing: no position that
+/// a game can reach has enough of these inputs to leave them (see
+/// [`crate::nnue`]).
 #[inline]
 pub fn accumulate(
     out: &mut [i16; THREAT_WIDTH],
@@ -291,15 +294,22 @@ fn dispatch<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]
 }
 
 /// The bytes a perspective's accumulator gives the stacks: its two halves
-/// clamped to [0, QA] and multiplied pairwise, `(a·b + 256) >> 9`, which is
-/// the product at 127 per 1.0 rounded to the nearest, at most 127.
+/// clamped to [0, QA] and multiplied pairwise, `(a·b + 128) >> 8`, which is
+/// the product at 254 per 1.0 rounded to the nearest, at most 254. (The first
+/// half's units are doubled for it, `(2a·b + 256) >> 9`, as the threat sums
+/// need it: see [`pairwise_shifted`].)
 #[inline]
 pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
     products::<false>(layer, &[0; THREAT_WIDTH], out);
 }
 
-/// [`pairwise`] with `shifts` added to the first [`THREAT_WIDTH`] units, the
-/// sums stopping at the ends of 16 bits.
+/// [`pairwise`] with `shifts` added to the first [`THREAT_WIDTH`] units, all of
+/// the first half: these stand at twice [`QA`], so the units are doubled first
+/// and clamped to [0, 2·QA]. The doubling and the addition stop at the ends of
+/// 16 bits, which changes nothing while a shift is at most 32,767 - 2·QA in
+/// size: a unit whose double passes 16 bits then lies beyond the same end of
+/// the clamp with any shift. (Threat sums stay below 29,700, see
+/// [`crate::nnue::ThreatSums`].)
 #[inline]
 pub fn pairwise_shifted(layer: &Layer, shifts: &[i16; THREAT_WIDTH], out: &mut [u8; HIDDEN / 2]) {
     products::<true>(layer, shifts, out);
@@ -345,10 +355,11 @@ const UNIT: i32 = QS / 127 * QS;
 const _: () = assert!(UNIT == 127 << 12);
 const _: () = assert!(((QS * QS + UNIT / 2) >> 12) * 16_514 < i32::MAX);
 
-/// A stack's first layer, of 16 neurons: for each, its bias plus the
-/// products of `input`'s bytes with its weights. See [`portable::dense`] for
-/// the order of `weights`. The vector versions skip the groups of four
-/// inputs that are all zero.
+/// A stack's first layer, of 16 neurons: for each, its bias plus half the
+/// products of `input`'s bytes with its weights ([`pairwise`]'s products
+/// stand at 254 per 1.0, the sums at 127 times the weights' scale), rounded
+/// to the nearest. See [`portable::dense`] for the order of `weights`. The
+/// vector versions skip the groups of four inputs that are all zero.
 #[inline]
 pub fn first_layer(
     input: &[u8; HIDDEN],
@@ -356,8 +367,8 @@ pub fn first_layer(
     bias: &[i32; 16],
 ) -> [i32; 16] {
     let mut sums = [0; 16];
-    first(input, weights, bias, &mut sums);
-    sums
+    first(input, weights, &bias.map(|bias| 2 * bias + 1), &mut sums);
+    sums.map(|sum| sum >> 1)
 }
 
 /// A stack's second layer, of 32 neurons on the 16 or 32 bytes that the
@@ -381,6 +392,34 @@ fn first(
     sums: &mut [i32; 16],
 ) {
     best!(sparse(input, weights, bias, sums))
+}
+
+/// [`first`] with some inputs above 127, as about one evaluation in seven has
+/// them: what lies above goes by itself. Without VNNI, the multiplications of
+/// bytes are exact only up to there: x86's add two products in 16 bits, and
+/// Arm's take signed bytes.
+#[cold]
+#[cfg_attr(
+    all(
+        target_arch = "x86_64",
+        any(target_feature = "avx512vnni", target_feature = "avxvnni")
+    ),
+    allow(dead_code)
+)]
+fn in_two_parts(
+    input: &[u8; HIDDEN],
+    weights: &[i8; 16 * HIDDEN],
+    bias: &[i32; 16],
+    sums: &mut [i32; 16],
+) {
+    first(&input.map(|x| x.min(127)), weights, bias, sums);
+    let so_far = *sums;
+    first(
+        &input.map(|x| x.saturating_sub(127)),
+        weights,
+        &so_far,
+        sums,
+    );
 }
 
 #[inline(always)]
@@ -447,15 +486,15 @@ pub mod portable {
         shifts: &[i16; THREAT_WIDTH],
         out: &mut [u8; HIDDEN / 2],
     ) {
-        let mut layer = *layer;
-        if SHIFTED {
-            for (value, &shift) in layer.0.iter_mut().zip(shifts) {
-                *value = value.saturating_add(shift);
-            }
-        }
         let (low, high) = layer.0.split_at(HIDDEN / 2);
-        for ((slot, &a), &b) in out.iter_mut().zip(low).zip(high) {
-            let a = i32::from(a.clamp(0, QA as i16));
+        for (i, ((slot, &a), &b)) in out.iter_mut().zip(low).zip(high).enumerate() {
+            let shift = if SHIFTED && i < THREAT_WIDTH {
+                shifts[i]
+            } else {
+                0
+            };
+            let a = a.saturating_mul(2).saturating_add(shift);
+            let a = i32::from(a.clamp(0, 2 * QA as i16));
             let b = i32::from(b.clamp(0, QA as i16));
             *slot = ((a * b + 256) >> 9) as u8;
         }
@@ -675,23 +714,29 @@ mod avx512 {
         unsafe {
             let zero = _mm512_setzero_si512();
             let top = _mm512_set1_epi16(QA as i16);
+            let twice = _mm512_set1_epi16(2 * QA as i16);
             // The pack takes 128-bit lanes from each source in turn: these
             // put its 64-bit halves of lanes back in order.
             let order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
-            let clamped = |at: usize| {
-                let mut value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
+            // The units of the first half, doubled, with their threat sums.
+            let first = |at: usize| {
+                let value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
+                let mut value = _mm512_adds_epi16(value, value);
                 if SHIFTED && at < THREAT_WIDTH {
                     let shift = _mm512_loadu_si512(shifts.as_ptr().add(at).cast());
                     value = _mm512_adds_epi16(value, shift);
                 }
+                _mm512_min_epi16(_mm512_max_epi16(value, zero), twice)
+            };
+            let second = |at: usize| {
+                let value = _mm512_loadu_si512(layer.0.as_ptr().add(HALF + at).cast());
                 _mm512_min_epi16(_mm512_max_epi16(value, zero), top)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
                 // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
-                // is (ab + 256) >> 9; 64a is at most 16,320.
-                let product = |at: usize| {
-                    _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(clamped(at)), clamped(HALF + at))
-                };
+                // is (ab + 256) >> 9; 64a is at most 32,640.
+                let product =
+                    |at: usize| _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(first(at)), second(at));
                 let bytes = _mm512_packus_epi16(product(i), product(i + WIDTH));
                 let bytes = _mm512_permutexvar_epi64(order, bytes);
                 _mm512_storeu_si512(out.as_mut_ptr().add(i).cast(), bytes);
@@ -767,13 +812,23 @@ mod avx512 {
         // at 64·g + 64·j, lie inside `weights`.
         unsafe {
             let zero = _mm512_setzero_si512();
+            #[cfg(not(target_feature = "avx512vnni"))]
+            let mut any = zero;
             // Each word of the mask is built in a register.
             for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
                 for (i, chunk) in quarter.as_chunks::<64>().0.iter().enumerate() {
                     let bits = _mm512_loadu_si512(chunk.as_ptr().cast());
+                    #[cfg(not(target_feature = "avx512vnni"))]
+                    {
+                        any = _mm512_or_si512(any, bits);
+                    }
                     let nonzero = _mm512_test_epi32_mask(bits, bits);
                     *mask |= u64::from(nonzero) << (16 * i);
                 }
+            }
+            #[cfg(not(target_feature = "avx512vnni"))]
+            if _mm512_movepi8_mask(any) != 0 {
+                return super::in_two_parts(input, weights, bias, sums);
             }
             #[cfg(not(target_feature = "avx512vnni"))]
             let ones = _mm512_set1_epi16(1);
@@ -977,20 +1032,26 @@ mod avx2 {
         unsafe {
             let zero = _mm256_setzero_si256();
             let top = _mm256_set1_epi16(QA as i16);
-            let clamped = |at: usize| {
-                let mut value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
+            let twice = _mm256_set1_epi16(2 * QA as i16);
+            // The units of the first half, doubled, with their threat sums.
+            let first = |at: usize| {
+                let value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
+                let mut value = _mm256_adds_epi16(value, value);
                 if SHIFTED && at < THREAT_WIDTH {
                     let shift = _mm256_loadu_si256(shifts.as_ptr().add(at).cast());
                     value = _mm256_adds_epi16(value, shift);
                 }
+                _mm256_min_epi16(_mm256_max_epi16(value, zero), twice)
+            };
+            let second = |at: usize| {
+                let value = _mm256_loadu_si256(layer.0.as_ptr().add(HALF + at).cast());
                 _mm256_min_epi16(_mm256_max_epi16(value, zero), top)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
                 // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
-                // is (ab + 256) >> 9; 64a is at most 16,320.
-                let product = |at: usize| {
-                    _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(clamped(at)), clamped(HALF + at))
-                };
+                // is (ab + 256) >> 9; 64a is at most 32,640.
+                let product =
+                    |at: usize| _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(first(at)), second(at));
                 // The pack takes 128-bit lanes from each source in turn: the
                 // permutation puts its 64-bit quarters back in order.
                 let bytes = _mm256_packus_epi16(product(i), product(i + WIDTH));
@@ -1070,14 +1131,24 @@ mod avx2 {
         // at 64·g + 32·j, lie inside `weights`.
         unsafe {
             let zero = _mm256_setzero_si256();
+            #[cfg(not(target_feature = "avxvnni"))]
+            let mut any = zero;
             // Each word of the mask is built in a register.
             for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
                 for (i, chunk) in quarter.as_chunks::<32>().0.iter().enumerate() {
                     let bits = _mm256_loadu_si256(chunk.as_ptr().cast());
+                    #[cfg(not(target_feature = "avxvnni"))]
+                    {
+                        any = _mm256_or_si256(any, bits);
+                    }
                     let empty = _mm256_castsi256_ps(_mm256_cmpeq_epi32(bits, zero));
                     let nonzero = !(_mm256_movemask_ps(empty) as u32) & 0xFF;
                     *mask |= u64::from(nonzero) << (8 * i);
                 }
+            }
+            #[cfg(not(target_feature = "avxvnni"))]
+            if _mm256_movemask_epi8(any) != 0 {
+                return super::in_two_parts(input, weights, bias, sums);
             }
             #[cfg(not(target_feature = "avxvnni"))]
             let ones = _mm256_set1_epi16(1);
@@ -1236,20 +1307,26 @@ mod sse41 {
         unsafe {
             let zero = _mm_setzero_si128();
             let top = _mm_set1_epi16(QA as i16);
-            let clamped = |at: usize| {
-                let mut value = _mm_loadu_si128(layer.0.as_ptr().add(at).cast());
+            let twice = _mm_set1_epi16(2 * QA as i16);
+            // The units of the first half, doubled, with their threat sums.
+            let first = |at: usize| {
+                let value = _mm_loadu_si128(layer.0.as_ptr().add(at).cast());
+                let mut value = _mm_adds_epi16(value, value);
                 if SHIFTED && at < THREAT_WIDTH {
                     let shift = _mm_loadu_si128(shifts.as_ptr().add(at).cast());
                     value = _mm_adds_epi16(value, shift);
                 }
+                _mm_min_epi16(_mm_max_epi16(value, zero), twice)
+            };
+            let second = |at: usize| {
+                let value = _mm_loadu_si128(layer.0.as_ptr().add(HALF + at).cast());
                 _mm_min_epi16(_mm_max_epi16(value, zero), top)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
                 // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
-                // is (ab + 256) >> 9; 64a is at most 16,320.
-                let product = |at: usize| {
-                    _mm_mulhrs_epi16(_mm_slli_epi16::<6>(clamped(at)), clamped(HALF + at))
-                };
+                // is (ab + 256) >> 9; 64a is at most 32,640.
+                let product =
+                    |at: usize| _mm_mulhrs_epi16(_mm_slli_epi16::<6>(first(at)), second(at));
                 let bytes = _mm_packus_epi16(product(i), product(i + WIDTH));
                 _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), bytes);
             }
@@ -1312,13 +1389,18 @@ mod sse41 {
         // `sums`.
         unsafe {
             let zero = _mm_setzero_si128();
+            let mut any = zero;
             for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
                 for (i, chunk) in quarter.as_chunks::<16>().0.iter().enumerate() {
                     let bits = _mm_loadu_si128(chunk.as_ptr().cast());
+                    any = _mm_or_si128(any, bits);
                     let empty = _mm_castsi128_ps(_mm_cmpeq_epi32(bits, zero));
                     let nonzero = !(_mm_movemask_ps(empty) as u32) & 0xF;
                     *mask |= u64::from(nonzero) << (4 * i);
                 }
+            }
+            if _mm_movemask_epi8(any) != 0 {
+                return super::in_two_parts(input, weights, bias, sums);
             }
             let mut sets = [[zero; 4]; 2];
             for (word, &mask) in masks.iter().enumerate() {
@@ -1473,22 +1555,26 @@ mod neon {
         unsafe {
             let zero = vdupq_n_s16(0);
             let top = vdupq_n_s16(QA as i16);
-            let clamped = |at: usize| {
-                let mut value = vld1q_s16(layer.0.as_ptr().add(at));
+            let twice = vdupq_n_s16(2 * QA as i16);
+            // The units of the first half, doubled, with their threat sums.
+            let first = |at: usize| {
+                let value = vld1q_s16(layer.0.as_ptr().add(at));
+                let mut value = vqaddq_s16(value, value);
                 if SHIFTED && at < THREAT_WIDTH {
                     value = vqaddq_s16(value, vld1q_s16(shifts.as_ptr().add(at)));
                 }
-                vreinterpretq_u16_s16(vminq_s16(vmaxq_s16(value, zero), top))
+                vminq_s16(vmaxq_s16(value, zero), twice)
+            };
+            let second = |at: usize| {
+                let value = vld1q_s16(layer.0.as_ptr().add(HALF + at));
+                vminq_s16(vmaxq_s16(value, zero), top)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
-                // a·b is below 2^16; the rounding shift adds 256 before
-                // shifting by 9, and the result, at most 127, fits a byte.
-                let product = |at: usize| {
-                    vmovn_u16(vrshrq_n_u16::<9>(vmulq_u16(
-                        clamped(at),
-                        clamped(HALF + at),
-                    )))
-                };
+                // The rounding high half of 128a times b, (128ab + 2^15) >> 16,
+                // is (ab + 256) >> 9; the instruction doubles 64a, at most
+                // 32,640, by itself. The result, at most 254, fits a byte.
+                let product =
+                    |at: usize| vqmovun_s16(vqrdmulhq_s16(vshlq_n_s16::<6>(first(at)), second(at)));
                 vst1q_u8(
                     out.as_mut_ptr().add(i),
                     vcombine_u8(product(i), product(i + WIDTH)),
@@ -1629,13 +1715,18 @@ mod neon {
         unsafe {
             let zero = vdupq_n_s32(0);
             let bit = vld1q_u32([1, 2, 4, 8].as_ptr());
+            let mut any = vdupq_n_u32(0);
             // Each word of the mask is built in a register.
             for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
                 for (i, chunk) in quarter.as_chunks::<16>().0.iter().enumerate() {
                     let bits = vreinterpretq_u32_u8(vld1q_u8(chunk.as_ptr()));
+                    any = vorrq_u32(any, bits);
                     let nonzero = vaddvq_u32(vandq_u32(vtstq_u32(bits, bits), bit));
                     *mask |= u64::from(nonzero) << (4 * i);
                 }
+            }
+            if vmaxvq_u8(vreinterpretq_u8_u32(any)) > 127 {
+                return super::in_two_parts(input, weights, bias, sums);
             }
             let mut sets = [[zero; 4]; 2];
             for (word, &mask) in masks.iter().enumerate() {
@@ -1909,19 +2000,30 @@ mod tests {
             let mut out = [0u8; HIDDEN / 2];
             pairwise(&layer_, &mut out);
             for (b, &byte) in out.iter().enumerate().take(QA as usize + 1) {
-                let exact = f64::from(a) * b as f64 / 512.0;
+                let exact = f64::from(a) * b as f64 / 256.0;
                 assert_eq!(f64::from(byte), exact.round(), "{a} times {b}");
             }
         }
     }
 
-    /// A byte the stacks take: at most 127, and often 0.
-    fn stack_input(rng: &mut SplitMix64) -> u8 {
+    /// A byte that a stack's layer takes: at most `most`, and often 0.
+    fn stack_input(rng: &mut SplitMix64, most: u8) -> u8 {
         if rng.below(3) == 0 {
             0
         } else {
-            rng.below(128) as u8
+            rng.below(u64::from(most) + 1) as u8
         }
+    }
+
+    /// What [`first_layer`] should give.
+    fn first_by_definition(
+        input: &[u8; HIDDEN],
+        weights: &[i8; 16 * HIDDEN],
+        bias: &[i32; 16],
+    ) -> [i32; 16] {
+        let mut products = [0; 16];
+        portable::dense(input, weights, &[0; 16], &mut products);
+        core::array::from_fn(|i| bias[i] + (f64::from(products[i]) / 2.0 + 0.5).floor() as i32)
     }
 
     fn second_layer_is_portable<const READ: usize>(
@@ -1946,17 +2048,18 @@ mod tests {
         let weight = |rng: &mut SplitMix64| rng.below(256) as u8 as i8;
         let bias = |rng: &mut SplitMix64| rng.below(8_001) as i32 - 3_000;
         for round in 0..600 {
-            let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng));
+            // The first layer's inputs go up to 254, those of the second to 127.
+            let most = if round % 2 == 0 { 254 } else { 127 };
+            let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng, most));
             let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| weight(&mut rng)).collect();
             let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
             let biases: [i32; 16] = core::array::from_fn(|_| bias(&mut rng));
-            let mut expected = [0; 16];
-            portable::dense(&input, weights, &biases, &mut expected);
             assert_eq!(
                 first_layer(&input, weights, &biases),
-                expected,
+                first_by_definition(&input, weights, &biases),
                 "first, round {round}"
             );
+            let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng, 127));
 
             // The first layer gives the second 16 values, or 32 in a network
             // whose second layer reads each neuron twice.
@@ -1965,13 +2068,18 @@ mod tests {
             second_layer_is_portable::<16>(&input, &weights, &biases);
             second_layer_is_portable::<32>(&input, &weights, &biases);
         }
-        // The extremes: every input 127, every weight -128 or 127.
-        let input = [127u8; HIDDEN];
-        for weight in [i8::MIN, i8::MAX] {
+        // The extremes: every input 127 or 254, every weight -128 or 127.
+        for (input, weight) in [
+            (127, i8::MIN),
+            (127, i8::MAX),
+            (254, i8::MIN),
+            (254, i8::MAX),
+        ] {
             let weights = vec![weight; 16 * HIDDEN];
             let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
-            let sum = 127 * i32::from(weight) * HIDDEN as i32;
-            assert_eq!(first_layer(&input, weights, &[5; 16]), [sum + 5; 16]);
+            let sum = i32::from(input) * i32::from(weight) * HIDDEN as i32 / 2;
+            let sums = first_layer(&[input; HIDDEN], weights, &[5; 16]);
+            assert_eq!(sums, [sum + 5; 16], "inputs {input}, weights {weight}");
         }
     }
 
@@ -1987,19 +2095,18 @@ mod tests {
         for round in 0..400 {
             let zero_in_8 = round % 9;
             let mut input = [0u8; HIDDEN];
+            let most = if round % 2 == 0 { 254 } else { 127 };
             for group in input.as_chunks_mut::<4>().0 {
                 if rng.below(8) >= zero_in_8 {
-                    *group = core::array::from_fn(|_| stack_input(&mut rng));
+                    *group = core::array::from_fn(|_| stack_input(&mut rng, most));
                 }
             }
             let weights: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
             let weights: &[i8; 16 * HIDDEN] = weights.as_slice().try_into().unwrap();
             let bias: [i32; 16] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
-            let mut expected = [0; 16];
-            portable::dense(&input, weights, &bias, &mut expected);
             assert_eq!(
                 first_layer(&input, weights, &bias),
-                expected,
+                first_by_definition(&input, weights, &bias),
                 "round {round}"
             );
         }
@@ -2023,13 +2130,13 @@ mod tests {
         // cache.
         let mut rng = SplitMix64::new(5);
         let layer_ = layer(&mut rng, near_activation);
-        let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng));
+        let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng, 127));
         let first: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
         let first: &[i8; 16 * HIDDEN] = first.as_slice().try_into().unwrap();
         let second: [i8; 32 * 32] = core::array::from_fn(|_| (rng.below(81) as i8) - 40);
         let bias16 = [100i32; 16];
         let bias32 = [100i32; 32];
-        let small: [u8; 32] = core::array::from_fn(|_| stack_input(&mut rng));
+        let small: [u8; 32] = core::array::from_fn(|_| stack_input(&mut rng, 127));
         let rounds = 2_000_000u32;
         let time = |name: &str, f: &mut dyn FnMut() -> u32| {
             let start = std::time::Instant::now();
