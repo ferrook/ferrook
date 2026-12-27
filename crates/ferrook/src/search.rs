@@ -85,7 +85,7 @@
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI16, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
@@ -315,15 +315,15 @@ pub struct Histories {
 /// 1/256 centipawn: see [`Search::correction`].
 struct Corrections {
     /// Per side to move and pawn structure: see [`pawn_index`].
-    pawns: Box<[AtomicI32]>,
+    pawns: Box<[AtomicI16]>,
     /// Per owner, side to move and arrangement of that owner's pieces other
     /// than pawns: see [`nonpawn_index`].
-    pieces: Box<[AtomicI32]>,
+    pieces: Box<[AtomicI16]>,
     /// Per side to move and arrangement of both sides' knights, bishops and
     /// kings: see [`minor_index`].
-    minor: Box<[AtomicI32]>,
+    minor: Box<[AtomicI16]>,
     /// Per side to move and squares of both kings.
-    kings: Box<[AtomicI32]>,
+    kings: Box<[AtomicI16]>,
     /// Per last two moves, each by its piece and destination: see
     /// [`Search::move_correction_index`].
     moves: Box<[AtomicI16]>,
@@ -342,7 +342,7 @@ impl Corrections {
 
     #[cfg(test)]
     fn are_zero(&self) -> bool {
-        let whole = |table: &[AtomicI32]| table.iter().all(|e| e.load(Ordering::Relaxed) == 0);
+        let whole = |table: &[AtomicI16]| table.iter().all(|e| e.load(Ordering::Relaxed) == 0);
         whole(&self.pawns)
             && whole(&self.pieces)
             && whole(&self.minor)
@@ -352,7 +352,7 @@ impl Corrections {
 
     /// The entries for `position` itself: its pawn structure's, White's and
     /// Black's pieces', the minor pieces' and the kings'.
-    fn entries(&self, position: &Position) -> [&AtomicI32; 5] {
+    fn entries(&self, position: &Position) -> [&AtomicI16; 5] {
         let side = position.side_to_move().index() * CORRECTION_SIZE;
         let pieces = |owner: Color| {
             let table = 2 * owner.index() * CORRECTION_SIZE + side;
@@ -2150,7 +2150,7 @@ impl<'a> Search<'a> {
         let corrections = &self.histories.corrections;
         let [pawns, white, black, minor, kings] = corrections
             .entries(position)
-            .map(|entry| entry.load(Ordering::Relaxed));
+            .map(|entry| Score::from(entry.load(Ordering::Relaxed)));
         let moves = self.move_correction_index(ply).map_or(0, |index| {
             Score::from(corrections.moves[index].load(Ordering::Relaxed))
         });
@@ -2262,8 +2262,8 @@ impl<'a> Search<'a> {
             * CORRECTION_GRAIN;
         let corrections = &self.histories.corrections;
         for entry in corrections.entries(position) {
-            let moved = entry.load(Ordering::Relaxed) + step;
-            entry.store(moved.clamp(-limit, limit), Ordering::Relaxed);
+            let moved = Score::from(entry.load(Ordering::Relaxed)) + step;
+            entry.store(moved.clamp(-limit, limit) as i16, Ordering::Relaxed);
         }
         if let Some(index) = self.move_correction_index(ply) {
             let entry = &corrections.moves[index];
@@ -2742,7 +2742,9 @@ const TABLE_CUTOFF_MAX_CLOCK: u16 = 90;
 /// The number of arrangements (of the pawns, or of a side's other pieces)
 /// per side to move that each correction table tells apart.
 const CORRECTION_SIZE: usize = 16_384;
-/// Corrections are kept in 1/256 of a centipawn.
+/// Corrections are kept in 1/256 of a centipawn, in 16 bits: so the largest
+/// one, [`tune::correction_limit`] or [`tune::correction_limit_deep`], must be
+/// less than 128 centipawns.
 const CORRECTION_GRAIN: Score = 256;
 const _: () = assert!(CORRECTION_SIZE.is_power_of_two());
 

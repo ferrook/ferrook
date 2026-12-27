@@ -366,9 +366,9 @@ tunables! {
     /// from the arrangement of the pieces.
     correction_error_limit = "CorrectionErrorLimit": 360 in 32..=1024;
     /// The largest correction that each of its tables holds, in centipawns.
-    correction_limit = "CorrectionLimit": 56 in 16..=1024;
+    correction_limit = "CorrectionLimit": 56 in 16..=127;
     /// The same at deep iterations.
-    correction_limit_deep = "CorrectionLimitDeep": 77 in 16..=1024;
+    correction_limit_deep = "CorrectionLimitDeep": 77 in 16..=127;
     /// The weight of each table of the correction history, in 1/64: pawns.
     correction_pawns = "CorrectionPawns": 40 in 0..=128;
     /// See `correction_pawns`: each side's pieces.
