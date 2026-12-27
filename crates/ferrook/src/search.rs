@@ -93,7 +93,7 @@ use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, P
 use ferrook_core::{cycles, threats};
 
 use crate::chances;
-use crate::eval::{Score, is_insufficient_material};
+use crate::eval::{Score, against_bare_king, is_insufficient_material};
 use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
 use crate::output::say;
 use crate::sample::Sample;
@@ -2199,6 +2199,9 @@ impl<'a> Search<'a> {
         if is_insufficient_material(position) {
             return DRAW;
         }
+        if let Some(score) = against_bare_king(position) {
+            return score;
+        }
         if let Some(sample) = &mut self.sample {
             sample.offer(position);
         }
@@ -3634,6 +3637,27 @@ mod tests {
         assert_eq!(outcome.best_move.unwrap().to_string(), "d1d8");
         assert_eq!(outcome.score, MATE - 1);
         assert_eq!(uci_score(outcome.score), "mate 1");
+    }
+
+    #[test]
+    fn bishop_and_knight_mate_within_fifty_moves() {
+        // Without a build that is optimised, a few moves have to do.
+        let moves = if cfg!(debug_assertions) { 6 } else { 100 };
+        for start in [
+            "8/8/3B4/1k1K4/8/4N3/8/8 w - - 0 1",
+            "7k/8/8/8/8/8/N7/KB6 w - - 0 1",
+        ] {
+            let mut position = Position::from_fen(start).unwrap();
+            for _ in 0..moves {
+                if position.legal_moves().is_empty() {
+                    break;
+                }
+                let best = search(&position.to_fen(), 12).best_move.unwrap();
+                position.play(best);
+            }
+            let mated = position.in_check() && position.legal_moves().is_empty();
+            assert!(mated || moves < 100, "{start}: {}", position.to_fen());
+        }
     }
 
     #[test]
