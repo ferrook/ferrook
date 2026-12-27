@@ -137,12 +137,12 @@ impl Shape {
         if word(4) != usize::from(VERSION_STACKS) || header[41] != THREATS_INT8 {
             return Err("a network without stacks or without threat inputs".into());
         }
+        if header[62] != 0 {
+            return Err("an engine's own copy of its network, ordered for its CPU".into());
+        }
         let hidden = word(42);
         let width = if word(56) == 0 { hidden } else { word(56) };
         let fours = hidden.is_multiple_of(8) && width.is_multiple_of(4);
-        if 2 * width > hidden {
-            return Err("threat inputs that feed more than half of the hidden units".into());
-        }
         let sets = header[59] <= 2;
         if hidden == 0 || !fours || width > hidden || !(1..=32).contains(&word(44)) || !sets {
             return Err("a network of a shape that no engine has".into());
@@ -331,7 +331,7 @@ impl Network {
 
     /// What feeds the stacks at `position`, [`PRODUCT`] a unit: for each side,
     /// the one to move first, the products of its hidden units in pairs. The
-    /// units of the first half, which the threats feed, are doubled for it.
+    /// units are doubled for it, as the threat weights stand at twice [`QA`].
     pub fn stack_inputs(&self, position: &ChessBoard) -> Vec<u8> {
         let Shape { hidden, width, .. } = self.shape;
         let biases = self.biases.iter().map(|&b| i32::from(b));
@@ -343,7 +343,7 @@ impl Network {
                     .zip(row)
                     .for_each(|(s, &w)| *s += i32::from(w));
             }
-            sums[..hidden / 2].iter_mut().for_each(|sum| *sum *= 2);
+            sums.iter_mut().for_each(|sum| *sum *= 2);
         }
         list_threats(position, |side, input| {
             let row = &self.threats[input * width..][..width];
@@ -354,10 +354,10 @@ impl Network {
         });
         let mut products = Vec::with_capacity(hidden);
         for sums in &sums {
-            let clip = |value: i32, most: i16| value.clamp(0, i32::from(most));
+            let clip = |value: i32| value.clamp(0, 2 * i32::from(QA));
             let (low, high) = sums.split_at(hidden / 2);
             let pairs = low.iter().zip(high);
-            let product = |(&a, &b)| ((clip(a, 2 * QA) * clip(b, QA) + 256) >> 9) as u8;
+            let product = |(&a, &b)| ((clip(a) * clip(b) + 512) >> 10) as u8;
             products.extend(pairs.map(product));
         }
         products
@@ -629,25 +629,30 @@ pub mod tests {
         assert!(Shape::of(&Layout::KB4.header(512, 8, None, Some(128))).is_err());
         assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, None)).is_err());
         assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, Some(256))).is_ok());
-        assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, Some(260))).is_err());
+        assert!(Shape::of(&Layout::KB4.header(512, 8, stacks, Some(512))).is_ok());
         assert!(Shape::of(&bytes[..HEADER - 1]).is_err());
+        bytes[62] = 2;
+        assert!(Shape::of(&bytes).is_err());
     }
 
     #[test]
     fn both_sides_see_a_position_alike() {
         // With the colours changed over and the board turned, each side
-        // stands where the other stood.
-        let network = random_network(16, 8, 4);
+        // stands where the other stood. So for threats that feed the first
+        // units, and all.
+        let networks = [random_network(16, 8, 4), random_network(16, 16, 4)];
         let [white, black] = [
             "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1 | 0 | 0.5",
             "r3k2r/pppbbppp/2n2q1P/1P2p3/3pn3/BN2PNP1/P1PPQPB1/R3K2R b KQkq - 0 1 | 0 | 0.5",
         ]
         .map(|line| line.parse::<ChessBoard>().unwrap());
-        let inputs = network.stack_inputs(&white);
-        assert!(inputs.iter().any(|&x| x > 0));
-        assert_eq!(inputs, network.stack_inputs(&black));
-        assert_eq!(network.evaluate(&white), network.evaluate(&black));
-        assert_eq!(network.shape.stack_of(&white), 7);
+        for network in networks {
+            let inputs = network.stack_inputs(&white);
+            assert!(inputs.iter().any(|&x| x > 0));
+            assert_eq!(inputs, network.stack_inputs(&black));
+            assert_eq!(network.evaluate(&white), network.evaluate(&black));
+            assert_eq!(network.shape.stack_of(&white), 7);
+        }
     }
 
     #[test]

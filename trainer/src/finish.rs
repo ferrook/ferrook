@@ -226,8 +226,9 @@ fn order_units(network: &mut Network, positions: &[ChessBoard]) {
             .chunks_exact(half)
             .for_each(|side| activity.add(side));
     }
-    // The threats feed only the first units, so both units of a pair must
-    // stay on their side of the border.
+    // Threats that feed only the first units set a border among the pairs,
+    // and both units of a pair must stay on their side of it. (There is none
+    // if they feed half of the units, or all.)
     let order = activity.order(network.shape.width % half);
     let now: Vec<usize> = (0..half).collect();
     println!(

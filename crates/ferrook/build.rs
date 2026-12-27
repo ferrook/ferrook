@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Writes the built-in network to `$OUT_DIR/default.nnue`, which `src/nnue.rs`
-//! includes: unpacked if it is packed (see `src/packed.rs`), as it is if it is
-//! a plain network file.
+//! includes: unpacked if it is packed (see `src/packed.rs`), and with its
+//! threat inputs' weights in the order that suits the CPUs the engine is built
+//! for (see `src/order.rs`). `$OUT_DIR/default.hash` is the hash that logs know
+//! it by: working that out would hold up every start of the engine.
 //!
 //! The repository holds the network as `networks/default.bin`. The crate on
 //! crates.io, which limits a crate's size, may come without it. Then the
@@ -18,6 +20,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
+#[path = "src/order.rs"]
+mod order;
 #[allow(dead_code)] // Packing is the trainer's part.
 #[path = "src/packed.rs"]
 mod packed;
@@ -28,7 +32,8 @@ const NETWORK: &str = "networks/default.bin";
 const HASH: &str = "networks/default.sha256";
 
 fn main() {
-    for file in ["build.rs", "src/packed.rs", "src/sha256.rs", HASH] {
+    let sources = ["build.rs", "src/order.rs", "src/packed.rs", "src/sha256.rs"];
+    for file in sources.into_iter().chain([HASH]) {
         println!("cargo::rerun-if-changed={file}");
     }
     println!("cargo::rerun-if-env-changed=FERROOK_NETWORK");
@@ -46,7 +51,31 @@ fn main() {
     if packed::is_packed(&network) {
         network = packed::unpack(&network).expect("the built-in network is whole");
     }
+    let hash = fnv1a(network.get(64..).unwrap_or_default());
+    fs::write(out_dir.join("default.hash"), hash.to_string()).expect("write the hash");
+    order::reorder(&mut network, lanes());
     fs::write(out_dir.join("default.nnue"), network).expect("write the network");
+}
+
+/// The 64-bit FNV-1a hash of `bytes` (Fowler, Noll and Vo).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// How many 16-byte lanes the registers have in which the engine adds up threat
+/// columns: `simd::lanes`, as far as the build decides it.
+fn lanes() -> usize {
+    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let has = |name: &str| features.split(',').any(|feature| feature == name);
+    if has("avx512bw") {
+        4
+    } else if has("avx2") {
+        2
+    } else {
+        1
+    }
 }
 
 /// The network from outside the crate, once its hash is right.

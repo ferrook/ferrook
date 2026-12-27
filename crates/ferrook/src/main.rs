@@ -23,6 +23,8 @@ mod eval;
 mod memory;
 mod nnue;
 mod numa;
+#[allow(dead_code)] // Reordering is the build script's part.
+mod order;
 mod output;
 #[cfg(test)]
 mod packed;

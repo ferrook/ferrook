@@ -103,21 +103,6 @@ pub fn in_parts<T: Send>(items: &mut [T], work: impl Fn(&mut [T]) + Sync) {
     });
 }
 
-impl<T: Copy + Send + Sync> Pages<T> {
-    /// A copy of `items`.
-    pub fn copy_of(items: &[T]) -> Pages<T> {
-        let mut pages = match items.first() {
-            Some(&first) => Pages::new(items.len(), || first),
-            None => Pages {
-                memory: Vec::new(),
-                start: 0,
-            },
-        };
-        pages.copy_from_slice(items);
-        pages
-    }
-}
-
 impl<T> Deref for Pages<T> {
     type Target = [T];
 
@@ -204,9 +189,7 @@ mod tests {
             for (item, i) in pages.iter_mut().zip(0..) {
                 *item = i;
             }
-            let copy = Pages::copy_of(&pages);
-            assert_eq!(copy.len(), count);
-            assert!(copy.iter().zip(0u128..).all(|(&item, i)| item == i));
+            assert!(pages.iter().zip(0u128..).all(|(&item, i)| item == i));
         }
     }
 

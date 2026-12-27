@@ -192,8 +192,8 @@ pub fn pair_input(side: Color, mirror: usize, a: (Piece, Square), b: (Piece, Squ
 }
 
 /// The number a [`ThreatList`] gives a threat that is no input of a side's:
-/// the one after the last input's. A network keeps a column of zeros there,
-/// which costs an update less than asking each time.
+/// the one after the last input's. A network has no column for it; where one
+/// is needed, to make a list's length even, it counts as zeros.
 pub const NO_INPUT: usize = THREATS + PAIRS;
 
 /// The tables of `places` in [`ListTables`], each by the attacker's square
@@ -815,15 +815,21 @@ impl ThreatList {
                 count += usize::from(input != NO_INPUT);
                 ahead(input);
             }
+            // What makes a list of odd length one of pairs.
+            inputs.entries[count & (LISTED - 1)] = NO_INPUT as u32;
             inputs.count = count;
         }
     }
 
     /// The inputs broken and those made for `side`, as
-    /// [`ThreatList::number`] last numbered them.
+    /// [`ThreatList::number`] last numbered them; for a caller that takes them
+    /// `in_pairs`, a list of odd length ends with [`NO_INPUT`].
     #[inline(always)]
-    pub fn inputs(&self, side: Color) -> [&[u32]; 2] {
-        self.inputs[side.index()].each_ref().map(Listed::as_slice)
+    pub fn inputs(&self, side: Color, in_pairs: bool) -> [&[u32]; 2] {
+        self.inputs[side.index()].each_ref().map(|list| {
+            let odd = in_pairs && !list.count.is_multiple_of(2);
+            &list.entries[..(list.count + usize::from(odd)).min(LISTED)]
+        })
     }
 }
 
@@ -1048,7 +1054,11 @@ mod tests {
     /// cancel out.
     fn listed(list: &mut ThreatList, side: Color, mirror: usize) -> HashMap<usize, i32> {
         list.number(side, mirror, |_| {});
-        let [broken, made] = list.inputs(side);
+        let [broken, made] = list.inputs(side, false);
+        for (inputs, pairs) in [broken, made].iter().zip(list.inputs(side, true)) {
+            let rest = pairs.strip_prefix(*inputs).unwrap();
+            assert_eq!(rest, &[NO_INPUT as u32][..inputs.len() % 2]);
+        }
         let mut counts = HashMap::new();
         for (inputs, change) in [(made, 1), (broken, -1)] {
             for &input in inputs {
@@ -1266,7 +1276,7 @@ mod tests {
                                 let is_input = expected != NO_INPUT;
                                 let kept = [expected as u32];
                                 assert_eq!(
-                                    (ahead.get(), list.inputs(side)),
+                                    (ahead.get(), list.inputs(side, false)),
                                     (Some(expected), [&[][..], &kept[..usize::from(is_input)]]),
                                     "{attacker:?} {from} {victim:?} {to}"
                                 );

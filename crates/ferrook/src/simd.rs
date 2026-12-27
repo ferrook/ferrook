@@ -31,7 +31,7 @@
 //! so that its inner loops have fixed lengths. The sums keep [`UNROLL`]
 //! accumulators, so that a multiply-add need not wait for the one before.
 
-use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, QW, THREAT_WIDTH};
+use crate::nnue::{HIDDEN, Layer, Layer8, MAX_OUTPUT_WEIGHT, QA, QS, QW};
 
 /// The largest output term in size: an activation (at most [`QA`]) times an
 /// output weight (at most [`MAX_OUTPUT_WEIGHT`] in size), times the
@@ -85,8 +85,6 @@ pub fn prefetch(address: *const u8) {
     all(target_arch = "aarch64", target_feature = "neon")
 ))]
 const UNROLL: usize = 4;
-/// The threat sums feed units of the first half only (see [`pairwise_shifted`]).
-const _: () = assert!(THREAT_WIDTH <= HIDDEN / 2);
 
 /// Ends a function with the best version of an operation that the build and
 /// the CPU have. An engine built for AVX-512 or AVX2 runs on such CPUs only,
@@ -227,22 +225,52 @@ fn fixed<const S: usize, const A: usize>(
 /// `from`, minus the columns of `columns` that `subtract` names, plus those
 /// `add` names, written to `out`: one side's threat sums after a move (see
 /// [`crate::nnue::ThreatSums::apply_from`]). One pass over the sums, held in
-/// registers while the int8 columns are widened onto them one after another;
-/// it walks `subtract` and `add` once for every 128 sums.
+/// registers while the int8 columns are widened onto them; it walks
+/// `subtract` and `add` once for every 128 sums.
+///
+/// With [`in_pairs`] it takes the columns two at a time: both lists must have
+/// an even length, what is no column counting as one of zeros, and the columns
+/// the order of [`crate::order`].
 ///
 /// The arithmetic wraps at 16 bits, which changes nothing: no position that
 /// a game can reach has enough of these inputs to leave them (see
 /// [`crate::nnue`]).
 #[inline]
 pub fn accumulate(
-    out: &mut [i16; THREAT_WIDTH],
-    from: &[i16; THREAT_WIDTH],
+    out: &mut [i16; HIDDEN],
+    from: &[i16; HIDDEN],
     columns: &[Layer8],
-    subtract: impl Iterator<Item = usize> + Clone,
-    add: impl Iterator<Item = usize> + Clone,
+    subtract: &[u32],
+    add: &[u32],
 ) {
+    // The number after the last column's stands for none.
+    let known = |&index: &u32| index as usize <= columns.len();
+    debug_assert!(subtract.iter().chain(add).all(known));
     best!(accumulate(out, from, columns, subtract, add))
 }
+
+/// The 16-byte lanes of the registers in which [`accumulate`] adds two columns
+/// at a time, as it does with AVX2 and AVX-512; 1 if it takes one at a time.
+#[inline(always)]
+pub fn lanes() -> usize {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+    return 4;
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "avx512bw")))]
+    return if has_avx2() { 2 } else { 1 };
+    #[cfg(not(target_arch = "x86_64"))]
+    1
+}
+
+/// Whether [`accumulate`] takes the columns two at a time.
+#[inline(always)]
+pub fn in_pairs() -> bool {
+    lanes() > 1
+}
+
+/// The column of [`ferrook_core::threats::NO_INPUT`], which makes the number of
+/// columns even.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+static NO_COLUMN: Layer8 = Layer8([0; HIDDEN]);
 
 /// The lengths [`dot`] takes are multiples of this: the most values any of
 /// its vector paths takes in one step (AVX-512's, four vectors of 32).
@@ -251,8 +279,7 @@ pub const DOT_STEP: usize = 128;
 /// The sum over `values` of `clamp(value, 0, QA)²` times the matching
 /// weight, exact. `values` and `weights` have the same length, a multiple of
 /// [`DOT_STEP`] and at most [`HIDDEN`]: the evaluation passes a whole side's
-/// layer, or its threat block and the rest apart. Checked here, since the
-/// vector paths' loads rely on it.
+/// layer. Checked here, since the vector paths' loads rely on it.
 ///
 /// The network's bounds keep an activation times an output weight within 16
 /// bits, so the sum is computed as that product times the activation again:
@@ -262,8 +289,8 @@ pub fn dot(values: &[i16], weights: &[i16]) -> i64 {
     dispatch::<false>(values, &[], weights)
 }
 
-/// [`dot`] over `values` with the matching `shifts` added: the threat-fed
-/// units with their threat sums (see [`crate::nnue::Accumulator::evaluate_with`]).
+/// [`dot`] over `values` with the matching `shifts` added: the units with
+/// their threat sums (see [`crate::nnue::Accumulator::evaluate_with`]).
 /// The additions saturate at 16 bits, which changes nothing: the clamp to
 /// [0, [`QA`]] that follows sends a saturated value where it would send the
 /// exact one.
@@ -295,23 +322,22 @@ fn dispatch<const SHIFTED: bool>(values: &[i16], shifts: &[i16], weights: &[i16]
 
 /// The bytes a perspective's accumulator gives the stacks: its two halves
 /// clamped to [0, QA] and multiplied pairwise, `(a·b + 128) >> 8`, which is
-/// the product at 254 per 1.0 rounded to the nearest, at most 254. (The first
-/// half's units are doubled for it, `(2a·b + 256) >> 9`, as the threat sums
-/// need it: see [`pairwise_shifted`].)
+/// the product at 254 per 1.0 rounded to the nearest, at most 254. (The units
+/// are doubled for it, `(2a·2b + 512) >> 10`, as the threat sums need it: see
+/// [`pairwise_shifted`].)
 #[inline]
 pub fn pairwise(layer: &Layer, out: &mut [u8; HIDDEN / 2]) {
-    products::<false>(layer, &[0; THREAT_WIDTH], out);
+    products::<false>(layer, &[0; HIDDEN], out);
 }
 
-/// [`pairwise`] with `shifts` added to the first [`THREAT_WIDTH`] units, all of
-/// the first half: these stand at twice [`QA`], so the units are doubled first
-/// and clamped to [0, 2·QA]. The doubling and the addition stop at the ends of
-/// 16 bits, which changes nothing while a shift is at most 32,767 - 2·QA in
-/// size: a unit whose double passes 16 bits then lies beyond the same end of
-/// the clamp with any shift. (Threat sums stay below 29,700, see
-/// [`crate::nnue::ThreatSums`].)
+/// [`pairwise`] with `shifts` added to the units: these stand at twice [`QA`],
+/// so the units are doubled first and clamped to [0, 2·QA]. The doubling and
+/// the addition stop at the ends of 16 bits, which changes nothing while a
+/// shift is at most 32,767 - 2·QA in size: a unit whose double passes 16 bits
+/// then lies beyond the same end of the clamp with any shift. (Threat sums stay
+/// below 29,700, see [`crate::nnue::ThreatSums`].)
 #[inline]
-pub fn pairwise_shifted(layer: &Layer, shifts: &[i16; THREAT_WIDTH], out: &mut [u8; HIDDEN / 2]) {
+pub fn pairwise_shifted(layer: &Layer, shifts: &[i16; HIDDEN], out: &mut [u8; HIDDEN / 2]) {
     products::<true>(layer, shifts, out);
 }
 
@@ -320,7 +346,7 @@ pub fn pairwise_shifted(layer: &Layer, shifts: &[i16; THREAT_WIDTH], out: &mut [
 #[inline]
 fn products<const SHIFTED: bool>(
     layer: &Layer,
-    shifts: &[i16; THREAT_WIDTH],
+    shifts: &[i16; HIDDEN],
     out: &mut [u8; HIDDEN / 2],
 ) {
     best!(pairwise::<SHIFTED>(layer, shifts, out))
@@ -437,7 +463,7 @@ fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) 
     allow(dead_code)
 )]
 pub mod portable {
-    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, THREAT_WIDTH};
+    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA};
 
     /// How many output terms [`dot`] adds in 32 bits before moving the sum
     /// to 64: 256 terms of at most [`MAX_TERM`], 2,130,739,200, still fit.
@@ -461,20 +487,20 @@ pub mod portable {
 
     /// See [`super::accumulate`].
     pub fn accumulate(
-        out: &mut [i16; THREAT_WIDTH],
-        from: &[i16; THREAT_WIDTH],
+        out: &mut [i16; HIDDEN],
+        from: &[i16; HIDDEN],
         columns: &[Layer8],
-        subtract: impl Iterator<Item = usize> + Clone,
-        add: impl Iterator<Item = usize> + Clone,
+        subtract: &[u32],
+        add: &[u32],
     ) {
         *out = *from;
-        for index in subtract {
-            for (sum, &weight) in out.iter_mut().zip(&columns[index].0) {
+        for &index in subtract {
+            for (sum, &weight) in out.iter_mut().zip(&columns[index as usize].0) {
                 *sum = sum.wrapping_sub(i16::from(weight));
             }
         }
-        for index in add {
-            for (sum, &weight) in out.iter_mut().zip(&columns[index].0) {
+        for &index in add {
+            for (sum, &weight) in out.iter_mut().zip(&columns[index as usize].0) {
                 *sum = sum.wrapping_add(i16::from(weight));
             }
         }
@@ -483,20 +509,16 @@ pub mod portable {
     /// See [`super::pairwise`].
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
-        shifts: &[i16; THREAT_WIDTH],
+        shifts: &[i16; HIDDEN],
         out: &mut [u8; HIDDEN / 2],
     ) {
-        let (low, high) = layer.0.split_at(HIDDEN / 2);
-        for (i, ((slot, &a), &b)) in out.iter_mut().zip(low).zip(high).enumerate() {
-            let shift = if SHIFTED && i < THREAT_WIDTH {
-                shifts[i]
-            } else {
-                0
-            };
-            let a = a.saturating_mul(2).saturating_add(shift);
-            let a = i32::from(a.clamp(0, 2 * QA as i16));
-            let b = i32::from(b.clamp(0, QA as i16));
-            *slot = ((a * b + 256) >> 9) as u8;
+        let unit = |i: usize| {
+            let shift = if SHIFTED { shifts[i] } else { 0 };
+            let value = layer.0[i].saturating_mul(2).saturating_add(shift);
+            i32::from(value.clamp(0, 2 * QA as i16))
+        };
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = ((unit(i) * unit(HIDDEN / 2 + i) + 512) >> 10) as u8;
         }
     }
 
@@ -574,7 +596,7 @@ pub mod portable {
 mod avx512 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, THREAT_WIDTH, UNROLL};
+    use super::{HIDDEN, Layer, Layer8, MAX_TERM, NO_COLUMN, QA, UNROLL};
 
     const WIDTH: usize = 32;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -612,38 +634,54 @@ mod avx512 {
 
     #[target_feature(enable = "avx512f,avx512bw")]
     pub fn accumulate(
-        out: &mut [i16; THREAT_WIDTH],
-        from: &[i16; THREAT_WIDTH],
+        out: &mut [i16; HIDDEN],
+        from: &[i16; HIDDEN],
         columns: &[Layer8],
-        subtract: impl Iterator<Item = usize> + Clone,
-        add: impl Iterator<Item = usize> + Clone,
+        subtract: &[u32],
+        add: &[u32],
     ) {
         /// The sums a pass holds in registers: 128 of them.
         const VECTORS: usize = 4;
         const BLOCK: usize = VECTORS * WIDTH;
-        const _: () = assert!(THREAT_WIDTH.is_multiple_of(BLOCK));
+        const _: () = assert!(HIDDEN.is_multiple_of(BLOCK));
         // SAFETY: as in `update`: every load and store of sums covers WIDTH
-        // values from a multiple of WIDTH below THREAT_WIDTH. `columns[..]`
-        // checks each index, and each load of a column takes WIDTH int8
-        // values from a multiple of WIDTH below THREAT_WIDTH, its length.
+        // values from a multiple of WIDTH below HIDDEN. `columns[..]`
+        // checks each index, and each load of a column takes 2 * WIDTH int8
+        // values from a multiple of that below HIDDEN, its length.
         unsafe {
-            for block in (0..THREAT_WIDTH).step_by(BLOCK) {
+            // Each byte times one, and two neighbours, one of either column, added.
+            let ones = _mm512_set1_epi8(1);
+            for block in (0..HIDDEN).step_by(BLOCK) {
                 let mut sums = [_mm512_setzero_si512(); VECTORS];
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = _mm512_loadu_si512(from.as_ptr().add(block + k * WIDTH).cast());
                 }
-                for index in subtract.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
-                    for (k, sum) in sums.iter_mut().enumerate() {
-                        let weights = _mm256_loadu_si256(column.add(k * WIDTH).cast());
-                        *sum = _mm512_sub_epi16(*sum, _mm512_cvtepi8_epi16(weights));
+                for pair in subtract.as_chunks::<2>().0 {
+                    let [a, b] = pair.map(|index| {
+                        let column = columns.get(index as usize).unwrap_or(&NO_COLUMN);
+                        column.0.as_ptr().add(block)
+                    });
+                    for k in 0..VECTORS / 2 {
+                        let a = _mm512_loadu_si512(a.add(2 * k * WIDTH).cast());
+                        let b = _mm512_loadu_si512(b.add(2 * k * WIDTH).cast());
+                        let low = _mm512_maddubs_epi16(ones, _mm512_unpacklo_epi8(a, b));
+                        let high = _mm512_maddubs_epi16(ones, _mm512_unpackhi_epi8(a, b));
+                        sums[2 * k] = _mm512_sub_epi16(sums[2 * k], low);
+                        sums[2 * k + 1] = _mm512_sub_epi16(sums[2 * k + 1], high);
                     }
                 }
-                for index in add.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
-                    for (k, sum) in sums.iter_mut().enumerate() {
-                        let weights = _mm256_loadu_si256(column.add(k * WIDTH).cast());
-                        *sum = _mm512_add_epi16(*sum, _mm512_cvtepi8_epi16(weights));
+                for pair in add.as_chunks::<2>().0 {
+                    let [a, b] = pair.map(|index| {
+                        let column = columns.get(index as usize).unwrap_or(&NO_COLUMN);
+                        column.0.as_ptr().add(block)
+                    });
+                    for k in 0..VECTORS / 2 {
+                        let a = _mm512_loadu_si512(a.add(2 * k * WIDTH).cast());
+                        let b = _mm512_loadu_si512(b.add(2 * k * WIDTH).cast());
+                        let low = _mm512_maddubs_epi16(ones, _mm512_unpacklo_epi8(a, b));
+                        let high = _mm512_maddubs_epi16(ones, _mm512_unpackhi_epi8(a, b));
+                        sums[2 * k] = _mm512_add_epi16(sums[2 * k], low);
+                        sums[2 * k + 1] = _mm512_add_epi16(sums[2 * k + 1], high);
                     }
                 }
                 for (k, &sum) in sums.iter().enumerate() {
@@ -702,41 +740,39 @@ mod avx512 {
     #[target_feature(enable = "avx512f,avx512bw")]
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
-        shifts: &[i16; THREAT_WIDTH],
+        shifts: &[i16; HIDDEN],
         out: &mut [u8; HIDDEN / 2],
     ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
-        // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, or in
-        // `shifts` from a multiple of WIDTH below its length, and each
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from a multiple
+        // of WIDTH below HIDDEN, the length of the layer and of `shifts`, and each
         // store 64 bytes from a multiple of 64 below HALF.
         unsafe {
             let zero = _mm512_setzero_si512();
-            let top = _mm512_set1_epi16(QA as i16);
             let twice = _mm512_set1_epi16(2 * QA as i16);
             // The pack takes 128-bit lanes from each source in turn: these
             // put its 64-bit halves of lanes back in order.
             let order = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
-            // The units of the first half, doubled, with their threat sums.
-            let first = |at: usize| {
+            // Units, doubled, with their threat sums, at most 2·QA.
+            let units = |at: usize| {
                 let value = _mm512_loadu_si512(layer.0.as_ptr().add(at).cast());
                 let mut value = _mm512_adds_epi16(value, value);
-                if SHIFTED && at < THREAT_WIDTH {
+                if SHIFTED {
                     let shift = _mm512_loadu_si512(shifts.as_ptr().add(at).cast());
                     value = _mm512_adds_epi16(value, shift);
                 }
-                _mm512_min_epi16(_mm512_max_epi16(value, zero), twice)
-            };
-            let second = |at: usize| {
-                let value = _mm512_loadu_si512(layer.0.as_ptr().add(HALF + at).cast());
-                _mm512_min_epi16(_mm512_max_epi16(value, zero), top)
+                _mm512_min_epi16(value, twice)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
-                // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
-                // is (ab + 256) >> 9; 64a is at most 32,640.
-                let product =
-                    |at: usize| _mm512_mulhrs_epi16(_mm512_slli_epi16::<6>(first(at)), second(at));
+                // The rounding high half of 32a times b, (32ab + 2^14) >> 15,
+                // is (ab + 512) >> 10; 32a is at most 16,320. Only a needs its
+                // lower limit: where b is negative, so is the product, and
+                // the pack makes 0 of it.
+                let product = |at: usize| {
+                    let first = _mm512_max_epi16(units(at), zero);
+                    _mm512_mulhrs_epi16(_mm512_slli_epi16::<5>(first), units(HALF + at))
+                };
                 let bytes = _mm512_packus_epi16(product(i), product(i + WIDTH));
                 let bytes = _mm512_permutexvar_epi64(order, bytes);
                 _mm512_storeu_si512(out.as_mut_ptr().add(i).cast(), bytes);
@@ -892,7 +928,7 @@ mod avx512 {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, THREAT_WIDTH, UNROLL};
+    use super::{HIDDEN, Layer, Layer8, MAX_TERM, NO_COLUMN, QA, UNROLL};
 
     const WIDTH: usize = 16;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -930,38 +966,54 @@ mod avx2 {
 
     #[target_feature(enable = "avx2")]
     pub fn accumulate(
-        out: &mut [i16; THREAT_WIDTH],
-        from: &[i16; THREAT_WIDTH],
+        out: &mut [i16; HIDDEN],
+        from: &[i16; HIDDEN],
         columns: &[Layer8],
-        subtract: impl Iterator<Item = usize> + Clone,
-        add: impl Iterator<Item = usize> + Clone,
+        subtract: &[u32],
+        add: &[u32],
     ) {
         /// The sums a pass holds in registers: 128 of them.
         const VECTORS: usize = 8;
         const BLOCK: usize = VECTORS * WIDTH;
-        const _: () = assert!(THREAT_WIDTH.is_multiple_of(BLOCK));
+        const _: () = assert!(HIDDEN.is_multiple_of(BLOCK));
         // SAFETY: as in `update`: every load and store of sums covers WIDTH
-        // values from a multiple of WIDTH below THREAT_WIDTH. `columns[..]`
-        // checks each index, and each load of a column takes WIDTH int8
-        // values from a multiple of WIDTH below THREAT_WIDTH, its length.
+        // values from a multiple of WIDTH below HIDDEN. `columns[..]`
+        // checks each index, and each load of a column takes 2 * WIDTH int8
+        // values from a multiple of that below HIDDEN, its length.
         unsafe {
-            for block in (0..THREAT_WIDTH).step_by(BLOCK) {
+            // Each byte times one, and two neighbours, one of either column, added.
+            let ones = _mm256_set1_epi8(1);
+            for block in (0..HIDDEN).step_by(BLOCK) {
                 let mut sums = [_mm256_setzero_si256(); VECTORS];
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = _mm256_loadu_si256(from.as_ptr().add(block + k * WIDTH).cast());
                 }
-                for index in subtract.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
-                    for (k, sum) in sums.iter_mut().enumerate() {
-                        let weights = _mm_loadu_si128(column.add(k * WIDTH).cast());
-                        *sum = _mm256_sub_epi16(*sum, _mm256_cvtepi8_epi16(weights));
+                for pair in subtract.as_chunks::<2>().0 {
+                    let [a, b] = pair.map(|index| {
+                        let column = columns.get(index as usize).unwrap_or(&NO_COLUMN);
+                        column.0.as_ptr().add(block)
+                    });
+                    for k in 0..VECTORS / 2 {
+                        let a = _mm256_loadu_si256(a.add(2 * k * WIDTH).cast());
+                        let b = _mm256_loadu_si256(b.add(2 * k * WIDTH).cast());
+                        let low = _mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(a, b));
+                        let high = _mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(a, b));
+                        sums[2 * k] = _mm256_sub_epi16(sums[2 * k], low);
+                        sums[2 * k + 1] = _mm256_sub_epi16(sums[2 * k + 1], high);
                     }
                 }
-                for index in add.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
-                    for (k, sum) in sums.iter_mut().enumerate() {
-                        let weights = _mm_loadu_si128(column.add(k * WIDTH).cast());
-                        *sum = _mm256_add_epi16(*sum, _mm256_cvtepi8_epi16(weights));
+                for pair in add.as_chunks::<2>().0 {
+                    let [a, b] = pair.map(|index| {
+                        let column = columns.get(index as usize).unwrap_or(&NO_COLUMN);
+                        column.0.as_ptr().add(block)
+                    });
+                    for k in 0..VECTORS / 2 {
+                        let a = _mm256_loadu_si256(a.add(2 * k * WIDTH).cast());
+                        let b = _mm256_loadu_si256(b.add(2 * k * WIDTH).cast());
+                        let low = _mm256_maddubs_epi16(ones, _mm256_unpacklo_epi8(a, b));
+                        let high = _mm256_maddubs_epi16(ones, _mm256_unpackhi_epi8(a, b));
+                        sums[2 * k] = _mm256_add_epi16(sums[2 * k], low);
+                        sums[2 * k + 1] = _mm256_add_epi16(sums[2 * k + 1], high);
                     }
                 }
                 for (k, &sum) in sums.iter().enumerate() {
@@ -1020,38 +1072,36 @@ mod avx2 {
     #[target_feature(enable = "avx2")]
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
-        shifts: &[i16; THREAT_WIDTH],
+        shifts: &[i16; HIDDEN],
         out: &mut [u8; HIDDEN / 2],
     ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
-        // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, or in
-        // `shifts` from a multiple of WIDTH below its length, and each
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from a multiple
+        // of WIDTH below HIDDEN, the length of the layer and of `shifts`, and each
         // store 32 bytes from a multiple of 32 below HALF.
         unsafe {
             let zero = _mm256_setzero_si256();
-            let top = _mm256_set1_epi16(QA as i16);
             let twice = _mm256_set1_epi16(2 * QA as i16);
-            // The units of the first half, doubled, with their threat sums.
-            let first = |at: usize| {
+            // Units, doubled, with their threat sums, at most 2·QA.
+            let units = |at: usize| {
                 let value = _mm256_loadu_si256(layer.0.as_ptr().add(at).cast());
                 let mut value = _mm256_adds_epi16(value, value);
-                if SHIFTED && at < THREAT_WIDTH {
+                if SHIFTED {
                     let shift = _mm256_loadu_si256(shifts.as_ptr().add(at).cast());
                     value = _mm256_adds_epi16(value, shift);
                 }
-                _mm256_min_epi16(_mm256_max_epi16(value, zero), twice)
-            };
-            let second = |at: usize| {
-                let value = _mm256_loadu_si256(layer.0.as_ptr().add(HALF + at).cast());
-                _mm256_min_epi16(_mm256_max_epi16(value, zero), top)
+                _mm256_min_epi16(value, twice)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
-                // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
-                // is (ab + 256) >> 9; 64a is at most 32,640.
-                let product =
-                    |at: usize| _mm256_mulhrs_epi16(_mm256_slli_epi16::<6>(first(at)), second(at));
+                // The rounding high half of 32a times b, (32ab + 2^14) >> 15,
+                // is (ab + 512) >> 10; 32a is at most 16,320. Only a needs its
+                // lower limit: where b is negative, so is the product, and
+                // the pack makes 0 of it.
+                let product = |at: usize| {
+                    let first = _mm256_max_epi16(units(at), zero);
+                    _mm256_mulhrs_epi16(_mm256_slli_epi16::<5>(first), units(HALF + at))
+                };
                 // The pack takes 128-bit lanes from each source in turn: the
                 // permutation puts its 64-bit quarters back in order.
                 let bytes = _mm256_packus_epi16(product(i), product(i + WIDTH));
@@ -1213,7 +1263,7 @@ mod avx2 {
 mod sse41 {
     use core::arch::x86_64::*;
 
-    use super::{HIDDEN, Layer, Layer8, QA, THREAT_WIDTH};
+    use super::{HIDDEN, Layer, Layer8, QA};
 
     const WIDTH: usize = 8;
     const _: () = assert!(HIDDEN.is_multiple_of(WIDTH));
@@ -1251,35 +1301,35 @@ mod sse41 {
 
     #[target_feature(enable = "sse4.1,ssse3")]
     pub fn accumulate(
-        out: &mut [i16; THREAT_WIDTH],
-        from: &[i16; THREAT_WIDTH],
+        out: &mut [i16; HIDDEN],
+        from: &[i16; HIDDEN],
         columns: &[Layer8],
-        subtract: impl Iterator<Item = usize> + Clone,
-        add: impl Iterator<Item = usize> + Clone,
+        subtract: &[u32],
+        add: &[u32],
     ) {
         /// The sums a pass holds in registers: 64 of them.
         const VECTORS: usize = 8;
         const BLOCK: usize = VECTORS * WIDTH;
-        const _: () = assert!(THREAT_WIDTH.is_multiple_of(BLOCK));
+        const _: () = assert!(HIDDEN.is_multiple_of(BLOCK));
         // SAFETY: as in `update`: every load and store of sums covers WIDTH
-        // values from a multiple of WIDTH below THREAT_WIDTH. `columns[..]`
+        // values from a multiple of WIDTH below HIDDEN. `columns[..]`
         // checks each index, and each load of a column takes WIDTH int8
-        // values from a multiple of WIDTH below THREAT_WIDTH, its length.
+        // values from a multiple of WIDTH below HIDDEN, its length.
         unsafe {
-            for block in (0..THREAT_WIDTH).step_by(BLOCK) {
+            for block in (0..HIDDEN).step_by(BLOCK) {
                 let mut sums = [_mm_setzero_si128(); VECTORS];
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = _mm_loadu_si128(from.as_ptr().add(block + k * WIDTH).cast());
                 }
-                for index in subtract.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
+                for &index in subtract {
+                    let column = columns[index as usize].0.as_ptr().add(block);
                     for (k, sum) in sums.iter_mut().enumerate() {
                         let weights = _mm_loadl_epi64(column.add(k * WIDTH).cast());
                         *sum = _mm_sub_epi16(*sum, _mm_cvtepi8_epi16(weights));
                     }
                 }
-                for index in add.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
+                for &index in add {
+                    let column = columns[index as usize].0.as_ptr().add(block);
                     for (k, sum) in sums.iter_mut().enumerate() {
                         let weights = _mm_loadl_epi64(column.add(k * WIDTH).cast());
                         *sum = _mm_add_epi16(*sum, _mm_cvtepi8_epi16(weights));
@@ -1295,38 +1345,36 @@ mod sse41 {
     #[target_feature(enable = "sse4.1,ssse3")]
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
-        shifts: &[i16; THREAT_WIDTH],
+        shifts: &[i16; HIDDEN],
         out: &mut [u8; HIDDEN / 2],
     ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
-        // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, or in
-        // `shifts` from a multiple of WIDTH below its length, and each
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from a multiple
+        // of WIDTH below HIDDEN, the length of the layer and of `shifts`, and each
         // store 16 bytes from a multiple of 16 below HALF.
         unsafe {
             let zero = _mm_setzero_si128();
-            let top = _mm_set1_epi16(QA as i16);
             let twice = _mm_set1_epi16(2 * QA as i16);
-            // The units of the first half, doubled, with their threat sums.
-            let first = |at: usize| {
+            // Units, doubled, with their threat sums, at most 2·QA.
+            let units = |at: usize| {
                 let value = _mm_loadu_si128(layer.0.as_ptr().add(at).cast());
                 let mut value = _mm_adds_epi16(value, value);
-                if SHIFTED && at < THREAT_WIDTH {
+                if SHIFTED {
                     let shift = _mm_loadu_si128(shifts.as_ptr().add(at).cast());
                     value = _mm_adds_epi16(value, shift);
                 }
-                _mm_min_epi16(_mm_max_epi16(value, zero), twice)
-            };
-            let second = |at: usize| {
-                let value = _mm_loadu_si128(layer.0.as_ptr().add(HALF + at).cast());
-                _mm_min_epi16(_mm_max_epi16(value, zero), top)
+                _mm_min_epi16(value, twice)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
-                // The rounding high half of 64a times b, (64ab + 2^14) >> 15,
-                // is (ab + 256) >> 9; 64a is at most 32,640.
-                let product =
-                    |at: usize| _mm_mulhrs_epi16(_mm_slli_epi16::<6>(first(at)), second(at));
+                // The rounding high half of 32a times b, (32ab + 2^14) >> 15,
+                // is (ab + 512) >> 10; 32a is at most 16,320. Only a needs its
+                // lower limit: where b is negative, so is the product, and
+                // the pack makes 0 of it.
+                let product = |at: usize| {
+                    let first = _mm_max_epi16(units(at), zero);
+                    _mm_mulhrs_epi16(_mm_slli_epi16::<5>(first), units(HALF + at))
+                };
                 let bytes = _mm_packus_epi16(product(i), product(i + WIDTH));
                 _mm_storeu_si128(out.as_mut_ptr().add(i).cast(), bytes);
             }
@@ -1435,7 +1483,7 @@ mod sse41 {
 mod neon {
     use core::arch::aarch64::*;
 
-    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, THREAT_WIDTH, UNROLL};
+    use super::{HIDDEN, Layer, Layer8, MAX_TERM, QA, UNROLL};
 
     const WIDTH: usize = 8;
     const _: () = assert!(HIDDEN.is_multiple_of(UNROLL * WIDTH));
@@ -1470,36 +1518,36 @@ mod neon {
     }
 
     pub fn accumulate(
-        out: &mut [i16; THREAT_WIDTH],
-        from: &[i16; THREAT_WIDTH],
+        out: &mut [i16; HIDDEN],
+        from: &[i16; HIDDEN],
         columns: &[Layer8],
-        subtract: impl Iterator<Item = usize> + Clone,
-        add: impl Iterator<Item = usize> + Clone,
+        subtract: &[u32],
+        add: &[u32],
     ) {
         /// The sums a pass holds in registers: 128 of them.
         const VECTORS: usize = 16;
         const BLOCK: usize = VECTORS * WIDTH;
-        const _: () = assert!(THREAT_WIDTH.is_multiple_of(BLOCK));
+        const _: () = assert!(HIDDEN.is_multiple_of(BLOCK));
         // SAFETY: as in `update`: every load and store of sums covers WIDTH
-        // values from a multiple of WIDTH below THREAT_WIDTH. `columns[..]`
+        // values from a multiple of WIDTH below HIDDEN. `columns[..]`
         // checks each index, and each load of a column takes 2 * WIDTH int8
-        // values from a multiple of that below THREAT_WIDTH, its length.
+        // values from a multiple of that below HIDDEN, its length.
         unsafe {
-            for block in (0..THREAT_WIDTH).step_by(BLOCK) {
+            for block in (0..HIDDEN).step_by(BLOCK) {
                 let mut sums = [vdupq_n_s16(0); VECTORS];
                 for (k, sum) in sums.iter_mut().enumerate() {
                     *sum = vld1q_s16(from.as_ptr().add(block + k * WIDTH));
                 }
-                for index in subtract.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
+                for &index in subtract {
+                    let column = columns[index as usize].0.as_ptr().add(block);
                     for k in 0..VECTORS / 2 {
                         let weights = vld1q_s8(column.add(2 * k * WIDTH));
                         sums[2 * k] = vsubw_s8(sums[2 * k], vget_low_s8(weights));
                         sums[2 * k + 1] = vsubw_high_s8(sums[2 * k + 1], weights);
                     }
                 }
-                for index in add.clone() {
-                    let column = columns[index].0.as_ptr().add(block);
+                for &index in add {
+                    let column = columns[index as usize].0.as_ptr().add(block);
                     for k in 0..VECTORS / 2 {
                         let weights = vld1q_s8(column.add(2 * k * WIDTH));
                         sums[2 * k] = vaddw_s8(sums[2 * k], vget_low_s8(weights));
@@ -1543,38 +1591,36 @@ mod neon {
     }
     pub fn pairwise<const SHIFTED: bool>(
         layer: &Layer,
-        shifts: &[i16; THREAT_WIDTH],
+        shifts: &[i16; HIDDEN],
         out: &mut [u8; HIDDEN / 2],
     ) {
         const HALF: usize = HIDDEN / 2;
-        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH) && THREAT_WIDTH.is_multiple_of(WIDTH));
-        // SAFETY: as in `update`. Each load takes WIDTH values from an
-        // offset that leaves room for them in the layer's array, or in
-        // `shifts` from a multiple of WIDTH below its length, and each
+        const _: () = assert!(HALF.is_multiple_of(2 * WIDTH));
+        // SAFETY: as in `update`. Each load takes WIDTH values from a multiple
+        // of WIDTH below HIDDEN, the length of the layer and of `shifts`, and each
         // store 16 bytes from a multiple of 16 below HALF.
         unsafe {
             let zero = vdupq_n_s16(0);
-            let top = vdupq_n_s16(QA as i16);
             let twice = vdupq_n_s16(2 * QA as i16);
-            // The units of the first half, doubled, with their threat sums.
-            let first = |at: usize| {
+            // Units, doubled, with their threat sums, at most 2·QA.
+            let units = |at: usize| {
                 let value = vld1q_s16(layer.0.as_ptr().add(at));
                 let mut value = vqaddq_s16(value, value);
-                if SHIFTED && at < THREAT_WIDTH {
+                if SHIFTED {
                     value = vqaddq_s16(value, vld1q_s16(shifts.as_ptr().add(at)));
                 }
-                vminq_s16(vmaxq_s16(value, zero), twice)
-            };
-            let second = |at: usize| {
-                let value = vld1q_s16(layer.0.as_ptr().add(HALF + at));
-                vminq_s16(vmaxq_s16(value, zero), top)
+                vminq_s16(value, twice)
             };
             for i in (0..HALF).step_by(2 * WIDTH) {
-                // The rounding high half of 128a times b, (128ab + 2^15) >> 16,
-                // is (ab + 256) >> 9; the instruction doubles 64a, at most
-                // 32,640, by itself. The result, at most 254, fits a byte.
-                let product =
-                    |at: usize| vqmovun_s16(vqrdmulhq_s16(vshlq_n_s16::<6>(first(at)), second(at)));
+                // The rounding high half of 64a times b, (64ab + 2^15) >> 16,
+                // is (ab + 512) >> 10; the instruction doubles 32a, at most
+                // 16,320, by itself. The result, at most 254, fits a byte. Only
+                // a needs its lower limit: where b is negative, so is the
+                // product, and the narrowing makes 0 of it.
+                let product = |at: usize| {
+                    let first = vmaxq_s16(units(at), zero);
+                    vqmovun_s16(vqrdmulhq_s16(vshlq_n_s16::<5>(first), units(HALF + at)))
+                };
                 vst1q_u8(
                     out.as_mut_ptr().add(i),
                     vcombine_u8(product(i), product(i + WIDTH)),
@@ -1779,6 +1825,7 @@ mod tests {
     use ferrook_core::rng::SplitMix64;
 
     use super::*;
+    use crate::order;
 
     thread_local! {
         /// Set while a test takes the CPU for an older one: without AVX2, or
@@ -1853,30 +1900,44 @@ mod tests {
         let columns: Vec<Layer8> = (0..40)
             .map(|_| Layer8(std::array::from_fn(|_| rng.next_u64() as i8)))
             .collect();
+        let stored: Vec<Layer8> = columns
+            .iter()
+            .map(|column| {
+                let mut stored = Layer8([0; HIDDEN]);
+                for (unit, &weight) in column.0.iter().enumerate() {
+                    stored.0[8 * order::place_of(unit / 8, lanes()) + unit % 8] = weight;
+                }
+                stored
+            })
+            .collect();
         for round in 0..600 {
-            let from: [i16; THREAT_WIDTH] = std::array::from_fn(|_| any(&mut rng));
+            let from: [i16; HIDDEN] = std::array::from_fn(|_| any(&mut rng));
             // Lists of every length up to 20, now and then the same column
             // twice or on both sides, as a move can list it.
-            let mut list = |length: usize| -> Vec<usize> {
-                (0..length).map(|_| rng.below(40) as usize).collect()
-            };
+            let mut list =
+                |length: usize| -> Vec<u32> { (0..length).map(|_| rng.below(40) as u32).collect() };
             let (subtract, add) = (list(round % 21), list(round / 21 % 21));
-            let expected: [i16; THREAT_WIDTH] = std::array::from_fn(|i| {
+            let expected: [i16; HIDDEN] = std::array::from_fn(|i| {
                 let mut sum = i64::from(from[i]);
                 for &index in &subtract {
-                    sum -= i64::from(columns[index].0[i]);
+                    sum -= i64::from(columns[index as usize].0[i]);
                 }
                 for &index in &add {
-                    sum += i64::from(columns[index].0[i]);
+                    sum += i64::from(columns[index as usize].0[i]);
                 }
                 sum as i16
             });
-            let mut actual = [1; THREAT_WIDTH];
-            let (off, on) = (subtract.iter().copied(), add.iter().copied());
-            accumulate(&mut actual, &from, &columns, off.clone(), on.clone());
+            let mut actual = [1; HIDDEN];
+            // The number after the last column's stands for none.
+            let none = [columns.len() as u32];
+            let even = |list: &[u32]| {
+                let odd = in_pairs() && !list.len().is_multiple_of(2);
+                [list, &none[..usize::from(odd)]].concat()
+            };
+            accumulate(&mut actual, &from, &stored, &even(&subtract), &even(&add));
             assert_eq!(actual, expected, "{} off, {} on", subtract.len(), add.len());
-            let mut portable = [1; THREAT_WIDTH];
-            portable::accumulate(&mut portable, &from, &columns, off, on);
+            let mut portable = [1; HIDDEN];
+            portable::accumulate(&mut portable, &from, &columns, &subtract, &add);
             assert_eq!(portable, expected);
         }
     }
@@ -1967,7 +2028,7 @@ mod tests {
         for round in 0..2_000 {
             let values = if round % 2 == 0 { any } else { near_activation };
             let layer_ = layer(&mut rng, values);
-            let shifts: [i16; THREAT_WIDTH] = std::array::from_fn(|_| values(&mut rng));
+            let shifts: [i16; HIDDEN] = std::array::from_fn(|_| values(&mut rng));
             let mut expected = [0u8; HIDDEN / 2];
             portable::pairwise::<false>(&layer_, &shifts, &mut expected);
             let mut actual = [0u8; HIDDEN / 2];

@@ -48,18 +48,12 @@ use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
 use crate::memory::{Pages, Rows};
-use crate::simd;
+use crate::{order, simd};
 
 /// The width of each side's hidden layer.
 pub const HIDDEN: usize = 512;
 
-/// The hidden units of each side's layer that the threat and pawn-pair
-/// inputs feed: the first ones, as many as `train --threat-width` says
-/// (header bytes 56-57 give a network's width, 0 when its threats feed every
-/// unit). A network's threat block must have this engine's width; one
-/// without threats loads too.
-pub const THREAT_WIDTH: usize = 256;
-const _: () = assert!(THREAT_WIDTH <= HIDDEN && THREAT_WIDTH.is_multiple_of(simd::DOT_STEP));
+const _: () = assert!(HIDDEN.is_multiple_of(simd::DOT_STEP));
 /// The scale of the hidden layer's weights and biases.
 pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
@@ -102,8 +96,11 @@ pub(crate) const QS: i32 = QI * QW;
 const MAX_STACK_WIDTH: usize = 64;
 
 /// The network built into the engine: `networks/default.bin`, as the build
-/// script unpacks it.
+/// script unpacks and orders it (see [`order`]).
 static BUILT_IN: &[u8] = &ALIGNED.0;
+/// Its [`Network::hash`], as the build script worked it out from the file.
+const BUILT_IN_HASH: u64 = include!(concat!(env!("OUT_DIR"), "/default.hash"));
+const _: () = assert!(order::COLUMNS == threats::NO_INPUT);
 static ALIGNED: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/default.nnue")));
 
@@ -194,7 +191,7 @@ pub struct Layer(pub [i16; HIDDEN]);
 /// A column of int8 hidden weights: a threat or pawn-pair input's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
-pub struct Layer8(pub [i8; THREAT_WIDTH]);
+pub struct Layer8(pub [i8; HIDDEN]);
 
 /// A row of weights as a network file holds it.
 ///
@@ -436,14 +433,17 @@ impl Network {
     /// buckets (u16 at 44); QA and QB (u16s at 46 and 48); the centipawns a
     /// unit of the output stands for (u16 at 50, one of [`SCALES`]); in
     /// format 2, the widths of the stacks' two dense layers (u16s at 52 and
-    /// 54), and what the layers read (byte 58: 1 for [`Stacks::dual`] plus 2
-    /// for [`Stacks::skip`]); 1 at byte 59 if every input bucket comes twice,
-    /// first for a side whose opponent has no queen, then for one whose
-    /// opponent has, and 2 if it comes three times, first for a side whose
-    /// opponent has neither queen nor rook, then for one whose opponent has a
-    /// rook, but no queen, then for one whose opponent has a queen; and 1 at
-    /// byte 61 if the threat and pawn-pair weights stand at twice QA, which a
-    /// network with stacks may have. Every field must be one this engine runs.
+    /// 54); the hidden units that the threat and pawn-pair inputs feed, if
+    /// only the first ones (u16 at 56); what the layers read (byte 58: 1 for
+    /// [`Stacks::dual`] plus 2 for [`Stacks::skip`]); 1 at byte 59 if every
+    /// input bucket comes twice, first for a side whose opponent has no queen,
+    /// then for one whose opponent has, and 2 if it comes three times, first for
+    /// a side whose opponent has neither queen nor rook, then for one whose
+    /// opponent has a rook, but no queen, then for one whose opponent has a
+    /// queen; 1 at byte 61 if the threat and pawn-pair weights stand at twice
+    /// QA, which a network with stacks may have; and at byte 62, only in the
+    /// engine's own copy of its network, how [`order`] has ordered those that
+    /// feed every unit. Every field must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
@@ -520,19 +520,13 @@ impl Network {
             ));
         }
         // Bytes 56-57: the hidden units the threat inputs feed when they feed
-        // only the first ones (0 when they feed all, or there are none).
-        let threat_width = usize::from(word(56));
-        let narrow = threat_inputs && THREAT_WIDTH < HIDDEN;
-        if threat_width != if narrow { THREAT_WIDTH } else { 0 } {
-            return Err(format!(
-                "threat inputs feeding {} units, where this engine's feed {THREAT_WIDTH}",
-                if threat_width == 0 {
-                    HIDDEN
-                } else {
-                    threat_width
-                }
-            ));
-        }
+        // only the first ones (0 when they feed all, or there are none). The
+        // others then get weights of zero.
+        let fed = match usize::from(word(56)) {
+            0 => HIDDEN,
+            fed if threat_inputs && fed < HIDDEN && fed.is_multiple_of(8) => fed,
+            other => return Err(format!("threat inputs feeding {other} units")),
+        };
         let (dual, skip) = (bytes[58] & 1 != 0, bytes[58] & 2 != 0);
         if bytes[58] > 3 || (bytes[58] != 0 && format != FORMAT_STACKS) {
             return Err(format!("a stacks flag of {}", bytes[58]));
@@ -552,8 +546,14 @@ impl Network {
                 bytes[61]
             ));
         }
-        if bytes[60] != 0 || bytes[62..HEADER] != [0, 0] {
-            return Err("header bytes 60, 62 and 63, which are unused, are not all zero".into());
+        // The order of the threat columns: the units' own in a file.
+        let ordered = match bytes[order::LANES] {
+            0 => 1,
+            lanes @ (2 | 4) if threat_inputs && fed == HIDDEN => usize::from(lanes),
+            other => return Err(format!("threat weights in an order for {other} lanes")),
+        };
+        if bytes[60] != 0 || bytes[63] != 0 {
+            return Err("header bytes 60 and 63, which are unused, are not zero".into());
         }
         let outputs = usize::from(word(44));
         if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
@@ -571,7 +571,7 @@ impl Network {
         }
         let bucketed = 768 * bucket_count;
         let threat_bytes = if threat_inputs {
-            (threats::THREATS + threats::PAIRS) * THREAT_WIDTH
+            (threats::THREATS + threats::PAIRS) * fed
         } else {
             0
         };
@@ -643,17 +643,23 @@ impl Network {
             ));
         }
         let threat_rows = in_program
-            .filter(|_| !double)
+            .filter(|_| !double && fed == HIDDEN && ordered == simd::lanes())
             .map(|(_, tail)| &tail[..threat_bytes]);
         let threat_weights = match threat_rows.and_then(rows_in::<Layer8>) {
             Some(rows) => Rows::InProgram(rows),
             None => {
                 let factor = if double { 2 } else { 1 };
-                let columns = threat_block.as_chunks::<THREAT_WIDTH>().0.iter();
-                let columns: Box<[Layer8]> = columns
-                    .map(|column| Layer8(column.map(|byte| factor * byte as i8)))
-                    .collect();
-                Rows::Own(Pages::copy_of(&columns))
+                let places = |lanes| std::array::from_fn(|eight| order::place_of(eight, lanes));
+                let (from, to): ([usize; HIDDEN / 8], _) = (places(ordered), places(simd::lanes()));
+                let to: [usize; HIDDEN / 8] = to;
+                let mut rows = Pages::new(threat_bytes / fed, || Layer8([0; HIDDEN]));
+                for (row, column) in rows.iter_mut().zip(threat_block.chunks_exact(fed)) {
+                    let (own, column) = (row.0.as_chunks_mut::<8>().0, column.as_chunks::<8>().0);
+                    for (&from, &to) in from.iter().zip(&to).take(column.len()) {
+                        own[to] = column[from].map(|byte| factor * byte as i8);
+                    }
+                }
+                Rows::Own(rows)
             }
         };
         let (output_weights, output_bias, stacks) = if format == FORMAT_STACKS {
@@ -698,7 +704,11 @@ impl Network {
         let network = Network {
             name: name.to_string(),
             file: None,
-            hash: fnv1a(weights),
+            hash: if std::ptr::eq(bytes, BUILT_IN) {
+                BUILT_IN_HASH
+            } else {
+                fnv1a(weights)
+            },
             buckets,
             bucket_count,
             sets,
@@ -1076,10 +1086,8 @@ impl Accumulator {
     }
 
     /// [`Accumulator::evaluate`] with the threat and pawn-pair sums `sums`
-    /// added to the first [`THREAT_WIDTH`] units of each side's layer, in the
-    /// loop that sums the output (see [`simd::dot_shifted`]). The output
-    /// layer takes those units and the rest of the layer apart: integer
-    /// sums, so the result is the same as over one combined layer.
+    /// added to each side's layer, in the loop that sums the output (see
+    /// [`simd::dot_shifted`] and [`simd::pairwise_shifted`]).
     pub fn evaluate_with(
         &self,
         network: &Network,
@@ -1093,10 +1101,8 @@ impl Accumulator {
         }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
         let sum_for = |side: Color, weights: &Layer| -> i64 {
-            let (threatened, rest) = self.sides[side.index()].0.split_at(THREAT_WIDTH);
-            let (threatened_weights, rest_weights) = weights.0.split_at(THREAT_WIDTH);
-            simd::dot_shifted(threatened, &sums.sides[side.index()], threatened_weights)
-                + simd::dot(rest, rest_weights)
+            let s = side.index();
+            simd::dot_shifted(&self.sides[s].0, &sums.sides[s], &weights.0)
         };
         network.output(
             bucket,
@@ -1122,9 +1128,9 @@ impl Accumulator {
     }
 
     /// The output of `bucket`'s stack among `stacks`, `network`'s own (see
-    /// [`Stacks`]), in centipawns, for `side` to move, `sums` added to the
-    /// first [`THREAT_WIDTH`] units of each side's layer in a network with
-    /// threat inputs (see [`simd::pairwise_shifted`]).
+    /// [`Stacks`]), in centipawns, for `side` to move, `sums` added to each
+    /// side's layer in a network with threat inputs (see
+    /// [`simd::pairwise_shifted`]).
     fn evaluate_stacks(
         &self,
         network: &Network,
@@ -1183,24 +1189,16 @@ const _: () = assert!(MAX_INPUTS * 128 <= i16::MAX as i32 - 2 * QA);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreatSums {
     /// White's, then Black's.
-    sides: [[i16; THREAT_WIDTH]; 2],
+    sides: [[i16; HIDDEN]; 2],
     /// Which way each side saw the board (see [`threats::mirror_of`]).
     mirrors: [usize; 2],
-}
-
-/// Adds an int8 `column` to `sums`, wrapping, which changes nothing, as the
-/// sums fit (see [`MAX_INPUTS`]).
-fn add_column(sums: &mut [i16; THREAT_WIDTH], column: &Layer8) {
-    for (sum, &weight) in sums.iter_mut().zip(&column.0) {
-        *sum = sum.wrapping_add(i16::from(weight));
-    }
 }
 
 impl ThreatSums {
     /// The sums for `board`, afresh.
     pub fn new(network: &Network, board: &threats::Board) -> ThreatSums {
         let mut sums = ThreatSums {
-            sides: [[0; THREAT_WIDTH]; 2],
+            sides: [[0; HIDDEN]; 2],
             mirrors: Color::ALL.map(|side| board.mirror(side)),
         };
         for side in Color::ALL {
@@ -1213,11 +1211,22 @@ impl ThreatSums {
     fn sum(&mut self, network: &Network, board: &threats::Board, side: Color) {
         let columns = &network.threat_weights;
         let sums = &mut self.sides[side.index()];
-        *sums = [0; THREAT_WIDTH];
-        board.threats(side, |input| add_column(sums, &columns[input]));
-        board.pairs(side, |input| {
-            add_column(sums, &columns[threats::THREATS + input])
-        });
+        // Long enough for any position: at most 8 threats by each of 30 pieces
+        // beside the kings, and 120 pairs of 16 pawns.
+        let mut inputs = [0; 512];
+        let mut count = 0;
+        let mut list = |input: usize| {
+            simd::prefetch_column(columns, input);
+            inputs[count] = input as u32;
+            count += 1;
+        };
+        board.threats(side, &mut list);
+        board.pairs(side, |input| list(threats::THREATS + input));
+        if simd::in_pairs() && !count.is_multiple_of(2) {
+            inputs[count] = threats::NO_INPUT as u32;
+            count += 1;
+        }
+        simd::accumulate(sums, &[0; HIDDEN], columns, &[], &inputs[..count]);
     }
 
     /// The sums after a move, from `parent`, those before it. `board`, the
@@ -1254,14 +1263,9 @@ impl ThreatSums {
         for side in Color::ALL {
             let s = side.index();
             if mirrors[s] == parent.mirrors[s] {
-                let [broken, made] = list.inputs(side);
-                simd::accumulate(
-                    &mut self.sides[s],
-                    &parent.sides[s],
-                    &network.threat_weights,
-                    broken.iter().map(|&input| input as usize),
-                    made.iter().map(|&input| input as usize),
-                );
+                let [broken, made] = list.inputs(side, simd::in_pairs());
+                let columns = &network.threat_weights;
+                simd::accumulate(&mut self.sides[s], &parent.sides[s], columns, broken, made);
             } else {
                 self.sum(network, board, side);
             }
@@ -1660,7 +1664,7 @@ mod tests {
         let columns = 768 * word(6);
         let outputs = word(44);
         let threat_bytes = if base[41] == THREATS_INT8 {
-            (threats::THREATS + threats::PAIRS) * THREAT_WIDTH
+            (threats::THREATS + threats::PAIRS) * HIDDEN
         } else {
             0
         };
@@ -1715,9 +1719,9 @@ mod tests {
             .has_threats()
             .then(|| ThreatSums::new(network, &threats::Board::from_position(position)));
         for perspective in [side, !side] {
-            // The first half at 510 per 1.0, where the threat sums stand.
-            let mut values = accumulator.sides[perspective.index()].0.map(i64::from);
-            values[..half].iter_mut().for_each(|value| *value *= 2);
+            // At 510 per 1.0, where the threat sums stand.
+            let values = accumulator.sides[perspective.index()].0;
+            let mut values = values.map(|value| 2 * i64::from(value));
             if let Some(sums) = &sums {
                 for (value, &sum) in values.iter_mut().zip(&sums.sides[perspective.index()]) {
                     *value += i64::from(sum);
@@ -1725,9 +1729,9 @@ mod tests {
             }
             for i in 0..half {
                 let a = values[i].clamp(0, 510);
-                let b = values[i + half].clamp(0, 255);
-                bytes.push((a * b + 256) / 512);
-                floats.push((a as f64 / 510.0) * (b as f64 / 255.0));
+                let b = values[i + half].clamp(0, 510);
+                bytes.push((a * b + 512) / 1024);
+                floats.push((a as f64 / 510.0) * (b as f64 / 510.0));
             }
         }
         let dense = |inputs: &[i64], weights: &[i8], bias: i32| -> i64 {
@@ -1815,12 +1819,9 @@ mod tests {
         let extra = threats::THREATS + threats::PAIRS;
         let mut bytes = base[..split].to_vec();
         bytes[41] = THREATS_INT8;
-        if THREAT_WIDTH < HIDDEN {
-            bytes[56..58].copy_from_slice(&(THREAT_WIDTH as u16).to_le_bytes());
-        }
-        bytes.reserve(extra * THREAT_WIDTH + base.len() - split);
+        bytes.reserve(extra * HIDDEN + base.len() - split);
         for column in 0..extra {
-            for row in 0..THREAT_WIDTH {
+            for row in 0..HIDDEN {
                 bytes.push(weight(column, row) as u8);
             }
         }
@@ -2257,7 +2258,7 @@ mod tests {
                 for side in Color::ALL {
                     let mirror = sums.mirrors[side.index()];
                     list.number(side, mirror, |_| {});
-                    std::hint::black_box(list.inputs(side));
+                    std::hint::black_box(list.inputs(side, simd::in_pairs()));
                 }
             }
         }
@@ -2528,6 +2529,40 @@ mod tests {
     }
 
     #[test]
+    fn threats_may_feed_only_the_first_units() {
+        // A network whose file has threat weights for the first units alone
+        // evaluates as one that has them all, those of the others zero.
+        const FED: usize = HIDDEN / 2;
+        let base = synthetic_bytes(&KB4, 4, true, 8, 71);
+        let zeros = with_threat_columns(&base, |column, row| {
+            if row < FED {
+                (column * 31 + row * 7) as i8 / 3
+            } else {
+                0
+            }
+        });
+        let zeros = with_flagged_stacks(&zeros, (16, 32), 3, 40, 73);
+        let start = HEADER + 2 * 768 * 4 * HIDDEN;
+        let end = start + (threats::THREATS + threats::PAIRS) * HIDDEN;
+        let mut short = zeros[..start].to_vec();
+        short[56..58].copy_from_slice(&(FED as u16).to_le_bytes());
+        for column in zeros[start..end].as_chunks::<HIDDEN>().0 {
+            short.extend_from_slice(&column[..FED]);
+        }
+        short.extend_from_slice(&zeros[end..]);
+        short.resize(HEADER + (short.len() - HEADER).next_multiple_of(64), 0);
+        let zeros = Network::from_bytes(&zeros, "zeros").unwrap();
+        let short = Network::from_bytes(&short, "short").unwrap();
+        assert!(*zeros.threat_weights == *short.threat_weights);
+        for position in random_positions(FENS, 74, 2, 20) {
+            let score = |network| {
+                Accumulator::new(network, &position).evaluate_position(network, &position)
+            };
+            assert_eq!(score(&zeros), score(&short), "{}", position.to_fen());
+        }
+    }
+
+    #[test]
     fn threat_sums_follow_the_moves() {
         // Random games in which kings cross the middle: the threat sums
         // updated along each game, the board played forward by each move,
@@ -2620,8 +2655,10 @@ mod tests {
                 board.threats(perspective, |i| extra.push(i));
                 board.pairs(perspective, |i| extra.push(threats::THREATS + i));
                 for column in extra {
-                    for (sum, &w) in sums.iter_mut().zip(&random.threat_weights[column].0) {
-                        *sum += i32::from(w);
+                    let weights = &random.threat_weights[column].0;
+                    for (unit, sum) in sums.iter_mut().enumerate() {
+                        let place = 8 * order::place_of(unit / 8, simd::lanes()) + unit % 8;
+                        *sum += i32::from(weights[place]);
                     }
                 }
                 reference.sides[perspective.index()] = Layer(sums.map(|s| s.clamp(0, QA) as i16));
@@ -2881,13 +2918,37 @@ mod tests {
         let copied = Network::read(BUILT_IN, "copied", None).unwrap();
         let lying = Network::read(BUILT_IN, "in the program", Some(BUILT_IN)).unwrap();
         assert!(matches!(lying.hidden_weights, Rows::InProgram(_)));
-        // Threat weights at QA are doubled, so they cannot be used there.
+        // Threat weights at QA are doubled, and rows for the first units
+        // alone filled up with zeros, so they cannot be used there; nor can
+        // those in another order than this CPU's, as in a build that finds out
+        // at its start that there is AVX2.
         let lies = matches!(lying.threat_weights, Rows::InProgram(_));
-        assert_eq!(lies, BUILT_IN[61] == THREATS_TWICE);
+        let ordered = usize::from(BUILT_IN[order::LANES].max(1)) == simd::lanes();
+        let usable = BUILT_IN[61] == THREATS_TWICE && BUILT_IN[56..58] == [0, 0] && ordered;
+        assert_eq!(lies, usable);
         assert!(lying.hidden_weights[..] == copied.hidden_weights[..]);
         assert!(lying.threat_weights[..] == copied.threat_weights[..]);
         assert_eq!(lying.hidden_bias, copied.hidden_bias);
         assert_eq!(lying.hash, copied.hash);
+    }
+
+    #[test]
+    fn columns_in_another_order_mean_the_same() {
+        // The order for the registers of AVX2, and for those of AVX-512.
+        let base = synthetic_bytes(&KB4, 4, true, 8, 75);
+        let file = with_threat_columns(&base, |column, row| (column * 31 + row * 7) as i8);
+        let own = Network::from_bytes(&file, "own").unwrap();
+        for lanes in [2, 4] {
+            let mut ordered = file.clone();
+            order::reorder(&mut ordered, lanes);
+            assert!(ordered[HEADER..] != file[HEADER..]);
+            let read = Network::from_bytes(&ordered, "ordered").unwrap();
+            assert!(*read.threat_weights == *own.threat_weights);
+            // Columns that feed only the first units have the units' order.
+            ordered[56..58].copy_from_slice(&16u16.to_le_bytes());
+            let refused = Network::from_bytes(&ordered, "few units").err().unwrap();
+            assert!(refused.contains("in an order"), "{refused}");
+        }
     }
 
     #[test]
@@ -2968,7 +3029,10 @@ mod tests {
         // A network's hash is that of its weights alone, so it is the same
         // with or without a header: the built-in one's, and the hash that
         // crates/ferrook/networks/README.md records for clean-kb12-ls8-thr-k256-sb640-fin.
-        assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
+        // (The build script takes it before it changes the columns' order.)
+        if BUILT_IN[order::LANES] == 0 {
+            assert_eq!(NETWORK.hash, fnv1a(&BUILT_IN[HEADER..]));
+        }
         if let Some(clean) = clean_network() {
             let clean = Network::from_bytes(&clean, "clean").unwrap();
             assert_eq!(clean.hash, 0x9bd6_b1ad_686f_b9b5);
