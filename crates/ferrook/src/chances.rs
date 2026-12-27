@@ -17,8 +17,10 @@
 //!
 //! and loses with the same for `-x`; the rest are draws. The fewer points are
 //! left, the more it takes to win, so both parameters fall with `m`, as a
-//! constant and a term over `m`. They were fitted to the 223,730 scored moves
-//! of 3,000 games Ferrook played against itself at 40 seconds and 0.4 a move.
+//! constant and a term over `m`. They were fitted to the 802,414 scored moves
+//! of 5,609 games at 40 seconds and 0.4 a move between versions of Ferrook,
+//! both sides' moves, so that neither side's strength counts, and without
+//! endings of at most five men that have no pawns: a rule plays most of those.
 //! The logistic form, and showing 1.00 where a win is as likely as not, come
 //! from the documentation of Stockfish's WDL model
 //! (<https://github.com/official-stockfish/WDL_model>).
@@ -45,13 +47,13 @@ pub fn points(position: &Position) -> u32 {
 
 /// The score that wins every second game with `points` on the board.
 fn even(points: u32) -> f64 {
-    151.0 + 3167.0 / f64::from(points.max(FEWEST))
+    180.0 + 2235.0 / f64::from(points.max(FEWEST))
 }
 
 /// How far the score has to rise from there for the odds of a win to grow
 /// by a factor of e.
 fn spread(points: u32) -> f64 {
-    42.0 + 395.0 / f64::from(points.max(FEWEST))
+    43.0 + 314.0 / f64::from(points.max(FEWEST))
 }
 
 /// With fewer points than this the parameters stay as they are: hardly any
