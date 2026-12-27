@@ -13,6 +13,7 @@
 //! Apple silicon has none to ask for; there the memory is as any other.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
 use std::thread;
 
 /// The size of a large page on x86-64, and on arm64 with pages of 4 KiB.
@@ -82,10 +83,23 @@ pub fn in_parts<T: Send>(items: &mut [T], work: impl Fn(&mut [T]) + Sync) {
     if threads == 1 {
         return work(items);
     }
-    thread::scope(|scope| {
-        for part in items.chunks_mut(items.len().div_ceil(threads)) {
-            scope.spawn(|| work(part));
+    // The threads fetch part after part, the calling one too. So if the system
+    // lets no more of them start, as where a container limits their number,
+    // those that run do all the work.
+    let parts = Mutex::new(items.chunks_mut(items.len().div_ceil(threads)));
+    let next = || parts.lock().expect("no thread fails here").next();
+    let work_on = || {
+        while let Some(part) = next() {
+            work(part);
         }
+    };
+    thread::scope(|scope| {
+        for _ in 1..threads {
+            if thread::Builder::new().spawn_scoped(scope, work_on).is_err() {
+                break;
+            }
+        }
+        work_on();
     });
 }
 

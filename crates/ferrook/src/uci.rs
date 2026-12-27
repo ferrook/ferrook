@@ -31,6 +31,7 @@
 
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, LazyLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -74,11 +75,18 @@ const COMMANDS: [&str; 11] = [
 /// Reads commands from standard input until `quit` or the end of input.
 pub fn run() {
     let mut engine = Engine::new();
-    for line in io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        if !engine.handle(&line) {
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    // Not every GUI writes UTF-8: a path with an umlaut in it may come in the
+    // code page of Windows. The engine will not find such a file, and says so.
+    while input
+        .read_until(b'\n', &mut line)
+        .is_ok_and(|read| read > 0)
+    {
+        if !engine.handle(&String::from_utf8_lossy(&line)) {
             break;
         }
+        line.clear();
     }
     engine.stop_search();
 }
@@ -162,7 +170,10 @@ impl Engine {
                 self.forget();
             }
             "position" => {
-                self.stop_search();
+                // Without waiting for the helpers of the last search, as the
+                // clock may be running already, and only `go` tells from when
+                // on to count.
+                self.tell_to_stop();
                 self.set_position(args);
             }
             "go" => {
@@ -214,13 +225,20 @@ impl Engine {
         }
     }
 
-    /// Stops the running search, if any, and waits for it to print its
-    /// `bestmove` and hand the table back.
-    fn stop_search(&mut self) {
-        if let Some(worker) = self.worker.take() {
+    /// Tells the running search, if any, to end and to print its `bestmove`.
+    fn tell_to_stop(&self) {
+        if let Some(worker) = &self.worker {
             self.stop.store(true, Ordering::Relaxed);
             // Wake a search that is holding its bestmove back.
             worker.thread().unpark();
+        }
+    }
+
+    /// Stops the running search, if any, and waits for it to print its
+    /// `bestmove` and hand the table back.
+    fn stop_search(&mut self) {
+        self.tell_to_stop();
+        if let Some(worker) = self.worker.take() {
             let (table, histories) = worker.join().unwrap_or_else(|_| {
                 say!(
                     "info string the search thread failed; the hash table and histories were reset"
@@ -288,6 +306,14 @@ impl Engine {
         limits.chess960 = self.chess960;
         self.stop.store(false, Ordering::Relaxed);
         self.pondering.store(limits.ponder, Ordering::Relaxed);
+        // The main search's thread starts first, and waits for its task: where
+        // the system allows few threads, the helpers get what is left.
+        let (hand_over, handed) = mpsc::channel();
+        let pondering = Arc::clone(&self.pondering);
+        self.worker = Some(thread::spawn(move || {
+            let (task, helpers, reports) = handed.recv().expect("a task follows");
+            search(task, &pondering, helpers, &reports)
+        }));
         if let Err(error) = self.helpers.set_count(self.threads - 1) {
             let started = 1 + self.helpers.count();
             say!("info string searching with {started} threads only: {error}");
@@ -306,35 +332,9 @@ impl Engine {
             self.places(threads),
         ));
         let reports = self.helpers.start(&task);
-        let pondering = Arc::clone(&self.pondering);
-        self.worker = Some(thread::spawn(move || {
-            let outcome = task
-                .search(0)
-                .with_helpers(&task.company)
-                .pondering(&pondering)
-                .run(&task.position);
-            // No bestmove before stop in these modes, or before ponderhit in
-            // the second. Spurious wake-ups just go around the loop.
-            while !task.stop.load(Ordering::Relaxed)
-                && (task.limits.infinite || pondering.load(Ordering::Relaxed))
-            {
-                thread::park();
-            }
-            // The main search is over: stop the helpers, and answer without
-            // waiting for them, as the clock is still running.
-            task.stop.store(true, Ordering::Relaxed);
-            let written = |mv: Move| mv.to_uci(task.limits.chess960);
-            match (outcome.best_move, outcome.pv.get(1)) {
-                (Some(mv), Some(&reply)) => {
-                    say!("bestmove {} ponder {}", written(mv), written(reply));
-                }
-                (Some(mv), None) => say!("bestmove {}", written(mv)),
-                (None, _) => say!("bestmove 0000"),
-            }
-            assert_eq!(reports.iter().count(), threads - 1, "a helper has failed");
-            let task = Arc::into_inner(task).expect("the helpers have let go of the task");
-            task.end()
-        }));
+        hand_over
+            .send((task, threads - 1, reports))
+            .expect("the thread waits for its task");
     }
 
     fn set_option(&mut self, args: &[&str]) {
@@ -457,6 +457,43 @@ impl Engine {
 
 /// The EvalFile value that stands for the network built into the engine.
 const BUILT_IN_NETWORK: &str = "<built-in>";
+
+/// The main search of `task`, with `helpers` other threads that send a report
+/// each once they have let go of it: prints the `bestmove`, and returns the
+/// table and the histories.
+fn search(
+    task: Arc<Task>,
+    pondering: &AtomicBool,
+    helpers: usize,
+    reports: &Receiver<()>,
+) -> (TranspositionTable, Vec<Histories>) {
+    let outcome = task
+        .search(0)
+        .with_helpers(&task.company)
+        .pondering(pondering)
+        .run(&task.position);
+    // No bestmove before stop in these modes, or before ponderhit in the
+    // second. Spurious wake-ups just go around the loop.
+    while !task.stop.load(Ordering::Relaxed)
+        && (task.limits.infinite || pondering.load(Ordering::Relaxed))
+    {
+        thread::park();
+    }
+    // The main search is over: stop the helpers, and answer without waiting for
+    // them, as the clock is still running.
+    task.stop.store(true, Ordering::Relaxed);
+    let written = |mv: Move| mv.to_uci(task.limits.chess960);
+    match (outcome.best_move, outcome.pv.get(1)) {
+        (Some(mv), Some(&reply)) => {
+            say!("bestmove {} ponder {}", written(mv), written(reply));
+        }
+        (Some(mv), None) => say!("bestmove {}", written(mv)),
+        (None, _) => say!("bestmove 0000"),
+    }
+    assert_eq!(reports.iter().count(), helpers, "a helper has failed");
+    let task = Arc::into_inner(task).expect("the helpers have let go of the task");
+    task.end()
+}
 
 fn identify() {
     say!("id name Ferrook {}", env!("CARGO_PKG_VERSION"));

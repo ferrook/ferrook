@@ -306,6 +306,19 @@ fn tolerates_messy_input() {
 }
 
 #[test]
+fn goes_on_after_a_line_that_is_not_utf_8() {
+    let mut engine = Engine::start();
+    // "Jürgen" in the code page of Windows for Western Europe.
+    let path = b"setoption name SyzygyPath value C:\\J\xfcrgen\\syzygy\n";
+    engine.stdin.write_all(path).expect("the engine reads");
+    engine.send("isready");
+    let lines = engine.until("readyok");
+    assert!(lines.len() > 1, "it says that there are no tables");
+    engine.send("go depth 3");
+    engine.until("bestmove");
+}
+
+#[test]
 fn a_new_position_during_a_search_stops_it_first() {
     let mut engine = Engine::start();
     engine.send("position startpos");

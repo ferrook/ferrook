@@ -63,6 +63,7 @@ pub struct Limits {
     pub moves_to_go: Option<u64>,
     pub move_time: Option<u64>,
     pub depth: Option<u32>,
+    /// How many nodes to search, by all threads together.
     pub nodes: Option<u64>,
     /// Start no new iteration once this many nodes are searched. Not part
     /// of `go`: data generation sets it, with `nodes` as the hard limit.

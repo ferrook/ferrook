@@ -1221,6 +1221,10 @@ impl<'a> Search<'a> {
                 - tune::rfp_fresh() * depth * i32::from(cut_node && hit.is_none());
             // Below zero, a node could fail high with less than beta.
             if eval - margin.max(0) >= beta {
+                // The tablebases' word is no evaluation: a win stays one.
+                if eval >= tablebase::WIN {
+                    return eval;
+                }
                 return beta + (eval - beta) * tune::rfp_blend() / 64;
             }
         }
@@ -1240,6 +1244,9 @@ impl<'a> Search<'a> {
             && hit.score.abs() < MATE_BOUND
             && hit.score - tune::rfp_check_margin() * depth >= beta
         {
+            if hit.score >= tablebase::WIN {
+                return hit.score;
+            }
             let blend = tune::rfp_check_blend();
             return (hit.score * blend + beta * (64 - blend)) / 64;
         }
@@ -2457,35 +2464,54 @@ impl<'a> Search<'a> {
         can_repeat(position, &self.keys, self.root_index, self.null_barrier)
     }
 
-    /// Checks the stop flag, the node limit and, every 1,024 nodes, the
-    /// clock. The clock cannot stop the first iteration, so that there is
-    /// always a searched move to play.
+    /// Checks the node limit and, every 1,024 nodes, the clock and the stop
+    /// flag.
     fn should_abort(&mut self) -> bool {
         if self.aborted {
             return true;
         }
-        if self.limits.nodes.is_some_and(|limit| self.nodes >= limit) {
+        if self.limits.nodes.is_some_and(|limit| self.reached(limit)) {
             self.aborted = true;
         } else if self.nodes.is_multiple_of(1024) {
-            self.publish_nodes();
-            let out_of_time = self.completed_depth >= 1
-                && !self.is_pondering()
-                && (self.overdue
-                    || self
-                        .budget
-                        .is_some_and(|budget| self.clock.elapsed() >= budget.hard));
-            if out_of_time || self.stop.load(Ordering::Relaxed) {
-                self.aborted = true;
-            }
+            self.look_at_the_clock();
         }
         self.aborted
+    }
+
+    /// Whether `limit` nodes have been searched, by all threads together (the
+    /// helpers' count in steps of 1,024). A helper goes on until the main
+    /// search stops it; that one counts the others only from its second
+    /// iteration on, so that there is a searched move to play.
+    fn reached(&self, limit: u64) -> bool {
+        let searched = if self.completed_depth >= 1 {
+            self.total_nodes()
+        } else {
+            self.nodes
+        };
+        !self.is_helper() && searched >= limit
+    }
+
+    /// Ends the search if its time is up or the stop flag is set. The clock
+    /// cannot stop the first iteration, so that there is always a searched move
+    /// to play.
+    fn look_at_the_clock(&mut self) {
+        self.publish_nodes();
+        let out_of_time = self.completed_depth >= 1
+            && !self.is_pondering()
+            && (self.overdue
+                || self
+                    .budget
+                    .is_some_and(|budget| self.clock.elapsed() >= budget.hard));
+        if out_of_time || self.stop.load(Ordering::Relaxed) {
+            self.aborted = true;
+        }
     }
 
     /// The tablebases' result for `position` at `depth`, if they are
     /// loaded, cover it and the probe limits allow: at most
     /// SyzygyProbeLimit pieces, and at exactly that many only from
     /// SyzygyProbeDepth on.
-    fn probe_tablebases(&self, position: &Position, depth: i32) -> Option<Wdl> {
+    fn probe_tablebases(&mut self, position: &Position, depth: i32) -> Option<Wdl> {
         let tablebases = self.tablebases.as_deref()?;
         let limit = tablebases
             .max_pieces()
@@ -2494,7 +2520,10 @@ impl<'a> Search<'a> {
         if pieces > limit || (pieces == limit && depth < self.limits.syzygy_probe_depth as i32) {
             return None;
         }
-        tablebases.probe_wdl(position)
+        let result = tablebases.probe_wdl(position);
+        // Tables that lie on a slow disk may take longer than a thousand nodes.
+        self.look_at_the_clock();
+        result
     }
 
     fn report(&self, lines: &[Line]) {
@@ -3393,6 +3422,42 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_of_nodes_counts_those_of_all_threads() {
+        let position = Position::startpos();
+        let (table, stop) = (TranspositionTable::new(1), AtomicBool::new(false));
+        let histories = Histories::new();
+        let limits = Limits {
+            nodes: Some(50_000),
+            depth: Some(6),
+            ..Limits::default()
+        };
+        let search = || {
+            Search::new(
+                &table,
+                &histories,
+                &stop,
+                &limits,
+                &position,
+                &[],
+                Instant::now(),
+                false,
+            )
+        };
+        let company = Company::new(2);
+        // Helpers that have searched enough stop the main search after its
+        // first iteration, but not before.
+        company.nodes.store(50_000, Ordering::Relaxed);
+        let mut main = search().with_helpers(&company);
+        assert!(main.run(&position).best_move.is_some());
+        assert_eq!(main.completed_depth, 1);
+        // A helper goes on, however many nodes it has searched.
+        let mut helper = search().helper(1, &company);
+        helper.nodes = 60_000;
+        helper.run(&position);
+        assert_eq!(helper.completed_depth, 6);
+    }
+
+    #[test]
     fn helpers_go_past_a_depth_that_half_have_reached() {
         let position = Position::startpos();
         let (table, stop) = (TranspositionTable::new(1), AtomicBool::new(false));
@@ -3515,6 +3580,18 @@ mod tests {
         }
         search.excluded[ply] = without.map(|name| named(&position, name).unwrap());
         search.negamax(&position, depth, ply, alpha, beta, true)
+    }
+
+    #[test]
+    fn a_win_from_the_tablebases_stays_one() {
+        // The table holds it from a shallower search, and reverse futility
+        // pruning ends the node on it, in check too: no evaluation comes of it.
+        let quiet = ("4k3/8/8/8/8/8/5R2/R3K3 b - - 0 1", "e8d8");
+        let in_check = ("3rk3/8/8/8/8/8/5R2/R3K3 b - - 0 1", "d8d1");
+        for (node, best) in [(quiet, "a1a8"), (in_check, "a1d1")] {
+            let known = Some((best, tablebase::WIN, 1));
+            assert_eq!(search_node(node, 4, (49, 50), known), tablebase::WIN);
+        }
     }
 
     #[test]
