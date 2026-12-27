@@ -120,11 +120,10 @@ tunables! {
     /// How much shallower that search is for a side that is improving, in
     /// 1/1024 ply.
     null_deep_improving = "NullDeepImproving": -102 in -2048..=2048;
-    /// How far below beta the evaluation may lie for a null move, in
-    /// centipawns.
-    null_move_margin = "NullMoveMargin": -38 in -200..=200;
-    /// What is added to that at depth 4.
-    null_four = "NullFour": -53 in -250..=250;
+    /// How far the evaluation must lie above beta for a null move, in
+    /// centipawns, but for what each ply of depth and an improving side take
+    /// off.
+    null_bar = "NullBar": 200 in 0..=500;
     /// How little the search after a null move may fall short of beta for the
     /// node to be searched one ply shallower, in centipawns.
     null_move_near_miss = "NullMoveNearMiss": 61 in 0..=200;
@@ -154,7 +153,7 @@ tunables! {
     lmr_by_depth = "LmrByDepth": -268 in -1024..=1024;
     /// A late quiet move is reduced one ply less for each this much of its
     /// ordering score.
-    lmr_history_divisor = "LmrHistoryDivisor": 10465 in 2048..=32768;
+    lmr_history_divisor = "LmrHistoryDivisor": 7600 in 2048..=32768;
     /// How much less a late move is reduced on the principal variation, in
     /// 1/1024 ply.
     lmr_pv = "LmrPv": 2604 in -1024..=4096;
@@ -330,13 +329,15 @@ tunables! {
     /// stand among the good ones; one with the worst history must win as much.
     capture_trust = "CaptureTrust": 286 in 0..=600;
     /// The weight in a quiet move's ordering score, in 1/64, of its history,
-    order_quiet = "OrderQuiet": 71 in 0..=256;
+    order_quiet = "OrderQuiet": 48 in 0..=256;
     /// of its history where the pawns stood the same,
-    order_pawns = "OrderPawns": 69 in 0..=256;
+    order_pawns = "OrderPawns": 40 in 0..=256;
     /// of its continuation history after the opponent's last move,
-    order_last = "OrderLast": 68 in 0..=256;
-    /// and of the one after the side to move's own last move.
-    order_second = "OrderSecond": 63 in 0..=256;
+    order_last = "OrderLast": 80 in 0..=256;
+    /// of the one after the side to move's own last move,
+    order_second = "OrderSecond": 60 in 0..=256;
+    /// and of the one after its own move before that.
+    order_fourth = "OrderFourth": 43 in 0..=128;
     /// The bonus of the move that led to a node that failed low, in 1/64 of a
     /// cutoff's.
     prior_bonus = "PriorBonus": 69 in 0..=256;
@@ -400,9 +401,9 @@ tunables! {
     /// How far below the singular extension's window every other move must
     /// fail for the table's move to be searched two plies deeper, in
     /// centipawns.
-    se_double_margin = "SeDoubleMargin": 8 in 0..=100;
+    se_double_margin = "SeDoubleMargin": 0 in 0..=100;
     /// The same for a quiet move of the table to be searched three plies deeper.
-    se_triple_margin = "SeTripleMargin": 54 in 0..=400;
+    se_triple_margin = "SeTripleMargin": 16 in 0..=400;
     /// The depth of the singular extension's search, in 1/64 of the node's.
     /// At the least depth of such a node it must not be none, as the
     /// quiescence search does not leave the table's move out.
@@ -543,6 +544,33 @@ tunables! {
     /// Which part of the order's share of the history with these pawns the
     /// reductions leave out, in 1/64.
     lmr_pawns_less = "LmrPawnsLess": 26 in 0..=64;
+    /// What part of the evaluation's correction, whichever way it goes, is
+    /// added to the margin of reverse futility pruning, in 1/64.
+    rfp_correction = "RfpCorrection": 42 in -128..=192;
+    /// What each 16 centipawns of the evaluation's correction take off the
+    /// reductions, in 1/1024 ply.
+    lmr_correction = "LmrCorrection": 80 in -512..=1024;
+    /// What part of the correction the margins for a second and third ply of a
+    /// singular extension give back, in 1/64.
+    se_corr = "SeCorr": 8 in -64..=128;
+    /// How much further, in centipawns, the other moves must fall short on the
+    /// principal variation for the table's move to be searched two plies deeper
+    /// there.
+    se_pv_two = "SePvTwo": 90 in 0..=1000;
+    /// By how many centipawns the null move's bar falls for each null move that
+    /// has already held after another move of the same parent, up to four.
+    null_siblings = "NullSiblings": 30 in 0..=200;
+    /// The bonus of the move that led to a node that failed low as expected, in
+    /// 1/64 of a cutoff's.
+    prior_all = "PriorAll": 40 in -64..=256;
+    /// How much more such a move gets for each eight moves before it in its
+    /// order, up to sixteen.
+    prior_late = "PriorLate": 40 in -64..=128;
+    /// How much more it gets if it was the table's move.
+    prior_table = "PriorTable": 56 in -64..=256;
+    /// How much more it gets if the score lies 35 centipawns below the
+    /// evaluation.
+    prior_below = "PriorBelow": 64 in -64..=256;
 }
 
 /// Sets the parameter whose UCI name is `name` (any case) to `value`, kept
@@ -574,6 +602,6 @@ mod tests {
             assert_eq!(VALUES[index].load(Ordering::Relaxed), default, "{name}");
         }
         assert_eq!(table_keep(), OPTIONS[0].1);
-        assert_eq!(lmr_pawns_less(), OPTIONS[OPTIONS.len() - 1].1);
+        assert_eq!(prior_below(), OPTIONS[OPTIONS.len() - 1].1);
     }
 }
