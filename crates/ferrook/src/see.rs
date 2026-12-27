@@ -43,6 +43,22 @@ fn promotion() -> Score {
     value(PieceKind::Queen) - value(PieceKind::Pawn)
 }
 
+/// As [`reaches`], for a quiet move, where the squares that the opponent
+/// attacks are known: if neither of the move's two is among them, nothing can
+/// take back. (What attacks the destination only once the move has opened a
+/// line attacks the square that it leaves.) By the clean-room reports Princhess
+/// and Anvil have the same shortcut; Caissa, Renegade, Hobbes, Demolito and
+/// Gull ask about the destination alone.
+#[inline]
+pub fn quiet_reaches(position: &Position, mv: Move, goal: Score, attacked: Bitboard) -> bool {
+    debug_assert!(!mv.is_capture() && mv.promotion().is_none());
+    if (attacked & (mv.from().bitboard() | mv.to().bitboard())).is_empty() {
+        goal <= 0
+    } else {
+        reaches(position, mv, goal)
+    }
+}
+
 /// Whether the exchange that `mv` starts on its destination square wins at
 /// least `goal` for the side making it (or, if `goal` is negative, loses no
 /// more than that).
@@ -97,11 +113,8 @@ pub fn reaches(position: &Position, mv: Move, goal: Score) -> bool {
     let mut side = !mover.color();
     let mut reached = true;
     loop {
-        let mut own = attackers & position.by_color(side);
-        if own.any() {
-            own ^= own & pinned(position, side, to, occupied);
-        }
-        let Some((kind, square)) = least_valuable(position, own) else {
+        let own = attackers & position.by_color(side);
+        let Some((kind, square)) = least_valuable(position, side, own, to, occupied) else {
             break;
         };
         occupied ^= square.bitboard();
@@ -173,8 +186,7 @@ pub fn see(position: &Position, mv: Move) -> Score {
     let mut count = 1;
     while count < gains.len() {
         let attackers = position.attackers_to(to, occupied) & occupied & position.by_color(side);
-        let free = attackers ^ (attackers & pinned(position, side, to, occupied));
-        let Some((kind, square)) = least_valuable(position, free) else {
+        let Some((kind, square)) = least_valuable(position, side, attackers, to, occupied) else {
             break;
         };
         let after = occupied ^ square.bitboard();
@@ -204,33 +216,52 @@ pub fn see(position: &Position, mv: Move) -> Score {
     gains[0]
 }
 
-/// The pieces of `side` that stay out of an exchange on `to`: those that a
-/// slider still among `occupied` pins to their king, unless `to` lies on the
-/// line of the pin.
-fn pinned(position: &Position, side: Color, to: Square, occupied: Bitboard) -> Bitboard {
-    let king = position.king(side);
-    let queens = position.by_kind(PieceKind::Queen);
-    let diagonal = position.by_kind(PieceKind::Bishop) | queens;
-    let straight = position.by_kind(PieceKind::Rook) | queens;
-    let aligned = (bishop_attacks(king, Bitboard::EMPTY) & diagonal)
-        | (rook_attacks(king, Bitboard::EMPTY) & straight);
-    let mut pinned = Bitboard::EMPTY;
-    for slider in aligned & occupied & position.by_color(!side) {
-        let between = between(king, slider) & occupied;
-        if between.any() && !between.more_than_one() && !line(king, slider).contains(to) {
-            pinned |= between;
-        }
+/// The least valuable of `pieces`, all of `side`, that may take on `to`, with
+/// its square.
+#[inline]
+fn least_valuable(
+    position: &Position,
+    side: Color,
+    pieces: Bitboard,
+    to: Square,
+    occupied: Bitboard,
+) -> Option<(PieceKind, Square)> {
+    if pieces.is_empty() {
+        return None;
     }
-    pinned
-}
-
-/// The least valuable of `pieces`, with its square.
-fn least_valuable(position: &Position, pieces: Bitboard) -> Option<(PieceKind, Square)> {
     PieceKind::ALL.into_iter().find_map(|kind| {
         (pieces & position.by_kind(kind))
-            .first()
+            .into_iter()
+            .find(|&square| !is_pinned(position, side, square, to, occupied))
             .map(|square| (kind, square))
     })
+}
+
+/// Whether the piece of `side` on `square` stays out of an exchange on `to`: a
+/// slider still among `occupied` pins it to its king, and `to` does not lie on
+/// the line of the pin.
+#[inline]
+fn is_pinned(
+    position: &Position,
+    side: Color,
+    square: Square,
+    to: Square,
+    occupied: Bitboard,
+) -> bool {
+    let king = position.king(side);
+    let line = line(king, square);
+    if line.is_empty() || line.contains(to) {
+        return false;
+    }
+    let sliders = if king.file() == square.file() || king.rank() == square.rank() {
+        PieceKind::Rook
+    } else {
+        PieceKind::Bishop
+    };
+    let sliders = position.by_kind(sliders) | position.by_kind(PieceKind::Queen);
+    (line & sliders & occupied & position.by_color(!side))
+        .into_iter()
+        .any(|slider| between(king, slider) & occupied == square.bitboard())
 }
 
 #[cfg(test)]
@@ -267,6 +298,7 @@ mod tests {
                     if moves.is_empty() || position.halfmove_clock() >= 100 {
                         break;
                     }
+                    let attacked = position.attacked(!position.side_to_move()).by_any;
                     for &mv in &moves {
                         let value = see(&position, mv);
                         for goal in [value - 1, value, value + 1, 0, 1, -100, -350, 200] {
@@ -276,6 +308,14 @@ mod tests {
                                 "{mv} wins {value} in {}, goal {goal}",
                                 position.to_fen()
                             );
+                            if !mv.is_capture() && mv.promotion().is_none() {
+                                assert_eq!(
+                                    quiet_reaches(&position, mv, goal, attacked),
+                                    value >= goal,
+                                    "{mv} in {}, goal {goal}",
+                                    position.to_fen()
+                                );
+                            }
                             asked += 1;
                             reached += i32::from(value >= goal);
                         }

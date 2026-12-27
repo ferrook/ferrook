@@ -1508,50 +1508,6 @@ impl<'a> Search<'a> {
             };
             let mut new_depth = depth - 1 + extension;
             self.doubles[ply] = doubles + (extension - 1).max(0);
-            // The reduction a late move gets, in 1/1024 ply, but for what a
-            // check it gives takes off: less on the principal variation, and
-            // there less still the more of the root's window is left; less in
-            // check, where every move answers the same threat; more when the
-            // side to move is not improving and at an expected cut node; more
-            // the further it lies below alpha (see [`reduction_by_eval`]);
-            // less or more as a move's history is good or bad, a quiet one's
-            // being its ordering score; and less for a capture that does not
-            // lose material. Rounded only once summed, small parts of it count
-            // together.
-            let on_pv = if pv_node {
-                tune::lmr_pv() + tune::lmr_window() * (beta - alpha) / self.root_width
-            } else {
-                0
-            };
-            let reduction = late_move_reduction(depth, i) - on_pv
-                + tune::lmr_not_improving() * i32::from(!improving)
-                + tune::lmr_cut_node() * i32::from(cut_node)
-                - tune::lmr_in_check() * i32::from(in_check)
-                + tune::lmr_worsening() * i32::from(worsening)
-                + tune::lmr_hit_depth() * i32::from(deep_hit)
-                + tune::lmr_table_capture() * i32::from(table_capture && is_quiet(mv))
-                + tune::lmr_no_move() * i32::from(cut_node && table_move.is_none())
-                + tune::lmr_raise() * raises
-                + tune::lmr_cutoffs() * i32::from(self.cutoffs[ply + 1] > tune::many_cutoffs())
-                - tune::lmr_passed() * i32::from(is_quiet(mv) && passes(position, mv))
-                - tune::lmr_escape()
-                    * if is_quiet(mv) {
-                        escape(position, &threats(attacked()), mv).signum()
-                    } else {
-                        0
-                    }
-                - tune::lmr_improvement() * gain.clamp(-256, 256) / 16
-                + static_eval.map_or(0, |eval| reduction_by_eval(alpha - eval))
-                - if is_quiet(mv) {
-                    order * 1024 / tune::lmr_history_divisor()
-                } else {
-                    let history = &self.histories.capture[capture_index(position, mv)];
-                    tune::lmr_good_capture() * i32::from(order > 0)
-                        + Score::from(history.load(Ordering::Relaxed)) * 1024
-                            / tune::lmr_capture_divisor()
-                };
-            // The depth a quiet move is then searched to, plus one.
-            let quiet_depth = (depth - (reduction >> 10)).clamp(1, depth);
             // Late-move pruning: near the horizon and out of check, once
             // enough quiet moves have failed, all the remaining ones are
             // skipped, though they still count in the order.
@@ -1576,6 +1532,56 @@ impl<'a> Search<'a> {
                 next += picker.skip_quiets();
                 continue;
             }
+            // The reduction a late move gets, in 1/1024 ply, but for what a
+            // check it gives takes off: less on the principal variation, and
+            // there less still the more of the root's window is left; less in
+            // check, where every move answers the same threat; more when the
+            // side to move is not improving and at an expected cut node; more
+            // the further it lies below alpha (see [`reduction_by_eval`]); less
+            // or more as a move's history is good or bad, a quiet one's being
+            // its ordering score; and less for a capture that does not lose
+            // material. Rounded only once summed, small parts of it count
+            // together. Only the reductions below ask for it, and the pruning
+            // of quiet moves.
+            let reduces = depth >= tune::lmr_depth() && i >= tune::lmr_index() as usize;
+            let reduction = if reduces || is_quiet(mv) && best_score > -MATE_BOUND {
+                let on_pv = if pv_node {
+                    tune::lmr_pv() + tune::lmr_window() * (beta - alpha) / self.root_width
+                } else {
+                    0
+                };
+                late_move_reduction(depth, i) - on_pv
+                    + tune::lmr_not_improving() * i32::from(!improving)
+                    + tune::lmr_cut_node() * i32::from(cut_node)
+                    - tune::lmr_in_check() * i32::from(in_check)
+                    + tune::lmr_worsening() * i32::from(worsening)
+                    + tune::lmr_hit_depth() * i32::from(deep_hit)
+                    + tune::lmr_table_capture() * i32::from(table_capture && is_quiet(mv))
+                    + tune::lmr_no_move() * i32::from(cut_node && table_move.is_none())
+                    + tune::lmr_raise() * raises
+                    + tune::lmr_cutoffs() * i32::from(self.cutoffs[ply + 1] > tune::many_cutoffs())
+                    - tune::lmr_passed() * i32::from(is_quiet(mv) && passes(position, mv))
+                    - tune::lmr_escape()
+                        * if is_quiet(mv) {
+                            escape(position, &threats(attacked()), mv).signum()
+                        } else {
+                            0
+                        }
+                    - tune::lmr_improvement() * gain.clamp(-256, 256) / 16
+                    + static_eval.map_or(0, |eval| reduction_by_eval(alpha - eval))
+                    - if is_quiet(mv) {
+                        order * 1024 / tune::lmr_history_divisor()
+                    } else {
+                        let history = &self.histories.capture[capture_index(position, mv)];
+                        tune::lmr_good_capture() * i32::from(order > 0)
+                            + Score::from(history.load(Ordering::Relaxed)) * 1024
+                                / tune::lmr_capture_divisor()
+                    }
+            } else {
+                0
+            };
+            // The depth a quiet move is then searched to, plus one.
+            let quiet_depth = (depth - (reduction >> 10)).clamp(1, depth);
             // History pruning: near the horizon and out of check, a quiet move
             // whose history is worse than a bound that falls with the depth is
             // skipped. Again not at the root, and only after a move that does
@@ -1657,7 +1663,11 @@ impl<'a> Search<'a> {
                     } + tune::see_cut_node() * i32::from(cut_node)
                         + tune::see_worsening() * i32::from(worsening);
                     let least = see_pruning_margin(see_depth, is_quiet(mv)) - further;
-                    !see::reaches(position, mv, least)
+                    if is_quiet(mv) {
+                        !see::quiet_reaches(position, mv, least, attacked().by_any)
+                    } else {
+                        !see::reaches(position, mv, least)
+                    }
                 }
                 && (!position.gives_check(mv)
                     || is_quiet(mv) && !see::reaches(position, mv, see_check_margin(depth)))
@@ -1697,7 +1707,7 @@ impl<'a> Search<'a> {
                 // any reduced before it (the second clean-room report of M7
                 // found this in Stockfish and Anvil), and for a capture only a
                 // share of what a quiet move would get.
-                let reduction = if depth >= tune::lmr_depth() && i >= tune::lmr_index() as usize {
+                let reduction = if reduces {
                     let reduction =
                         reduction - tune::lmr_gives_check() * i32::from(child.in_check());
                     let reduction = if is_quiet(mv)
