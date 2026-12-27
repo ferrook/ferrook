@@ -160,6 +160,9 @@ pub struct Search<'a> {
     completed_depth: u32,
     /// The depth of the iteration under way.
     root_depth: i32,
+    /// Where it stands between the shallow iterations and the deep ones: from 0
+    /// up to [`SHALLOW`] to 16 from 16 plies more on.
+    far: i32,
     /// The width of the window at the root in the search under way.
     root_width: Score,
     aborted: bool,
@@ -508,6 +511,7 @@ impl<'a> Search<'a> {
             seldepth: 0,
             completed_depth: 0,
             root_depth: 0,
+            far: 0,
             root_width: 2 * INFINITY,
             aborted: false,
             keys,
@@ -708,7 +712,7 @@ impl<'a> Search<'a> {
             let depth = self.depth_from(next_depth, max_depth);
             next_depth = depth + 1;
             self.seldepth = 0;
-            self.root_depth = depth as i32;
+            self.begin_iteration(depth as i32);
             self.root_best = None;
             let score = self.aspiration(root, depth as i32, previous);
             if self.aborted {
@@ -1005,7 +1009,7 @@ impl<'a> Search<'a> {
                 if !position.in_check() {
                     let hit = self.table.probe(position.key(), ply);
                     let eval = self.network_eval(position, ply, hit);
-                    let eval = corrected(position, eval, self.correction(position, ply));
+                    let eval = self.corrected(position, eval, self.correction(position, ply));
                     self.learn_from_repetition(position, ply, eval, depth);
                 }
                 return DRAW;
@@ -1150,7 +1154,7 @@ impl<'a> Search<'a> {
         } else {
             self.correction(position, ply)
         };
-        let eval_here = network_eval.map(|eval| corrected(position, eval, correction));
+        let eval_here = network_eval.map(|eval| self.corrected(position, eval, correction));
         if excluded.is_none() {
             self.evals[ply] = eval_here;
             if depth < tune::teach_depth() || hit.is_none() {
@@ -1204,7 +1208,8 @@ impl<'a> Search<'a> {
             // not hold (as in Stockfish from version 16.1 to 17.1; since
             // version 18 Stockfish has such a term at every node that the table
             // does not hold, and so has Caissa).
-            let margin = tune::rfp_margin() * depth + tune::rfp_quadratic() * depth * depth / 8
+            let margin = self.by_depth(tune::rfp_margin(), tune::rfp_margin_deep()) * depth
+                + tune::rfp_quadratic() * depth * depth / 8
                 - tune::rfp_improving() * i32::from(improving)
                 - tune::rfp_fresh() * depth * i32::from(cut_node && hit.is_none());
             // Below zero, a node could fail high with less than beta.
@@ -1387,7 +1392,9 @@ impl<'a> Search<'a> {
         // root. The same where the null move failed by very little: one ply
         // less then suffices to show that a move reaches beta.
         let poor = table_move.is_none()
-            || hit.is_some_and(|hit| i32::from(hit.depth) + tune::iir_gap() <= depth);
+            || hit.is_some_and(|hit| {
+                i32::from(hit.depth) + self.by_depth(tune::iir_gap(), tune::iir_gap_deep()) <= depth
+            });
         if near_miss || !root && depth >= tune::iir_depth() && poor {
             depth -= 1;
         }
@@ -1424,13 +1431,14 @@ impl<'a> Search<'a> {
             && depth >= tune::se_min_depth()
             && (ply as i32) < 2 * self.root_depth
             && hit.bound != Bound::Upper
-            && i32::from(hit.depth) >= depth - tune::se_table_depth()
+            && i32::from(hit.depth)
+                >= depth - self.by_depth(tune::se_table_depth(), tune::se_table_depth_deep())
             && hit.score.abs() < MATE_BOUND
             && position.halfmove_clock() < TABLE_CUTOFF_MAX_CLOCK
         {
             // What else moves the score that the others must reach, in 1/16 of
             // a centipawn: it lies closer to it the deeper the table's search
-            // was than this test asks for.
+            // was, from three plies less than the node on.
             let further = tune::se_deeper() * (i32::from(hit.depth) - depth + 3).clamp(0, 8);
             let singular_beta = hit.score - tune::se_margin() * depth / 16 - further / 16;
             self.excluded[ply] = Some(table_move);
@@ -1633,7 +1641,7 @@ impl<'a> Search<'a> {
             let see_depth = if is_quiet(mv) { quiet_depth } else { depth };
             if !root
                 && !in_check
-                && see_depth <= tune::see_depth()
+                && see_depth <= self.by_depth(tune::see_depth(), tune::see_depth_deep())
                 && best_score > -MATE_BOUND
                 && !(mv.is_capture() && order > 0 && order < TABLE_MOVE_ORDER)
                 && {
@@ -1700,7 +1708,7 @@ impl<'a> Search<'a> {
                         let eval = self.network_eval(&child, ply + 1, hit);
                         self.known = Some((child.key(), eval));
                         let gain =
-                            -corrected(&child, eval, self.correction(&child, ply + 1)) - here;
+                            -self.corrected(&child, eval, self.correction(&child, ply + 1)) - here;
                         let beaten = record.is_some_and(|record| gain > record);
                         record = record.max(Some(gain));
                         reduction - tune::lmr_record() * i32::from(beaten)
@@ -1803,7 +1811,11 @@ impl<'a> Search<'a> {
                                 let harder = (harder * searches).min(HISTORY_MAX);
                                 self.update_quiet(position, attacked().by_any, mv, ply, harder);
                             }
-                            let malus = history_malus(taught);
+                            let most = self.by_depth(
+                                tune::history_malus_max(),
+                                tune::history_malus_max_deep(),
+                            );
+                            let malus = history_malus(taught, most);
                             for &tried in &quiets_tried {
                                 self.update_quiet(position, attacked().by_any, tried, ply, -malus);
                             }
@@ -1949,7 +1961,7 @@ impl<'a> Search<'a> {
             }
             let eval = self.network_eval(position, ply, hit);
             network_eval = Some(eval);
-            let mut stand_pat = corrected(position, eval, self.correction(position, ply));
+            let mut stand_pat = self.corrected(position, eval, self.correction(position, ply));
             // A search's score tells more than the evaluation where its bound
             // puts the true value beyond it.
             if let Some(hit) = hit
@@ -2078,6 +2090,24 @@ impl<'a> Search<'a> {
         best_score
     }
 
+    /// Notes that the iteration to `depth` begins.
+    fn begin_iteration(&mut self, depth: i32) {
+        self.root_depth = depth;
+        self.far = (depth - SHALLOW).clamp(0, 16);
+    }
+
+    /// A setting that goes with the depth of the iteration under way: `short`
+    /// up to depth [`SHALLOW`], where games with little time are decided,
+    /// `long` from 16 plies more on, and in proportion between them, rounded.
+    /// Forerunners, by the clean-room reports: in ShashChess three settings of
+    /// the singular extensions went by the iteration's depth in steps (2022),
+    /// in Stockfish the least depth of the singular test was lower in deep
+    /// iterations (15.1 to 17.1), and in Cosette the depth limits of two
+    /// pruning rules grow with the iteration's depth.
+    fn by_depth(&self, short: i32, long: i32) -> i32 {
+        short + (((long - short) * self.far + 8) >> 4)
+    }
+
     /// The network's evaluation of `position`, from the table if `hit`, what
     /// it holds for the position, has it.
     fn network_eval(&mut self, position: &Position, ply: usize, hit: Option<Hit>) -> Score {
@@ -2088,6 +2118,22 @@ impl<'a> Search<'a> {
         }
         hit.and_then(|hit| hit.eval)
             .unwrap_or_else(|| self.evaluate(position, ply))
+    }
+
+    /// The network's evaluation `eval` of `position` plus the `correction`
+    /// learnt for it (see [`Search::correction`]), short of a mate. The sum
+    /// fades as the fifty-move counter rises, to about half at the draw: a side
+    /// that has made no progress for long is less likely to win than its
+    /// position says (the clean-room reports found this in Stockfish, Weiss and
+    /// Viridithas, and in PlentyChess, which also applies it after the stored
+    /// evaluation is read).
+    fn corrected(&self, position: &Position, eval: Score, correction: Score) -> Score {
+        let officers_worth = self.by_depth(tune::eval_officers(), tune::eval_officers_deep());
+        let eval = eval * (8192 + officers_worth * (officers(position) - 35)) / 8192;
+        let eval = calibrated(position, eval);
+        let clock = Score::from(position.halfmove_clock().min(100));
+        let scale = tune::fifty_scale();
+        ((eval + correction) * (scale - clock) / scale).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
     /// The correction learnt for `position` at `ply`, in centipawns: the
@@ -2109,7 +2155,8 @@ impl<'a> Search<'a> {
             Score::from(corrections.moves[index].load(Ordering::Relaxed))
         });
         let sum = tune::correction_pawns() * pawns
-            + tune::correction_pieces() * (white + black)
+            + self.by_depth(tune::correction_pieces(), tune::correction_pieces_deep())
+                * (white + black)
             + tune::correction_minor() * minor
             + tune::correction_kings() * kings
             + tune::correction_moves() * moves;
@@ -2211,7 +2258,8 @@ impl<'a> Search<'a> {
         let weight = weight.min(tune::correction_weight_max());
         let largest = tune::correction_error_limit();
         let step = error.clamp(-largest, largest) * weight;
-        let limit = tune::correction_limit() * CORRECTION_GRAIN;
+        let limit = self.by_depth(tune::correction_limit(), tune::correction_limit_deep())
+            * CORRECTION_GRAIN;
         let corrections = &self.histories.corrections;
         for entry in corrections.entries(position) {
             let moved = entry.load(Ordering::Relaxed) + step;
@@ -2638,6 +2686,10 @@ fn reduction_by_eval(gap: Score) -> Score {
     tune::lmr_far() * gap.clamp(0, 1024) / 1024
 }
 
+/// Up to this depth of an iteration, settings that go with it stand at their
+/// first value (see [`Search::by_depth`]).
+const SHALLOW: i32 = 17;
+
 /// The greatest depth at which history pruning applies, for the depth a move
 /// would be searched to, plus one.
 const HISTORY_PRUNING_MAX_DEPTH: i32 = 4;
@@ -2714,20 +2766,6 @@ fn officers(position: &Position) -> Score {
     3 * (count(PieceKind::Knight) + count(PieceKind::Bishop))
         + 5 * count(PieceKind::Rook)
         + 9 * count(PieceKind::Queen)
-}
-
-/// The network's evaluation `eval` of `position` plus the `correction` learnt
-/// for it (see [`Search::correction`]), short of a mate. The sum fades as the
-/// fifty-move counter rises, to about half at the draw: a side that has made no
-/// progress for long is less likely to win than its position says (the
-/// clean-room reports found this in Stockfish, Weiss and Viridithas, and in
-/// PlentyChess, which also applies it after the stored evaluation is read).
-fn corrected(position: &Position, eval: Score, correction: Score) -> Score {
-    let eval = eval * (8192 + tune::eval_officers() * (officers(position) - 35)) / 8192;
-    let eval = calibrated(position, eval);
-    let clock = Score::from(position.halfmove_clock().min(100));
-    let scale = tune::fifty_scale();
-    ((eval + correction) * (scale - clock) / scale).clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
 }
 
 /// The slot of `position`'s pawn structure in the correction history: the
@@ -2964,10 +3002,9 @@ fn history_bonus(depth: i32) -> Score {
 }
 
 /// What a quiet move tried before a cutoff at `depth` loses, as it did not cut
-/// off itself.
-fn history_malus(depth: i32) -> Score {
-    (tune::history_malus_per_ply() * depth - tune::history_malus_offset())
-        .clamp(0, tune::history_malus_max())
+/// off itself: `most` at the greatest depths.
+fn history_malus(depth: i32, most: Score) -> Score {
+    (tune::history_malus_per_ply() * depth - tune::history_malus_offset()).clamp(0, most)
 }
 
 /// What a capture gains by a cutoff at `depth`, and what one tried before it
@@ -3999,6 +4036,37 @@ mod tests {
             search.correction(&start, 0),
             tune::correction_limit() * weights / 64
         );
+    }
+
+    #[test]
+    fn settings_go_with_the_depth_of_the_iteration() {
+        let start = Position::startpos();
+        let table = TranspositionTable::new(1);
+        let histories = Histories::new();
+        let stop = AtomicBool::new(false);
+        let limits = Limits::default();
+        let mut search = Search::new(
+            &table,
+            &histories,
+            &stop,
+            &limits,
+            &start,
+            &[],
+            Instant::now(),
+            false,
+        );
+        for (depth, up, down) in [
+            (1, 50, 81),
+            (17, 50, 81),
+            (18, 52, 79),
+            (25, 66, 66),
+            (33, 81, 50),
+            (99, 81, 50),
+        ] {
+            search.begin_iteration(depth);
+            assert_eq!(search.by_depth(50, 81), up, "depth {depth}");
+            assert_eq!(search.by_depth(81, 50), down, "depth {depth}");
+        }
     }
 
     #[test]

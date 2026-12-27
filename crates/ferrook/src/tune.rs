@@ -63,6 +63,8 @@ tunables! {
     rfp_depth = "RfpDepth": 11 in 2..=16;
     /// Reverse futility pruning's margin per ply of depth, in centipawns.
     rfp_margin = "RfpMargin": 59 in 20..=200;
+    /// The same at deep iterations.
+    rfp_margin_deep = "RfpMarginDeep": 79 in 20..=200;
     /// How much smaller reverse futility pruning's margin is for a side that is
     /// improving, in centipawns.
     rfp_improving = "RfpImproving": 59 in 0..=400;
@@ -133,6 +135,8 @@ tunables! {
     /// the table's move comes from, for the move to count for as little as
     /// none.
     iir_gap = "IirGap": 5 in 1..=12;
+    /// The same at deep iterations.
+    iir_gap_deep = "IirGapDeep": 7 in 1..=12;
     /// The greatest depth at which razoring applies.
     razor_depth = "RazorDepth": 3 in 1..=8;
     /// Razoring's margin per ply of depth, in centipawns.
@@ -248,6 +252,8 @@ tunables! {
     lmp_cut = "LmpCut": 84 in 16..=256;
     /// The greatest depth at which SEE pruning applies.
     see_depth = "SeeDepth": 7 in 3..=20;
+    /// The same at deep iterations.
+    see_depth_deep = "SeeDepthDeep": 10 in 3..=20;
     /// A quiet move may lose this many centipawns per ply of depth by static
     /// exchange evaluation before SEE pruning skips it.
     see_quiet_margin = "SeeQuietMargin": 80 in 10..=200;
@@ -291,6 +297,8 @@ tunables! {
     history_malus_per_ply = "HistoryMalusPerPly": 327 in 16..=640;
     /// The most it loses.
     history_malus_max = "HistoryMalusMax": 933 in 200..=4000;
+    /// The same at deep iterations.
+    history_malus_max_deep = "HistoryMalusMaxDeep": 1041 in 200..=4000;
     /// What is taken off the malus at every depth.
     history_malus_offset = "HistoryMalusOffset": -126 in -500..=1000;
     /// The size of the changes to the continuation histories against those to
@@ -339,6 +347,8 @@ tunables! {
     /// in 1/8192 (such a scale is common; the clean-room reports found one in
     /// Stockfish, Reckless and Viridithas, among others).
     eval_officers = "EvalOfficers": 12 in -100..=100;
+    /// The same at deep iterations.
+    eval_officers_deep = "EvalOfficersDeep": 42 in -100..=100;
     /// The scale of an evaluation with 18 to 21 pieces on the board, in 1/256.
     stack_scale4 = "StackScale4": 264 in 64..=448;
     /// The scale of an evaluation with 30 to 32 pieces on the board, in 1/256.
@@ -357,10 +367,14 @@ tunables! {
     correction_error_limit = "CorrectionErrorLimit": 360 in 32..=1024;
     /// The largest correction that each of its tables holds, in centipawns.
     correction_limit = "CorrectionLimit": 56 in 16..=1024;
+    /// The same at deep iterations.
+    correction_limit_deep = "CorrectionLimitDeep": 77 in 16..=1024;
     /// The weight of each table of the correction history, in 1/64: pawns.
     correction_pawns = "CorrectionPawns": 40 in 0..=128;
     /// See `correction_pawns`: each side's pieces.
     correction_pieces = "CorrectionPieces": 74 in 0..=128;
+    /// The same at deep iterations.
+    correction_pieces_deep = "CorrectionPiecesDeep": 96 in 0..=128;
     /// See `correction_pawns`: both sides' knights and bishops.
     correction_minor = "CorrectionMinor": 23 in 0..=128;
     /// The weight of the correction by the squares of both kings, in 64ths.
@@ -372,14 +386,16 @@ tunables! {
     /// How many plies shallower than the node the search may have been that the
     /// table's score comes from, for the table's move to get one.
     se_table_depth = "SeTableDepth": 3 in 1..=6;
+    /// The same at deep iterations.
+    se_table_depth_deep = "SeTableDepthDeep": 5 in 1..=6;
     /// From so many plies beyond the first on, a line's moves are extended by
     /// one ply at most.
     se_most_doubles = "SeMostDoubles": 9 in 1..=20;
     /// How far below the table's score, per ply of depth, the singular
     /// extension's window lies, in 1/16 centipawn.
     se_margin = "SeMargin": 23 in 0..=160;
-    /// What each ply that the table's search was deeper than needed adds to it,
-    /// in 1/16 centipawn.
+    /// What each ply of the table's search from three less than the node on
+    /// adds to it, in 1/16 centipawn.
     se_deeper = "SeDeeper": -15 in -200..=200;
     /// How far below the singular extension's window every other move must
     /// fail for the table's move to be searched two plies deeper, in
