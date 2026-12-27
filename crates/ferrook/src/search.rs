@@ -9,22 +9,22 @@
 //! around the previous score, widened on the side that fails until the score
 //! falls inside (CPW, "Aspiration Windows").
 //!
-//! Moves are generated, scored and tried in stages. The transposition
-//! table's move comes first, then the captures that do not lose material by
-//! static exchange evaluation, by most valuable victim and least valuable
-//! attacker (CPW, "MVV-LVA") and by how often the same capture cut off
-//! elsewhere (CPW, "History Heuristic", section "Capture History"), then
-//! queen promotions. The quiet moves follow, by how often their from and to
-//! squares cut off elsewhere in the search, where the opponent attacked the
-//! same ones of the two, by how often their piece and destination did where
-//! the pawns stood the same, and right after each of the last two moves
-//! (CPW, "History Heuristic", sections "History Heuristic" and "Continuation
-//! History"), and by the threats of lesser pieces that they answer or walk
-//! into. Last come the captures that lose material. Every move after the
-//! first is searched with a null window first, and again with the full
-//! window only if it beats the best so far at a node of the principal
-//! variation (CPW, "Principal Variation Search"). Scores are fail-soft: a
-//! node may return a value outside its window.
+//! Moves are generated, scored and tried in stages. The transposition table's
+//! move comes first, then the captures that win enough by static exchange
+//! evaluation (one that has often cut off may lose a little, one that seldom
+//! has must win some), by most valuable victim and least valuable attacker
+//! (CPW, "MVV-LVA") and by how often the same capture cut off elsewhere (CPW,
+//! "History Heuristic", section "Capture History"), then queen promotions. The
+//! quiet moves follow, by how often their from and to squares cut off elsewhere
+//! in the search, where the opponent attacked the same ones of the two, by how
+//! often their piece and destination did where the pawns stood the same, and
+//! right after each of the last two moves (CPW, "History Heuristic", sections
+//! "History Heuristic" and "Continuation History"), and by the threats of
+//! lesser pieces that they answer or walk into. Last come the other captures.
+//! Every move after the first is searched with a null window first, and again
+//! with the full window only if it beats the best so far at a node of the
+//! principal variation (CPW, "Principal Variation Search"). Scores are
+//! fail-soft: a node may return a value outside its window.
 //!
 //! Draws follow the rules of chess, with one exception that is usual in
 //! search (CPW, "Repetitions"): a position that repeats one reached after
@@ -1039,7 +1039,12 @@ impl<'a> Search<'a> {
             // (The second clean-room report of M7 found this in Hobbes and
             // Berserk.)
             let unexpected = beta - alpha == 1 && !cut_node && hit.score >= beta;
-            if hit.fails(alpha, beta) && !unexpected {
+            // And one needs an entry a ply deeper than the node (as in
+            // Stockfish since version 17; the third clean-room report of M7
+            // found this in Caissa, Obsidian, PlentyChess and Viridithas).
+            let too_shallow =
+                beta - alpha == 1 && hit.score >= beta && i32::from(hit.depth) == depth;
+            if hit.fails(alpha, beta) && !unexpected && !too_shallow {
                 return hit.score.max(floor);
             }
         }
@@ -1148,6 +1153,9 @@ impl<'a> Search<'a> {
         let eval_here = network_eval.map(|eval| corrected(position, eval, correction));
         if excluded.is_none() {
             self.evals[ply] = eval_here;
+            if depth < tune::teach_depth() || hit.is_none() {
+                self.learn_from_evaluation(ply);
+            }
         }
         if floor == DRAW
             && let Some(eval) = eval_here
@@ -1591,12 +1599,15 @@ impl<'a> Search<'a> {
                 && eval + futility_margin(futility_depth) <= alpha
                 && !position.gives_check(mv)
             {
+                // The quiet moves after it have a worse history: they are
+                // futile too (as in Minic).
+                next += picker.skip_quiets_without_check(position);
                 continue;
             }
-            // The same for a capture that loses material, whatever it takes: the
-            // exchange has already said that this will not stay won (the third
-            // clean-room report of M7 found this in PlentyChess, Quanticade,
-            // Sirius, Reckless and Hobbes).
+            // The same for a capture that does not win enough by exchange,
+            // whatever it takes: the exchange has already said that little of
+            // this will stay won (the third clean-room report of M7 found this
+            // in PlentyChess, Quanticade, Sirius, Reckless and Hobbes).
             if let Some(eval) = static_eval
                 && depth <= tune::futility_depth()
                 && best_score > -MATE_BOUND
@@ -1610,16 +1621,15 @@ impl<'a> Search<'a> {
             // What is left to do before the move is made takes about as long as
             // the entry of the position after it needs to come from memory.
             self.table.prefetch(position.likely_key_after(mv));
-            // SEE pruning: near the horizon and out of check, a move that
-            // loses more material by static exchange evaluation than a
-            // margin growing with the depth is not searched, unless it gives
-            // check. For a quiet move, that depth too is the one it would be
-            // searched to, and one that gives check is spared only up to a
-            // wider margin, like that of the captures (the third clean-room
-            // report of M7 found this in Viridithas, Serendipity and
-            // Stockfish). Not at the root, and again only after a move that
-            // does not lose to mate. A capture ordered among the good ones is
-            // known to lose nothing.
+            // SEE pruning: near the horizon and out of check, a move that loses
+            // more material by static exchange evaluation than a margin growing
+            // with the depth is not searched, unless it gives check. For a
+            // quiet move, that depth too is the one it would be searched to,
+            // and one that gives check is spared only up to a wider margin,
+            // like that of the captures (the third clean-room report of M7
+            // found this in Viridithas, Serendipity and Stockfish). Not at the
+            // root, and again only after a move that does not lose to mate. A
+            // capture ordered among the good ones has passed a test of its own.
             let see_depth = if is_quiet(mv) { quiet_depth } else { depth };
             if !root
                 && !in_check
@@ -2271,9 +2281,10 @@ impl<'a> Search<'a> {
         bonus: Score,
     ) {
         let (quiet, pawns) = quiet_places(position, attacked, mv);
+        let before = self.histories.quiet[quiet].load(Ordering::Relaxed).into();
         update_history(&self.histories.quiet[quiet], bonus);
         update_history(&self.histories.pawns[pawns], bonus);
-        self.update_continuations(piece_and_destination(position, mv), ply, bonus);
+        self.update_continuations(piece_and_destination(position, mv), ply, before, bonus);
     }
 
     /// Adds `bonus` (a malus if negative) to the history of the capture `mv`.
@@ -2289,24 +2300,62 @@ impl<'a> Search<'a> {
             && let Some((quiet, pawns)) = self.quiet_played[last]
             && let Some(played) = self.played[last]
         {
+            let before = self.histories.quiet[quiet].load(Ordering::Relaxed).into();
             update_history(&self.histories.quiet[quiet], bonus);
             update_history(&self.histories.pawns[pawns], bonus);
-            self.update_continuations(played, last, bonus);
+            self.update_continuations(played, last, before, bonus);
         }
     }
 
-    /// Adds `bonus` to the continuation histories, after the earlier moves
-    /// that count at `ply`, of a move by its piece and destination.
-    fn update_continuations(&mut self, (piece, to): (usize, usize), ply: usize, bonus: Score) {
+    /// Lets the quiet move that led to the node at `ply` learn from how it
+    /// changed the evaluation for the side that played it (Stockfish since
+    /// December 2020, and many engines; that only nodes near the horizon or
+    /// without an entry teach is Reckless's, by the clean-room reports of M7).
+    fn learn_from_evaluation(&self, ply: usize) {
+        if let Some(last) = ply.checked_sub(1)
+            && let (Some(here), Some(before)) = (self.evals[ply], self.evals[last])
+            && let Some((quiet, _)) = self.quiet_played[last]
+        {
+            let most = tune::teach_most();
+            let gain = (-here - before).clamp(-most, most);
+            update_history(&self.histories.quiet[quiet], gain * tune::eval_teach());
+        }
+    }
+
+    /// Adds `bonus` to the continuation histories, after the earlier moves that
+    /// count at `ply`, of a move by its piece and destination. `quiet` is its
+    /// score in the quiet history before the update.
+    fn update_continuations(
+        &mut self,
+        (piece, to): (usize, usize),
+        ply: usize,
+        quiet: Score,
+        bonus: Score,
+    ) {
         let bonus = bonus * tune::continuation_bonus() / 64;
         let bonus = if bonus < 0 {
             bonus * tune::continuation_malus() / 64
         } else {
             bonus
         };
+        // They decay in part by what they say together, with half of what the
+        // quiet history says, and in part each by its own score: a move that
+        // the histories already agree on learns less. The clean-room reports of
+        // M7 found a decay by the common base alone in PlentyChess, the first,
+        // and in Stormphrax, Sirius, Tarnished, Viridithas, Integral,
+        // Quanticade, Stash, Hobbes and Icarus, and the half of the quiet
+        // history in Potential, Sirius, Stormphrax and Integral.
+        let together = self
+            .earlier_moves(ply)
+            .map(|earlier| {
+                let index = continuation_index(earlier, piece, to);
+                Score::from(self.histories.continuation[index].load(Ordering::Relaxed))
+            })
+            .sum::<Score>()
+            + quiet / 2;
         for earlier in self.earlier_moves(ply) {
             let index = continuation_index(earlier, piece, to);
-            update_history(&self.histories.continuation[index], bonus);
+            decay_history(&self.histories.continuation[index], bonus, together);
         }
     }
 
@@ -2783,6 +2832,15 @@ fn capture_index(position: &Position, mv: Move) -> usize {
     (piece * 64 + to) * 6 + victim(position, mv).index()
 }
 
+/// What the exchange that the capture `mv` begins must win, in centipawns, for
+/// it to stand among the good ones: one that has often failed high may lose
+/// some material, and one that seldom has must win some (as in Halogen,
+/// Integral and Renegade).
+fn least_win(position: &Position, capture_history: &[AtomicI16], mv: Move) -> Score {
+    let history = capture_history[capture_index(position, mv)].load(Ordering::Relaxed);
+    -Score::from(history) * tune::capture_trust() / HISTORY_MAX
+}
+
 /// Whether a move neither captures nor promotes.
 fn is_quiet(mv: Move) -> bool {
     !mv.is_capture() && mv.promotion().is_none()
@@ -2923,9 +2981,19 @@ fn capture_bonus(depth: i32) -> Score {
 /// stay within it and recent results keep their weight. A larger bonus than
 /// that, which a tune can try, counts as much.
 fn update_history(entry: &AtomicI16, bonus: Score) {
+    decay_history(entry, bonus, entry.load(Ordering::Relaxed).into());
+}
+
+/// The same, scaled down as `together` nears [`HISTORY_MAX`], for
+/// [`tune::base_share`] in 64 parts of the decay, and as the score itself does
+/// for the rest.
+fn decay_history(entry: &AtomicI16, bonus: Score, together: Score) {
     let bonus = bonus.clamp(-HISTORY_MAX, HISTORY_MAX);
+    let together = together.clamp(-HISTORY_MAX, HISTORY_MAX);
     let score = Score::from(entry.load(Ordering::Relaxed));
-    let updated = score + bonus - score * bonus.abs() / HISTORY_MAX;
+    let base = (together * tune::base_share() + score * (64 - tune::base_share())) / 64;
+    let updated = score + bonus - base * bonus.abs() / HISTORY_MAX;
+    let updated = updated.clamp(-HISTORY_MAX, HISTORY_MAX);
     entry.store(updated as i16, Ordering::Relaxed);
 }
 
@@ -2956,8 +3024,8 @@ fn passes(position: &Position, mv: Move) -> bool {
 /// The ordering score of the table's move, above every other.
 const TABLE_MOVE_ORDER: Score = 1_000_000;
 
-/// The ordering score of a capture that does not lose material, before what
-/// sets such captures apart; less twice this for one that does.
+/// The ordering score of a capture that wins enough (see [`least_win`]), before
+/// what sets such captures apart; less twice this for one that does not.
 const CAPTURE_ORDER: Score = 100_000;
 
 /// The ordering score of a push that promotes to a queen: behind the captures
@@ -3034,12 +3102,12 @@ enum Stage {
     LosingCaptures,
 }
 
-/// The moves of a node, picked one after the other in the order to search
-/// them: the table's move first, then the captures that do not lose material,
-/// by victim, attacker and history, then queen promotions, then the quiet
-/// moves by their histories, then the captures that lose material. Captures
-/// and quiet moves are generated and scored only when their turn comes, as
-/// many nodes cut off before (CPW, "Move Generation", section "Staged Move
+/// The moves of a node, picked one after the other in the order to search them:
+/// the table's move first, then the captures that win enough (see
+/// [`least_win`]), by victim, attacker and history, then queen promotions, then
+/// the quiet moves by their histories, then the other captures. Captures and
+/// quiet moves are generated and scored only when their turn comes, as many
+/// nodes cut off before (CPW, "Move Generation", section "Staged Move
 /// Generation").
 struct Picker<'a> {
     stage: Stage,
@@ -3070,9 +3138,10 @@ impl<'a> Picker<'a> {
     /// Picks the next move of `position`, and gives its score too.
     /// `capture_history` is the one of [`Histories`], and `quiet_order` makes
     /// what scores the quiet moves, once their turn has come; without it, they
-    /// come in the order of their generation. A capture stands among those
-    /// that lose nothing until its own turn comes. Only then is its exchange
-    /// evaluated, and if it loses material, it goes among the others that do.
+    /// come in the order of their generation. A capture stands among those that
+    /// lose nothing until its own turn comes. Only then is its exchange
+    /// evaluated, and if it wins less than its history asks for (see
+    /// [`least_win`]), it goes among the others that do.
     fn pick<'b>(
         &mut self,
         position: &Position,
@@ -3100,7 +3169,9 @@ impl<'a> Picker<'a> {
             while let Some((place, mv, score)) = self.captures.best()
                 && score > 0
             {
-                if !mv.is_capture() || see::reaches(position, mv, 0) {
+                if !mv.is_capture()
+                    || see::reaches(position, mv, least_win(position, capture_history, mv))
+                {
                     self.captures.keys[place] = TAKEN;
                     return Some((mv, score));
                 }
@@ -3124,6 +3195,22 @@ impl<'a> Picker<'a> {
             self.stage = Stage::LosingCaptures;
         }
         self.captures.take_best()
+    }
+
+    /// Leaves out the quiet moves left that neither promote nor give check, and
+    /// returns how many it has left out.
+    fn skip_quiets_without_check(&mut self, position: &Position) -> usize {
+        if self.stage != Stage::Quiets {
+            return 0;
+        }
+        let mut left = 0;
+        for (&mv, key) in self.quiets.moves.iter().zip(self.quiets.keys.iter_mut()) {
+            if *key != TAKEN && mv.promotion().is_none() && !position.gives_check(mv) {
+                *key = TAKEN;
+                left += 1;
+            }
+        }
+        left
     }
 
     /// Leaves out all the quiet moves left, and returns how many there are. It
@@ -4098,7 +4185,8 @@ mod tests {
                     let score = if Some(mv) == table_move {
                         TABLE_MOVE_ORDER
                     } else if is_noisy(mv) {
-                        let loses = mv.is_capture() && !see::reaches(&position, mv, 0);
+                        let least = |mv| least_win(&position, &histories.capture, mv);
+                        let loses = mv.is_capture() && !see::reaches(&position, mv, least(mv));
                         capture_score(&position, &histories.capture, mv)
                             - 2 * CAPTURE_ORDER * i32::from(loses)
                     } else {
@@ -4108,7 +4196,8 @@ mod tests {
                 })
                 .collect();
             let stage = |mv: Move| {
-                let loses = || mv.is_capture() && !see::reaches(&position, mv, 0);
+                let least = |mv| least_win(&position, &histories.capture, mv);
+                let loses = || mv.is_capture() && !see::reaches(&position, mv, least(mv));
                 match is_noisy(mv) {
                     _ if Some(mv) == table_move => 0,
                     true if !loses() => 1,

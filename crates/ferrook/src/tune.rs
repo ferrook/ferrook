@@ -99,6 +99,16 @@ tunables! {
     /// The share of a malus that the continuation histories take, against that
     /// of a bonus, in 64ths.
     continuation_malus = "ContinuationMalus": 57 in 0..=256;
+    /// What the quiet history learns of the last move from each centipawn by
+    /// which it changed the evaluation.
+    eval_teach = "EvalTeach": 9 in 0..=24;
+    /// The largest change that counts, in centipawns.
+    teach_most = "TeachMost": 96 in 8..=400;
+    /// Below this depth a move learns so even where the table knows the node.
+    teach_depth = "TeachDepth": 6 in 1..=24;
+    /// How much of the decay of the histories after earlier moves goes by what
+    /// they say together, in 1/64; the rest goes by each one's own score.
+    base_share = "BaseShare": 42 in 0..=64;
     /// How much shallower the search after a null move is, in 1/1024 ply.
     null_move_base = "NullMoveBase": 5153 in 1024..=8192;
     /// The same per ply of depth.
@@ -308,6 +318,9 @@ tunables! {
     order_queen = "OrderQueen": 1077 in 400..=2000;
     /// The weight of a capture's history in its ordering score, in 1/1024.
     capture_history_weight = "CaptureHistoryWeight": 215 in 0..=1024;
+    /// What a capture with the best history may lose, in centipawns, and still
+    /// stand among the good ones; one with the worst history must win as much.
+    capture_trust = "CaptureTrust": 171 in 0..=600;
     /// The weight in a quiet move's ordering score, in 1/64, of its history,
     order_quiet = "OrderQuiet": 71 in 0..=256;
     /// of its history where the pawns stood the same,
