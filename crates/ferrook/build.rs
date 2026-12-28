@@ -7,6 +7,8 @@
 //! threat inputs' weights in the order that suits the CPUs the engine is built
 //! for (see `src/order.rs`). `$OUT_DIR/default.hash` is the hash that logs know
 //! it by: working that out would hold up every start of the engine.
+//! `$OUT_DIR/default.key` is a hash of what the engine includes, by which
+//! engines that run at once know each other's (see `src/shared.rs`).
 //!
 //! The repository holds the network as `networks/default.bin`. The crate on
 //! crates.io, which limits a crate's size, may come without it. Then the
@@ -54,6 +56,8 @@ fn main() {
     let hash = fnv1a(network.get(64..).unwrap_or_default());
     fs::write(out_dir.join("default.hash"), hash.to_string()).expect("write the hash");
     order::reorder(&mut network, lanes());
+    let key = fnv1a(&network);
+    fs::write(out_dir.join("default.key"), key.to_string()).expect("write the key");
     fs::write(out_dir.join("default.nnue"), network).expect("write the network");
 }
 

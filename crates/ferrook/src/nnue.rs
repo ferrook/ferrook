@@ -48,7 +48,7 @@ use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
 use crate::eval::Score;
 use crate::memory::{Pages, Rows};
-use crate::{order, simd};
+use crate::{order, shared, simd};
 
 /// The width of each side's hidden layer.
 pub const HIDDEN: usize = 512;
@@ -100,6 +100,8 @@ const MAX_STACK_WIDTH: usize = 64;
 static BUILT_IN: &[u8] = &ALIGNED.0;
 /// Its [`Network::hash`], as the build script worked it out from the file.
 const BUILT_IN_HASH: u64 = include!(concat!(env!("OUT_DIR"), "/default.hash"));
+/// A hash of what lies in `BUILT_IN` in this build.
+const BUILT_IN_KEY: u64 = include!(concat!(env!("OUT_DIR"), "/default.key"));
 const _: () = assert!(order::COLUMNS == threats::NO_INPUT);
 static ALIGNED: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/default.nnue")));
@@ -109,12 +111,11 @@ static ALIGNED: &Aligned<[u8]> =
 #[repr(C, align(64))]
 struct Aligned<T: ?Sized>(T);
 
-/// The built-in network, read on first use. Its rows of weights are used
-/// where they lie, but on Linux copied into large pages (see [`Rows`]): one
-/// engine gains more by these there, and only many at once by sharing.
+/// The built-in network, read on first use. Its rows of weights are shared with
+/// the other engines that run now, where that is possible (see [`shared`]).
 static BUILT_IN_NETWORK: LazyLock<Arc<Network>> = LazyLock::new(|| {
-    let in_program = (!cfg!(target_os = "linux")).then_some(BUILT_IN);
-    let network = Network::read(BUILT_IN, "built-in", in_program);
+    let shared = shared::copy(BUILT_IN, BUILT_IN_KEY);
+    let network = Network::read(BUILT_IN, "built-in", shared);
     Arc::new(network.expect("the built-in network is valid"))
 });
 
@@ -451,13 +452,9 @@ impl Network {
         Network::read(bytes, name, None)
     }
 
-    /// The same. If `in_program` is given, `bytes` again, which then lie in
-    /// the program, the network uses its rows of weights there.
-    fn read(
-        bytes: &[u8],
-        name: &str,
-        in_program: Option<&'static [u8]>,
-    ) -> Result<Network, String> {
+    /// The same. If `shared` is given, `bytes` again where several engines use
+    /// them, the network uses its rows of weights there.
+    fn read(bytes: &[u8], name: &str, shared: Option<&'static [u8]>) -> Result<Network, String> {
         if bytes.get(..4) != Some(b"FRKN".as_slice()) {
             return Err(
                 "not a Ferrook network file: the networks of Ferrook 0.1 and 0.2 have \
@@ -606,11 +603,11 @@ impl Network {
         }
         // The rows of a narrower network lack units, so they cannot be used
         // where they lie.
-        let in_program = in_program
+        let shared = shared
             .filter(|_| hidden == HIDDEN)
             .map(|bytes| bytes[HEADER..].split_at(head.len()));
-        let hidden_weights = match in_program.and_then(|(head, _)| rows_in::<Layer>(head)) {
-            Some(rows) => Rows::InProgram(rows),
+        let hidden_weights = match shared.and_then(|(head, _)| rows_in::<Layer>(head)) {
+            Some(rows) => Rows::Shared(rows),
             None => {
                 let mut rows = Pages::new(bucketed, || Layer([0; HIDDEN]));
                 let mut values = numbers(head);
@@ -642,11 +639,11 @@ impl Network {
                 "a threat weight beyond {most} (train with --threat-clip {most})"
             ));
         }
-        let threat_rows = in_program
+        let threat_rows = shared
             .filter(|_| !double && fed == HIDDEN && ordered == simd::lanes())
             .map(|(_, tail)| &tail[..threat_bytes]);
         let threat_weights = match threat_rows.and_then(rows_in::<Layer8>) {
-            Some(rows) => Rows::InProgram(rows),
+            Some(rows) => Rows::Shared(rows),
             None => {
                 let factor = if double { 2 } else { 1 };
                 let places = |lanes| std::array::from_fn(|eight| order::place_of(eight, lanes));
@@ -2917,12 +2914,12 @@ mod tests {
     fn rows_used_where_they_lie_are_the_files() {
         let copied = Network::read(BUILT_IN, "copied", None).unwrap();
         let lying = Network::read(BUILT_IN, "in the program", Some(BUILT_IN)).unwrap();
-        assert!(matches!(lying.hidden_weights, Rows::InProgram(_)));
+        assert!(matches!(lying.hidden_weights, Rows::Shared(_)));
         // Threat weights at QA are doubled, and rows for the first units
         // alone filled up with zeros, so they cannot be used there; nor can
         // those in another order than this CPU's, as in a build that finds out
         // at its start that there is AVX2.
-        let lies = matches!(lying.threat_weights, Rows::InProgram(_));
+        let lies = matches!(lying.threat_weights, Rows::Shared(_));
         let ordered = usize::from(BUILT_IN[order::LANES].max(1)) == simd::lanes();
         let usable = BUILT_IN[61] == THREATS_TWICE && BUILT_IN[56..58] == [0, 0] && ordered;
         assert_eq!(lies, usable);

@@ -176,6 +176,9 @@ impl Places {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub use system::node;
+
 /// What Linux says about the processors, and which of them a thread may use.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -220,6 +223,24 @@ mod system {
             groups.extend(caches.into_iter().map(|(_, cores)| cores));
         }
         groups
+    }
+
+    /// The memory node of the processor that the calling thread runs on now.
+    pub fn node() -> usize {
+        // SAFETY: this is the C library's `sched_getcpu`, with its documented
+        // type.
+        unsafe extern "C" {
+            safe fn sched_getcpu() -> c_int;
+        }
+        let processor = usize::try_from(sched_getcpu()).unwrap_or_default();
+        let processors = |node: usize| {
+            let list = format!("/sys/devices/system/node/node{node}/cpulist");
+            fs::read_to_string(list).ok().map(|list| numbers(&list))
+        };
+        (0..)
+            .map_while(processors)
+            .position(|processors| processors.contains(&processor))
+            .unwrap_or_default()
     }
 
     /// The numbers in one of the kernel's lists, such as "0-3,8,10-11".

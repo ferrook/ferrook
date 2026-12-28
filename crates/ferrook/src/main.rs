@@ -34,6 +34,7 @@ mod search;
 mod see;
 #[cfg(test)]
 mod sha256;
+mod shared;
 mod simd;
 mod tablebase;
 mod threads;

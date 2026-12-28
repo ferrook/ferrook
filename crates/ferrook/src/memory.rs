@@ -22,7 +22,7 @@ use std::sync::Mutex;
 use std::thread;
 
 /// The size of a large page on x86-64, and on arm64 with pages of 4 KiB.
-const LARGE_PAGE: usize = 2 << 20;
+pub const LARGE_PAGE: usize = 2 << 20;
 
 /// A slice whose memory the system is asked to back with large pages, if it
 /// is large enough to fill one.
@@ -231,15 +231,12 @@ impl<T> DerefMut for Pages<T> {
     }
 }
 
-/// Rows of weights: a copy of its own in large pages, or rows that lie in the
-/// program itself.
-///
-/// The system loads what lies in a program once for all processes that run
-/// it, so engines that play at the same time share such rows, in the
-/// processor's caches too. But they lie in pages of the usual size.
+/// Rows of weights: a copy of its own in large pages, or rows that engines which
+/// run at the same time share (see [`crate::shared`]), in the processor's
+/// caches too.
 pub enum Rows<T: 'static> {
     Own(Pages<T>),
-    InProgram(&'static [T]),
+    Shared(&'static [T]),
 }
 
 impl<T> Deref for Rows<T> {
@@ -249,7 +246,7 @@ impl<T> Deref for Rows<T> {
     fn deref(&self) -> &[T] {
         match self {
             Rows::Own(pages) => pages,
-            Rows::InProgram(rows) => rows,
+            Rows::Shared(rows) => rows,
         }
     }
 }

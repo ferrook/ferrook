@@ -9,7 +9,7 @@
 //!
 //! Network files have the units' own order, and `nnue.rs` changes it. But the
 //! build script stores the built-in network in the order for the CPUs that the
-//! engine is built for, so that it can be used where it lies in the program.
+//! engine is built for, so that engines can share it (see `shared.rs`).
 
 /// How many columns a network with threat inputs has.
 pub const COLUMNS: usize = 64_368;
