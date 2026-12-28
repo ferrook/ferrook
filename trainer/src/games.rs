@@ -34,6 +34,8 @@ use crate::board;
 pub struct Keep {
     pub max_score: i32,
     pub augment: bool,
+    /// How many plies of each game count, from its start.
+    pub first: usize,
 }
 
 /// Why positions were left out.
@@ -170,7 +172,7 @@ pub fn replay(
             GameResult::Draw => 1,
             GameResult::BlackWins => 2,
         }] += 1;
-        for (position, mv, score) in positions {
+        for (position, mv, score) in positions.into_iter().take(rules.first) {
             counts.positions += 1;
             if position.in_check() {
                 counts.in_check += 1;

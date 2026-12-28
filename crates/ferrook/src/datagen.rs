@@ -6,9 +6,11 @@
 //! evaluation network.
 //!
 //! Each game starts from the standard position, or from a random position of a
-//! book, which may hold positions of Chess960 too, followed by a few uniformly
-//! random legal moves, so that games differ. An opening that a short search
-//! already scores beyond [`OPENING_MAX_SCORE`] for either side is thrown away.
+//! book, followed by a few uniformly random legal moves, so that games differ.
+//! With `--chess960 yes` they are games of Chess960, played with the stacks
+//! that the network has for those, if any, and start from a random arrangement
+//! ([`arrangements`]) or a book's. An opening that a short search already
+//! scores beyond [`OPENING_MAX_SCORE`] for either side is thrown away.
 //! Then the engine plays both sides, searching each move to a soft limit of
 //! nodes, after which no new iteration starts, with a hard limit ten times
 //! larger. Each move is recorded with the score of the position it was played
@@ -39,6 +41,12 @@
 //! takes such positions with `--scored`, but not those whose best move
 //! captures or promotes, more than a third: a position is left out as soon as
 //! a tenth of the nodes says so.
+//!
+//! With `--late <n>`, the engine searches only `--late-nodes` from a game's
+//! ply `n` on, counted from where it took over from the random moves, and no
+//! positions are drawn from those searches: the rest of the game is played for
+//! its result alone. The trainer then leaves those plies out (`convert
+//! --first <n>`).
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -72,8 +80,8 @@ pub const DRAW_PLIES: u32 = 10;
 pub const MAX_PLIES: usize = 1_000;
 
 const USAGE: &str = "usage: ferrook datagen --out <dir> --games <n> [--threads <n>] \
-                     [--nodes <n>] [--seed <n>] [--plies <n>] [--hash <MiB>] [--book <file>] [--net <file>] \
-                     [--searched <dir>] [--take <n>]";
+                     [--nodes <n>] [--seed <n>] [--plies <n>] [--hash <MiB>] [--book <file>] [--chess960 yes] [--net <file>] \
+                     [--searched <dir>] [--take <n>] [--late <ply> [--late-nodes <n>]]";
 
 /// What `ferrook datagen` was asked to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +98,8 @@ pub struct Options {
     pub hash_megabytes: usize,
     /// A file of starting positions, one FEN or EPD per line.
     pub book: Option<PathBuf>,
+    /// Whether these are games of Chess960.
+    pub chess960: bool,
     /// The network to evaluate with, instead of the built-in one. The clean
     /// lineage's data must come from a clean network.
     pub net: Option<PathBuf>,
@@ -97,6 +107,10 @@ pub struct Options {
     pub searched: Option<PathBuf>,
     /// How many of them each move brings.
     pub take: usize,
+    /// The ply from which on a game is played for its result alone, if any.
+    pub late: Option<usize>,
+    /// The soft node limit of each move's search from there on.
+    pub late_nodes: u64,
 }
 
 impl Options {
@@ -111,9 +125,12 @@ impl Options {
             plies: 8,
             hash_megabytes: 8,
             book: None,
+            chess960: false,
             net: None,
             searched: None,
             take: 8,
+            late: None,
+            late_nodes: 400,
         };
         let mut out = None;
         let mut games = None;
@@ -136,9 +153,18 @@ impl Options {
                 "--plies" => options.plies = number()? as usize,
                 "--hash" => options.hash_megabytes = number()?.max(1) as usize,
                 "--book" => options.book = Some(PathBuf::from(value)),
+                "--chess960" => {
+                    options.chess960 = match *value {
+                        "yes" => true,
+                        "no" => false,
+                        _ => return Err(format!("--chess960 is yes or no, not {value}")),
+                    }
+                }
                 "--net" => options.net = Some(PathBuf::from(value)),
                 "--searched" => options.searched = Some(PathBuf::from(value)),
                 "--take" => options.take = number()?.max(1) as usize,
+                "--late" => options.late = Some(number()? as usize),
+                "--late-nodes" => options.late_nodes = number()?.max(1),
                 _ => return Err(format!("unknown option {name}")),
             }
         }
@@ -215,7 +241,7 @@ fn generate(options: &Options) -> io::Result<()> {
     let mut note = |line: &str| logs.iter_mut().try_for_each(|log| writeln!(log, "{line}"));
     note(&format!(
         "ferrook {} datagen: games {}, threads {}, soft nodes {} (hard {}), seed {}, random plies {}, \
-         hash {} MiB, book {} ({} positions), network {} ({:016x}){}",
+         hash {} MiB, book {} ({} positions), network {} ({:016x}){}{}",
         env!("CARGO_PKG_VERSION"),
         options.games,
         options.threads,
@@ -224,10 +250,11 @@ fn generate(options: &Options) -> io::Result<()> {
         options.seed,
         options.plies,
         options.hash_megabytes,
-        options
-            .book
-            .as_ref()
-            .map_or("none".into(), |path| path.display().to_string()),
+        match &options.book {
+            Some(path) => path.display().to_string(),
+            None if options.chess960 => "arrangements of Chess960".into(),
+            None => "none".into(),
+        },
         book.len(),
         network.name,
         network.hash,
@@ -237,6 +264,10 @@ fn generate(options: &Options) -> io::Result<()> {
                 "; {take} positions of each move's search in {}",
                 folder.display()
             )
+        }),
+        options.late.map_or(String::new(), |ply| {
+            let nodes = options.late_nodes;
+            format!("; from ply {ply} on {nodes} soft nodes, for the result alone")
         }),
     ))?;
 
@@ -476,6 +507,32 @@ fn search(
     (outcome, search.sample.take())
 }
 
+/// A start of Chess960 with random first ranks: the same for White and Black in
+/// one game of two, and one of its own for each side in the other.
+fn arrangements(rng: &mut SplitMix64) -> Position {
+    // In an order that leaves only right choices, so that each of the 960
+    // arrangements is as likely as any other: a bishop on one of the four
+    // squares of each colour, the queen and the knights on any that are free,
+    // and on the three that remain the king between the rooks.
+    let mut draw = || {
+        let mut rank = [None; 8];
+        for (piece, files) in "bbqnn".chars().zip([0x55, 0xaa, 0xff, 0xff, 0xff]) {
+            let may = |&file: &usize| files >> file & 1 == 1 && rank[file].is_none();
+            let free: Vec<usize> = (0..8).filter(may).collect();
+            rank[free[rng.below(free.len() as u64) as usize]] = Some(piece);
+        }
+        let mut last = "rkr".chars();
+        let pieces = rank.map(|piece| piece.or_else(|| last.next()));
+        pieces.into_iter().flatten().collect::<String>()
+    };
+    let white = draw();
+    let other = draw();
+    let black = if rng.below(2) == 0 { &white } else { &other };
+    let white = white.to_uppercase();
+    let fen = format!("{black}/pppppppp/8/8/8/8/PPPPPPPP/{white} w KQkq - 0 1");
+    Position::from_chess960_fen(&fen).expect("every arrangement is a legal position")
+}
+
 /// Plays one game, or returns `None` if its random opening is unusable.
 /// `searched` gets positions that its searches evaluated.
 pub fn play_game(
@@ -485,10 +542,10 @@ pub fn play_game(
     book: &[Position],
     searched: &mut Option<Searched>,
 ) -> Option<GameRecord> {
-    let mut position = if book.is_empty() {
-        Position::startpos()
-    } else {
-        book[rng.below(book.len() as u64) as usize].clone()
+    let mut position = match (book.is_empty(), options.chess960) {
+        (false, _) => book[rng.below(book.len() as u64) as usize].clone(),
+        (true, true) => arrangements(rng),
+        (true, false) => Position::startpos(),
     };
     for _ in 0..options.plies {
         let moves = position.legal_moves();
@@ -506,11 +563,13 @@ pub fn play_game(
     if let Some(searched) = searched {
         searched.new_game();
     }
-    let limits = Limits {
-        nodes: Some(options.nodes * 10),
-        soft_nodes: Some(options.nodes),
+    let limits_of = |nodes| Limits {
+        nodes: Some(nodes * 10),
+        soft_nodes: Some(nodes),
+        rearranged: options.chess960,
         ..Limits::default()
     };
+    let (limits, late_limits) = (limits_of(options.nodes), limits_of(options.late_nodes));
     histories.age();
     let (opening, _) = search(&position, &[], table, &histories, &limits, None);
     if opening.score.abs() > OPENING_MAX_SCORE {
@@ -537,11 +596,20 @@ pub fn play_game(
         {
             break GameResult::Draw;
         }
-        let sample = searched.as_mut().map(Searched::sample);
+        let late = options.late.is_some_and(|ply| moves.len() >= ply);
+        let (limits, searched) = if late {
+            (&late_limits, None)
+        } else {
+            (&limits, searched.as_mut())
+        };
+        let (sample, searched) = match searched {
+            Some(searched) => (Some(searched.sample()), Some(searched)),
+            None => (None, None),
+        };
         histories.age();
-        let (outcome, sample) = search(&position, &keys, table, &histories, &limits, sample);
-        if let (Some(searched), Some(sample)) = (searched.as_mut(), sample) {
-            searched.label(sample.into_kept(), &limits);
+        let (outcome, sample) = search(&position, &keys, table, &histories, limits, sample);
+        if let (Some(searched), Some(sample)) = (searched, sample) {
+            searched.label(sample.into_kept(), limits);
         }
         let mv = outcome
             .best_move
@@ -629,6 +697,36 @@ mod tests {
         ];
         let options = Options::parse(&args).unwrap();
         assert_eq!((options.searched, options.take), (Some("y".into()), 3));
+        assert_eq!((options.late, options.late_nodes), (None, 400));
+        assert!(!options.chess960);
+        assert!(Options::parse(&["--out", "x", "--games", "1", "--chess960", "true"]).is_err());
+        let options = Options::parse(&["--out", "x", "--games", "1", "--late", "44"]).unwrap();
+        assert_eq!(options.late, Some(44));
+    }
+
+    /// All 960 arrangements come up, each about as often as the others, and
+    /// half of the games start alike for both sides.
+    #[test]
+    fn games_start_from_every_arrangement_of_chess960() {
+        let mut rng = SplitMix64::new(960);
+        let mut seen = std::collections::HashMap::new();
+        let mut alike = 0;
+        for _ in 0..96_000 {
+            let fen = arrangements(&mut rng).to_fen();
+            let ranks: Vec<_> = fen.split([' ', '/']).collect();
+            alike += usize::from(ranks[0].to_uppercase() == ranks[7]);
+            *seen.entry(ranks[7].to_string()).or_insert(0) += 1;
+        }
+        assert_eq!(seen.len(), 960);
+        assert!(seen.values().all(|count| (50..=160).contains(count)));
+        assert!((47_000..=49_000).contains(&alike), "{alike}");
+        for rank in seen.keys() {
+            let place = |piece| rank.match_indices(piece).map(|(file, _)| file);
+            let files = |piece| place(piece).collect::<Vec<_>>();
+            let (rooks, king, bishops) = (files('R'), files('K'), files('B'));
+            assert!(rooks[0] < king[0] && king[0] < rooks[1], "{rank}");
+            assert_eq!((bishops[0] + bishops[1]) % 2, 1, "{rank}");
+        }
     }
 
     #[test]
@@ -679,23 +777,27 @@ mod tests {
             plies: 8,
             hash_megabytes: 1,
             book: None,
+            chess960: false,
             net: None,
             searched: None,
             take: 3,
+            late: None,
+            late_nodes: 50,
         };
         let mut table = TranspositionTable::new(1);
-        let play = |table: &mut TranspositionTable, searched: &mut Option<Searched>| {
+        let play_with = |options: &Options, table: &mut _, searched: &mut Option<Searched>| {
             let mut rng = SplitMix64::new(options.seed);
             (0..2)
                 .map(|_| {
                     loop {
-                        if let Some(record) = play_game(&mut rng, table, &options, &[], searched) {
+                        if let Some(record) = play_game(&mut rng, table, options, &[], searched) {
                             break record;
                         }
                     }
                 })
                 .collect::<Vec<_>>()
         };
+        let play = |table: &mut _, searched: &mut _| play_with(&options, table, searched);
         let first = play(&mut table, &mut None);
         // Positions drawn from the searches leave the games as they are.
         let mut searched = Some(Searched::new(&options, 7));
@@ -707,6 +809,18 @@ mod tests {
         let mut again = Some(Searched::new(&options, 7));
         play(&mut table, &mut again);
         assert_eq!(records, again.unwrap().records);
+        // A game goes the same way up to the ply from which on only its
+        // result counts, and nothing is drawn from there on.
+        let late = Options {
+            late: Some(12),
+            ..options.clone()
+        };
+        let mut few = Some(Searched::new(&late, 7));
+        let short = play_with(&late, &mut table, &mut few);
+        assert_eq!(first[0].start, short[0].start);
+        assert_eq!(first[0].moves[..12], short[0].moves[..12]);
+        assert_ne!(first[0].moves, short[0].moves);
+        assert!((1..=3 * 12).contains(&few.unwrap().records.len()));
         for record in &records {
             let replay = record.positions().expect("the move is legal");
             let [(_, mv, _)] = replay[..] else {

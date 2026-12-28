@@ -88,6 +88,7 @@ fn decode(
         let rules = Keep {
             max_score: DECISIVE.into(),
             augment: true,
+            first: usize::MAX,
         };
         let mut games = chunk;
         replay(&mut games, file, &rules, rng, &mut Counts::default(), take);

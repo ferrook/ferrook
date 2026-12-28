@@ -308,6 +308,15 @@ impl Network {
         bytes.extend(self.squares.iter().flat_map(|w| w.to_le_bytes()));
         bytes.extend(self.threats.iter().map(|&w| w as u8));
         bytes.extend(self.biases.iter().flat_map(|w| w.to_le_bytes()));
+        bytes.extend(self.stack_bytes());
+        bytes.resize(bytes.len().next_multiple_of(HEADER), 0);
+        bytes
+    }
+
+    /// The stacks as the file holds them: for each layer the weights of every
+    /// stack, then their biases.
+    pub fn stack_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
         for layer in 0..3 {
             for stack in &self.stacks {
                 bytes.extend(stack.weights[layer].iter().map(|&w| w as i8 as u8));
@@ -316,7 +325,6 @@ impl Network {
                 bytes.extend(stack.biases[layer].iter().flat_map(|b| b.to_le_bytes()));
             }
         }
-        bytes.resize(bytes.len().next_multiple_of(HEADER), 0);
         bytes
     }
 

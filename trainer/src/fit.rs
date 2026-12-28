@@ -68,8 +68,8 @@ pub fn on_every_core<T: Send>(items: impl Iterator<Item = T> + Send, work: impl 
 }
 
 /// What the exact stack makes of one position.
-struct Exactly {
-    output: f64,
+pub struct Exactly {
+    pub output: f64,
     /// How much a neuron's sum adds to the output, to first order, for the
     /// first two layers.
     slopes: [Vec<f64>; 2],
@@ -79,7 +79,7 @@ struct Exactly {
 /// point.
 ///
 /// [`Network::stack_inputs`]: crate::network::Network::stack_inputs
-fn read_exactly(stack: &Stack<f64>, inputs: &[u8], stacks: Stacks) -> Exactly {
+pub fn read_exactly(stack: &Stack<f64>, inputs: &[u8], stacks: Stacks) -> Exactly {
     let inputs: Vec<f64> = inputs
         .iter()
         .map(|&x| f64::from(x) / f64::from(PRODUCT))

@@ -7,11 +7,12 @@
 //! random order, ready for bullet's sequential loader.
 //!
 //! ```text
-//! convert --out <file> [--seed <n>] [--max-score <cp>] [--augment] <games file>...
+//! convert --out <file> [--seed <n>] [--max-score <cp>] [--augment] [--first <n>] <games file>...
 //! ```
 //!
 //! Which positions are kept, and what `--max-score` and `--augment` do, is
-//! described in `games.rs`.
+//! described in `games.rs`. `--first` leaves out what follows a game's first
+//! `n` plies, as after `datagen --late <n>`, whose later searches were short.
 //!
 //! The kept positions are shuffled with a Fisher–Yates shuffle driven by
 //! `--seed`, so the output depends only on the input and the options. They
@@ -31,8 +32,8 @@ mod board;
 mod games;
 mod symmetry;
 
-const USAGE: &str =
-    "usage: convert --out <file> [--seed <n>] [--max-score <cp>] [--augment] <games file>...";
+const USAGE: &str = "usage: convert --out <file> [--seed <n>] [--max-score <cp>] [--augment] \
+                     [--first <n>] <games file>...";
 
 struct Options {
     out: String,
@@ -48,6 +49,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         keep: Keep {
             max_score: 3_000,
             augment: false,
+            first: usize::MAX,
         },
         inputs: Vec::new(),
     };
@@ -58,6 +60,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--out" => options.out = value()?.clone(),
             "--seed" => options.seed = value()?.parse().map_err(|_| "--seed needs a number")?,
             "--augment" => options.keep.augment = true,
+            "--first" => {
+                options.keep.first = value()?.parse().map_err(|_| "--first needs a number")?
+            }
             "--max-score" => {
                 options.keep.max_score =
                     value()?.parse().map_err(|_| "--max-score needs a number")?

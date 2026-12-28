@@ -107,6 +107,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         keep: Keep {
             max_score: 3_000,
             augment: false,
+            first: usize::MAX,
         },
         data: Vec::new(),
         games: Vec::new(),
@@ -492,6 +493,7 @@ mod tests {
             keep: Keep {
                 max_score: 3_000,
                 augment: false,
+                first: usize::MAX,
             },
             data: Vec::new(),
             games: Vec::new(),

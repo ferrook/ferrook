@@ -58,6 +58,10 @@ name = "pool"
 path = "src/pool.rs"
 
 [[bin]]
+name = "stacks"
+path = "src/stacks.rs"
+
+[[bin]]
 name = "train"
 path = "src/train.rs"
 required-features = ["train"]
