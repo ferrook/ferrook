@@ -115,6 +115,9 @@ pub struct Limits {
     /// Whether castling is printed as the king's move to its rook's square:
     /// the UCI_Chess960 option.
     pub chess960: bool,
+    /// Whether the game began from another arrangement of the pieces than the
+    /// usual one: the network may have stacks of its own for that.
+    pub rearranged: bool,
 }
 
 /// How long the search may run.

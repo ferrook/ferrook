@@ -46,6 +46,7 @@ use std::time::SystemTime;
 use ferrook_core::threats::{self, ThreatList};
 use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 
+use crate::chess960::fnv1a;
 use crate::eval::Score;
 use crate::memory::{Pages, Rows};
 use crate::{order, shared, simd};
@@ -265,6 +266,9 @@ pub struct Network {
     /// In a network of format 2, the dense layers after the accumulator,
     /// which then take the place of the output layers.
     stacks: Option<Stacks>,
+    /// The stacks for games of Chess960, in a network that has others for
+    /// them.
+    chess960: Option<Stacks>,
     /// In a network with threat inputs, their int8 columns: the threats,
     /// then the pawn pairs (`ferrook_core::threats`); none otherwise.
     threat_weights: Rows<Layer8>,
@@ -442,9 +446,11 @@ impl Network {
     /// a side whose opponent has neither queen nor rook, then for one whose
     /// opponent has a rook, but no queen, then for one whose opponent has a
     /// queen; 1 at byte 61 if the threat and pawn-pair weights stand at twice
-    /// QA, which a network with stacks may have; and at byte 62, only in the
+    /// QA, which a network with stacks may have; at byte 62, only in the
     /// engine's own copy of its network, how [`order`] has ordered those that
-    /// feed every unit. Every field must be one this engine runs.
+    /// feed every unit; and 1 at byte 63 if a second set of stacks, the one for
+    /// games of Chess960, follows the padding, and padding again. Every field
+    /// must be one this engine runs.
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
@@ -549,9 +555,14 @@ impl Network {
             lanes @ (2 | 4) if threat_inputs && fed == HIDDEN => usize::from(lanes),
             other => return Err(format!("threat weights in an order for {other} lanes")),
         };
-        if bytes[60] != 0 || bytes[63] != 0 {
-            return Err("header bytes 60 and 63, which are unused, are not zero".into());
+        if bytes[60] != 0 {
+            return Err("header byte 60, which is unused, is not zero".into());
         }
+        let two_sets = match bytes[63] {
+            0 => false,
+            1 if format == FORMAT_STACKS => true,
+            other => return Err(format!("a flag of {other} for the stacks of Chess960")),
+        };
         let outputs = usize::from(word(44));
         if !(1..=MAX_OUTPUT_BUCKETS).contains(&outputs) {
             return Err(format!("{outputs} output buckets"));
@@ -579,8 +590,9 @@ impl Network {
         } else {
             2 * outputs * (2 * HIDDEN + 1)
         };
-        let length = HEADER
+        let one_set = HEADER
             + (2 * (bucketed * HIDDEN + HIDDEN) + threat_bytes + output_bytes).next_multiple_of(64);
+        let length = one_set + usize::from(two_sets) * output_bytes.next_multiple_of(64);
         if bytes.len() != length {
             return Err(format!(
                 "a network of {bucket_count} buckets has {length} bytes, not {}",
@@ -659,44 +671,47 @@ impl Network {
                 Rows::Own(rows)
             }
         };
-        let (output_weights, output_bias, stacks) = if format == FORMAT_STACKS {
-            let mut rest = &rest[2 * HIDDEN..];
-            let mut bytes = |count: usize| -> Box<[i8]> {
-                let (taken, left) = rest.split_at(count);
-                rest = left;
-                taken.iter().map(|&byte| byte as i8).collect()
+        let (output_weights, output_bias, stacks, chess960) = if format == FORMAT_STACKS {
+            let read = |mut rest: &[u8]| {
+                let mut take = |count: usize| -> Box<[i8]> {
+                    let (taken, left) = rest.split_at(count);
+                    rest = left;
+                    taken.iter().map(|&byte| byte as i8).collect()
+                };
+                let first_weights = take(outputs * first * HIDDEN);
+                let first_bias = words(&take(4 * outputs * first));
+                let second_weights = take(outputs * second * read_by_second);
+                let second_bias = words(&take(4 * outputs * second));
+                let output_weights = take(outputs * read_by_output);
+                let output_bias = words(&take(4 * outputs));
+                let grouped = ((first, second) == (16, 32)).then(|| Grouped {
+                    first: grouped(&first_weights, HIDDEN, first),
+                    second: grouped(&second_weights, read_by_second, second),
+                });
+                Stacks {
+                    grouped,
+                    first,
+                    second,
+                    dual,
+                    skip,
+                    first_weights,
+                    first_bias,
+                    second_weights,
+                    second_bias,
+                    output_weights,
+                    output_bias,
+                }
             };
-            let first_weights = bytes(outputs * first * HIDDEN);
-            let first_bias = words(&bytes(4 * outputs * first));
-            let second_weights = bytes(outputs * second * read_by_second);
-            let second_bias = words(&bytes(4 * outputs * second));
-            let output_weights = bytes(outputs * read_by_output);
-            let output_bias = words(&bytes(4 * outputs));
-            let grouped = ((first, second) == (16, 32)).then(|| Grouped {
-                first: grouped(&first_weights, HIDDEN, first),
-                second: grouped(&second_weights, read_by_second, second),
-            });
-            let stacks = Stacks {
-                grouped,
-                first,
-                second,
-                dual,
-                skip,
-                first_weights,
-                first_bias,
-                second_weights,
-                second_bias,
-                output_weights,
-                output_bias,
-            };
-            (Box::default(), Box::default(), Some(stacks))
+            let standard = read(&rest[2 * HIDDEN..]);
+            let chess960 = two_sets.then(|| read(&bytes[one_set..]));
+            (Box::default(), Box::default(), Some(standard), chess960)
         } else {
             let output_weights: Box<[[Layer; 2]]> =
                 (0..outputs).map(|_| [layer(), layer()]).collect();
             let output_bias: Box<[i16]> = (0..outputs)
                 .map(|_| values.next().expect("the length was checked"))
                 .collect();
-            (output_weights, output_bias, None)
+            (output_weights, output_bias, None, None)
         };
         let network = Network {
             name: name.to_string(),
@@ -719,6 +734,7 @@ impl Network {
             outputs,
             scale: i32::from(scale),
             stacks,
+            chess960,
             threat_weights,
         };
         network.check_bounds()?;
@@ -768,7 +784,7 @@ impl Network {
         // A stack layer's sum is a bias, in the first layer twice one, plus at
         // most HIDDEN products of a byte and an int8 weight, under 2^25: biases
         // within 2^24 keep it far from overflowing 32 bits.
-        if let Some(stacks) = &self.stacks {
+        for stacks in self.stacks.iter().chain(&self.chess960) {
             let biases = stacks
                 .first_bias
                 .iter()
@@ -785,6 +801,13 @@ impl Network {
     /// [`ThreatSums`]).
     pub fn has_threats(&self) -> bool {
         !self.threat_weights.is_empty()
+    }
+
+    /// The stacks, if the network has any, for games that began from the usual
+    /// position or from another arrangement.
+    fn stacks_for(&self, rearranged: bool) -> Option<&Stacks> {
+        let own = self.chess960.as_ref().filter(|_| rearranged);
+        own.or(self.stacks.as_ref())
     }
 
     /// The output bucket of a position of `pieces` pieces, kings included.
@@ -851,13 +874,6 @@ fn words(bytes: &[i8]) -> Box<[i32]> {
         .iter()
         .map(|word| i32::from_le_bytes(word.map(|byte| byte as u8)))
         .collect()
-}
-
-/// The 64-bit FNV-1a hash of `bytes` (Fowler, Noll and Vo).
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// The heaviest piece that a side has left besides its king, as far as sets
@@ -1069,16 +1085,16 @@ impl Accumulator {
     }
 
     /// The evaluation for the side to move in `position`, which this
-    /// accumulator belongs to: [`Accumulator::evaluate`], or in a network
-    /// with threat inputs [`Accumulator::evaluate_with`] their sums for
-    /// `position` taken afresh.
+    /// accumulator belongs to, in standard chess: [`Accumulator::evaluate`],
+    /// or in a network with threat inputs [`Accumulator::evaluate_with`] their
+    /// sums for `position` taken afresh.
     pub fn evaluate_position(&self, network: &Network, position: &Position) -> Score {
         let (side, pieces) = (position.side_to_move(), position.occupied().count());
         if network.has_threats() {
             let sums = ThreatSums::new(network, &threats::Board::from_position(position));
-            self.evaluate_with(network, &sums, side, pieces)
+            self.evaluate_with(network, &sums, side, pieces, false)
         } else {
-            self.evaluate(network, side, pieces)
+            self.evaluate(network, side, pieces, false)
         }
     }
 
@@ -1091,9 +1107,10 @@ impl Accumulator {
         sums: &ThreatSums,
         side: Color,
         pieces: u32,
+        rearranged: bool,
     ) -> Score {
         let bucket = network.bucket(pieces);
-        if let Some(stacks) = &network.stacks {
+        if let Some(stacks) = network.stacks_for(rearranged) {
             return self.evaluate_stacks(network, stacks, Some(sums), side, bucket);
         }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
@@ -1108,13 +1125,14 @@ impl Accumulator {
     }
 
     /// The network's output in centipawns, for `side` to move in a position
-    /// of `pieces` pieces, kings included, which pick the output bucket.
+    /// of `pieces` pieces, kings included, which pick the output bucket, in a
+    /// game of Chess960 or not.
     ///
     /// [`simd::dot`] sums the terms exactly in 64 bits, where even the
     /// widest network's largest output is far from overflowing.
-    pub fn evaluate(&self, network: &Network, side: Color, pieces: u32) -> Score {
+    pub fn evaluate(&self, network: &Network, side: Color, pieces: u32, rearranged: bool) -> Score {
         let bucket = network.bucket(pieces);
-        if let Some(stacks) = &network.stacks {
+        if let Some(stacks) = network.stacks_for(rearranged) {
             return self.evaluate_stacks(network, stacks, None, side, bucket);
         }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
@@ -1483,6 +1501,8 @@ mod tests {
     use ferrook_core::STARTPOS_FEN;
     use ferrook_core::rng::SplitMix64;
 
+    use crate::chess960;
+
     static NETWORK: LazyLock<Arc<Network>> = LazyLock::new(|| Arc::clone(&BUILT_IN_NETWORK));
 
     const FENS: &[&str] = &[
@@ -1697,6 +1717,46 @@ mod tests {
         let length = bytes.len().next_multiple_of(64);
         bytes.resize(length, 0);
         bytes
+    }
+
+    #[test]
+    fn games_of_chess960_have_stacks_of_their_own() {
+        // The same hidden layer with one set of stacks, with another, and with
+        // both.
+        let base = synthetic_bytes(&KB4, 4, true, 8, 7);
+        let base = with_threat_columns(&base, |column, row| {
+            ((column * 13 + row * 5) % 127) as i8 - 63
+        });
+        let [one, other] = [8, 9].map(|seed| with_flagged_stacks(&base, (16, 32), 3, 60, seed));
+        let columns = threats::THREATS + threats::PAIRS;
+        let start = HEADER + 2 * (4 * 768 + 1) * HIDDEN + columns * HIDDEN;
+        let mut both = one.clone();
+        let small = chess960::file(&other[start..], chess960::fnv1a(&one[HEADER..]));
+        chess960::join(&mut both, &small).unwrap();
+        for (what, value) in [("one set, not two", 0), ("a flag of 2", 2)] {
+            let mut broken = both.clone();
+            broken[63] = value;
+            assert!(Network::from_bytes(&broken, what).is_err(), "{what}");
+        }
+        let networks = [one, other, both].map(|file| Network::from_bytes(&file, "it").unwrap());
+        let [one, other, both] = &networks;
+        let (mut differ, mut seen) = (0, 0);
+        for position in random_positions(&[FENS, KING_FENS].concat(), 11, 2, 20) {
+            let accumulator = Accumulator::new(both, &position);
+            let sums = ThreatSums::new(both, &threats::Board::from_position(&position));
+            let (side, pieces) = (position.side_to_move(), position.occupied().count());
+            let evaluate = |network: &Network, chess960| {
+                accumulator.evaluate_with(network, &sums, side, pieces, chess960)
+            };
+            let fen = position.to_fen();
+            assert_eq!(evaluate(both, false), evaluate(one, false), "{fen}");
+            assert_eq!(evaluate(both, true), evaluate(other, false), "{fen}");
+            // A network with one set has it for both.
+            assert_eq!(evaluate(one, true), evaluate(one, false), "{fen}");
+            differ += usize::from(evaluate(both, true) != evaluate(both, false));
+            seen += 1;
+        }
+        assert!(differ > seen / 2, "{differ} of {seen}");
     }
 
     /// The stacks' output written again from [`Stacks`]'s definition, apart
@@ -2081,7 +2141,7 @@ mod tests {
                 seen[bucket] = true;
                 let expected = 1_000 * (bucket as i64 + 1) * 400 / i64::from(QA * QB);
                 let accumulator = Accumulator::new(&network, position);
-                let score = accumulator.evaluate(&network, position.side_to_move(), pieces);
+                let score = accumulator.evaluate(&network, position.side_to_move(), pieces, false);
                 assert_eq!(
                     i64::from(score),
                     expected,
@@ -2298,8 +2358,8 @@ mod tests {
                 let mut total = 0i64;
                 for _ in 0..rounds {
                     for (accumulator, side, pieces) in &ready {
-                        let score =
-                            std::hint::black_box(accumulator).evaluate(network, *side, *pieces);
+                        let score = std::hint::black_box(accumulator)
+                            .evaluate(network, *side, *pieces, false);
                         total += i64::from(score);
                     }
                 }
@@ -2378,6 +2438,7 @@ mod tests {
                 &network,
                 position.side_to_move(),
                 pieces,
+                false,
             );
             let (exact, float) = stack_reference(&network, &position);
             eprintln!(
@@ -2405,9 +2466,9 @@ mod tests {
         for position in &positions {
             let side = position.side_to_move();
             let pieces = position.occupied().count();
-            let ea = f64::from(Accumulator::new(&a, position).evaluate(&a, side, pieces));
+            let ea = f64::from(Accumulator::new(&a, position).evaluate(&a, side, pieces, false));
             let accumulator = Accumulator::new(&b, position);
-            let eb = f64::from(accumulator.evaluate(&b, side, pieces));
+            let eb = f64::from(accumulator.evaluate(&b, side, pieces, false));
             let bucket = ((pieces as usize).saturating_sub(2) / 4).min(7);
             by_bucket[bucket].push((ea, eb));
             by_bucket[8].push((ea, eb));
@@ -2620,7 +2681,8 @@ mod tests {
         let mut changed = 0;
         for position in random_positions(&[FENS, KING_FENS].concat(), 19, 2, 50) {
             let (side, pieces) = (position.side_to_move(), position.occupied().count());
-            let expected = Accumulator::new(&plain, &position).evaluate(&plain, side, pieces);
+            let expected =
+                Accumulator::new(&plain, &position).evaluate(&plain, side, pieces, false);
             let fen = position.to_fen();
             assert_eq!(
                 Accumulator::new(&zero, &position).evaluate_position(&zero, &position),
@@ -2660,7 +2722,11 @@ mod tests {
                 }
                 reference.sides[perspective.index()] = Layer(sums.map(|s| s.clamp(0, QA) as i16));
             }
-            assert_eq!(engine, reference.evaluate(&random, side, pieces), "{fen}");
+            assert_eq!(
+                engine,
+                reference.evaluate(&random, side, pieces, false),
+                "{fen}"
+            );
             changed += usize::from(engine != expected);
         }
         assert!(
@@ -2721,6 +2787,7 @@ mod tests {
                 &network,
                 position.side_to_move(),
                 pieces,
+                false,
             );
             let expected = 813 * (bucket as Score + 1) * 400 / 8128;
             assert_eq!(score, expected, "{}", position.to_fen());
@@ -2783,6 +2850,7 @@ mod tests {
                 &stacked,
                 position.side_to_move(),
                 position.occupied().count(),
+                false,
             )
         };
         let eval = |position: &Position| {
@@ -2790,6 +2858,7 @@ mod tests {
                 &network,
                 position.side_to_move(),
                 position.occupied().count(),
+                false,
             )
         };
         for position in random_positions(&[FENS, KING_FENS].concat(), 6, 3, 40) {
@@ -2866,6 +2935,7 @@ mod tests {
                     network,
                     position.side_to_move(),
                     position.occupied().count(),
+                    false,
                 );
                 assert!(score > 100, "{}, {fen}: {score}", network.name);
             }
@@ -3057,7 +3127,7 @@ mod tests {
         };
         // (2 * HIDDEN * QA² * 128 / QA) * 400 / (QA * QB) = 1,600 * HIDDEN.
         assert_eq!(
-            accumulator.evaluate(&network, Color::White, 32),
+            accumulator.evaluate(&network, Color::White, 32, false),
             1_600 * HIDDEN as Score
         );
     }

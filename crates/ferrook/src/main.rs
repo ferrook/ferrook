@@ -17,6 +17,8 @@
 
 mod bench;
 mod chances;
+#[allow(dead_code)] // The small file is the build script's and the trainer's part.
+mod chess960;
 mod cpu;
 mod datagen;
 mod eval;

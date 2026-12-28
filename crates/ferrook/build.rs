@@ -17,11 +17,16 @@
 //! or, if that is not set, downloads the network from the release of the
 //! crate's version on GitHub with `curl` or `wget`. Such a file must have the
 //! SHA-256 that `networks/default.sha256` gives.
+//! `networks/default-chess960.bin` holds what the network uses in games of
+//! Chess960 alone (see `src/chess960.rs`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{env, fs};
 
+#[allow(dead_code)] // Writing the file is the trainer's part.
+#[path = "src/chess960.rs"]
+mod chess960;
 #[path = "src/order.rs"]
 mod order;
 #[allow(dead_code)] // Packing is the trainer's part.
@@ -32,10 +37,12 @@ mod sha256;
 
 const NETWORK: &str = "networks/default.bin";
 const HASH: &str = "networks/default.sha256";
+const CHESS960: &str = "networks/default-chess960.bin";
 
 fn main() {
-    let sources = ["build.rs", "src/order.rs", "src/packed.rs", "src/sha256.rs"];
-    for file in sources.into_iter().chain([HASH]) {
+    let sources = ["chess960", "order", "packed", "sha256"].map(|name| format!("src/{name}.rs"));
+    let files = sources.iter().map(String::as_str);
+    for file in files.chain(["build.rs", HASH, CHESS960]) {
         println!("cargo::rerun-if-changed={file}");
     }
     println!("cargo::rerun-if-env-changed=FERROOK_NETWORK");
@@ -53,19 +60,18 @@ fn main() {
     if packed::is_packed(&network) {
         network = packed::unpack(&network).expect("the built-in network is whole");
     }
-    let hash = fnv1a(network.get(64..).unwrap_or_default());
+    if !network.is_empty() {
+        let stacks = fs::read(CHESS960).expect("read the stacks for Chess960");
+        if let Err(why) = chess960::join(&mut network, &stacks) {
+            panic!("{CHESS960}: {why}");
+        }
+    }
+    let hash = chess960::fnv1a(network.get(64..).unwrap_or_default());
     fs::write(out_dir.join("default.hash"), hash.to_string()).expect("write the hash");
     order::reorder(&mut network, lanes());
-    let key = fnv1a(&network);
+    let key = chess960::fnv1a(&network);
     fs::write(out_dir.join("default.key"), key.to_string()).expect("write the key");
     fs::write(out_dir.join("default.nnue"), network).expect("write the network");
-}
-
-/// The 64-bit FNV-1a hash of `bytes` (Fowler, Noll and Vo).
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// How many 16-byte lanes the registers have in which the engine adds up threat

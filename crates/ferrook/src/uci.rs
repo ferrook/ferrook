@@ -97,6 +97,8 @@ pub fn run() {
 
 struct Engine {
     position: Position,
+    /// Whether the game began from the usual starting position.
+    usual_start: bool,
     /// The keys of the game's positions before the current one, oldest
     /// first.
     history: Vec<u64>,
@@ -235,6 +237,7 @@ impl Engine {
     fn new() -> Engine {
         Engine {
             position: Position::startpos(),
+            usual_start: true,
             history: Vec::new(),
             table: Some(TranspositionTable::new(DEFAULT_HASH)),
             histories: Some(vec![Histories::new()]),
@@ -394,6 +397,7 @@ impl Engine {
                 return;
             }
         };
+        self.usual_start = position == Position::startpos();
         let mut history = Vec::new();
         if rest.first() == Some(&"moves") {
             for text in &rest[1..] {
@@ -423,6 +427,7 @@ impl Engine {
         limits.show_wdl = self.show_wdl;
         limits.multi_pv = self.multi_pv;
         limits.chess960 = self.chess960;
+        limits.rearranged = self.chess960 && !self.usual_start;
         self.stop.store(false, Ordering::Relaxed);
         self.pondering.store(limits.ponder, Ordering::Relaxed);
         // The main search's thread starts first, and waits for its task: where

@@ -516,6 +516,32 @@ fn castles_onto_the_rook_in_chess960() {
     assert!(refused.last().unwrap().contains("castling"), "{refused:?}");
 }
 
+/// A game from another arrangement of the pieces is evaluated in its own way,
+/// one from the usual start is not, though the GUI calls it Chess960.
+#[test]
+fn evaluates_other_arrangements_in_their_own_way() {
+    let score = |engine: &mut Engine, position: &str| {
+        engine.send("ucinewgame");
+        engine.send(&format!("position {position}"));
+        engine.send("go depth 1");
+        let lines = engine.until("bestmove");
+        let line = lines.iter().rfind(|line| line.contains(" score ")).unwrap();
+        let words = line.split(' ').skip_while(|&word| word != "score");
+        words.take(3).collect::<Vec<_>>().join(" ")
+    };
+    let positions = [
+        "startpos moves e2e4",
+        "fen rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1 moves e2e4",
+        "fen bqnbrknr/pppppppp/8/8/8/8/PPPPPPPP/BQNBRKNR w - - 0 1",
+    ];
+    let mut engine = Engine::start();
+    let off = positions.map(|position| score(&mut engine, position));
+    engine.send("setoption name UCI_Chess960 value true");
+    let on = positions.map(|position| score(&mut engine, position));
+    assert_eq!(off[..2], on[..2]);
+    assert_ne!(off[2], on[2]);
+}
+
 #[test]
 fn quits_even_during_a_search() {
     let mut engine = Engine::start();

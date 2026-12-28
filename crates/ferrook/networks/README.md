@@ -1,6 +1,6 @@
 # Ferrook's networks
 
-`default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another), packed (`crates/ferrook/src/packed.rs`): the build unpacks it, and the trainer's `pack --plain` makes of it the network file described here. `clean.bin` is the clean lineage's latest network, for `EvalFile`. `default.sha256` is the hash of `default.bin` as `shasum -a 256` prints it, by which the build script of the published crate knows the network that it downloads. Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
+`default.bin` is the network built into the engine (`crates/ferrook/src/nnue.rs` reads it; the UCI option `EvalFile` loads another), packed (`crates/ferrook/src/packed.rs`): the build unpacks it, and the trainer's `pack --plain` makes of it the network file described here. `clean.bin` is the clean lineage's latest network, for `EvalFile`. `default-chess960.bin` holds what the built-in network uses in games of Chess960 alone. `default.sha256` is the hash of `default.bin` as `shasum -a 256` prints it, by which the build script of the published crate knows the network that it downloads. Every network Ferrook ships records here its lineage, its data and how it was trained. The trainer and the two lineages are described in `trainer/README.md`.
 
 A network file is a 64-byte header (the magic `FRKN`, the format version, the input buckets and their layout, mirroring, the widths and the quantisation; `trainer/src/netfile.rs` describes it and `nnue.rs` checks it) followed by the weights as bullet saves them, or as they were finished afterwards, which the entry then says. Each entry gives the file's checksum and, where the weights are bullet's (`quantised.bin`), their own; the hash the engine logs for a network (FNV-1a) covers only the weights. Networks trained before the header existed were repacked with `pack --buckets none`, their weights unchanged.
 
@@ -17,6 +17,15 @@ A network file is a 64-byte header (the magic `FRKN`, the format version, the in
 - **Finished** by the trainer's `finish`: the mean of the weights at the third part's superbatches 780, 800 and so on to 1,000, rounded weight by weight (`--per-stack 0 --coarse 0`), as they have learned with that.
 - **Tested:** against the network before it, the same engine otherwise: +26.50 ± 6.99 at 8+0.08 (2,430 games), +29.08 ± 7.06 at 40+0.4 (2,096 games).
 - **Licence of the data:** Contains information from the Leela Chess Zero training data and from the data sets named above and in the entry below, which are made available here under the [Open Database License (ODbL)](https://opendatacommons.org/licenses/odbl/1-0/); individual contents are under the [Database Contents License](https://opendatacommons.org/licenses/dbcl/1-0/). The processing method is the source of `trainer/`.
+
+## Its stacks for Chess960: `default-chess960.bin`
+
+- **What it is:** a second set of the current network's stacks, the small layers behind its hidden layer, for games of Chess960 alone. With the usual stacks, its evaluations of games from other arrangements were wrong in the same ways again and again. The hidden layer serves both kinds, and standard chess is played as without the second set. The build puts it behind the network's own stacks (`crates/ferrook/src/chess960.rs` describes the file).
+- **Lineage:** fast, as the network's: it learned from games that the engine played with that network, and from their results.
+- **File:** 75,824 bytes, SHA-256 `4d48cfad8df5df25e7ad1ff5cf53966b25eec777584e78d65822357b4476e498`, made for the network logged as `4d67de5d59fe2336`; with both built in, the engine logs `ca6b838e4eeeacd3`.
+- **Data:** 192,000 games from random arrangements, in half of them another for Black than for White, and five to eight random plies (`datagen --searched <folder> --take 4 --nodes 3000 --late 44`; the starts came from a file then, `--chess960 yes` makes them now). Their first 44 plies gave 6,172,014 quiet positions (`convert --first 44`), their searches 16,782,065 more.
+- **Training:** `stacks --passes 18 --rate 0.003 <network> <out> default-chess960.bin <games>:3:0.3 <searched>:1:0`: seven minutes on 16 cores of an EPYC. The first of the eight stacks, for at most five pieces, got next to no positions and stayed as it was.
+- **Tested:** In games of Chess960 the set gained +47.64 ± 10.13 Elo at 8+0.08 (1,688 games) and +45.04 ± 15.59 at 40+0.4 (574 games).
 
 ## Clean lineage: clean-kb12-ls8-thr-k256-sb640
 

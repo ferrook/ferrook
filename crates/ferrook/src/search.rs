@@ -2494,6 +2494,7 @@ impl<'a> Search<'a> {
         }
         let (side, pieces) = (position.side_to_move(), position.occupied().count());
         let accumulator = &self.accumulators[ply];
+        let rearranged = self.limits.rearranged;
         let score = match self.threat_sums.get(ply) {
             Some(sums) => {
                 #[cfg(test)]
@@ -2503,9 +2504,9 @@ impl<'a> Search<'a> {
                     "threat sums at ply {ply}: {}",
                     position.to_fen()
                 );
-                accumulator.evaluate_with(&self.network, sums, side, pieces)
+                accumulator.evaluate_with(&self.network, sums, side, pieces, rearranged)
             }
-            None => accumulator.evaluate(&self.network, side, pieces),
+            None => accumulator.evaluate(&self.network, side, pieces, rearranged),
         };
         score.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
