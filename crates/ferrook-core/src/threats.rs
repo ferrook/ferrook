@@ -471,14 +471,21 @@ impl Board {
     pub fn threats_of_both(&self, mut input: impl FnMut([usize; 2])) {
         let numberings = self.numberings();
         let occupied = self.occupied();
-        let victims = occupied & !self.kings();
-        for from in victims {
-            let attacker = self.at(from);
-            for to in reach(attacker, from, occupied) & victims {
-                let victim = self.at(to);
-                if kept(attacker.kind(), victim.kind()) {
-                    let entry = entry((attacker, from), (victim, to));
-                    input(numberings.map(|numbering| numbering.input(entry)));
+        // Kind by kind, as the processor foresees the same way through `reach`
+        // many times better than one that changes with every piece.
+        for kind in KINDS {
+            let victims = (KINDS.into_iter())
+                .filter(|&victim| kept(kind, victim))
+                .fold(Bitboard::EMPTY, |all, victim| {
+                    all | self.by_kind[victim.index()]
+                });
+            for color in Color::ALL {
+                let attacker = Piece::new(color, kind);
+                for from in self.by_kind[kind.index()] & self.by_color[color.index()] {
+                    for to in reach(attacker, from, occupied) & victims {
+                        let entry = entry((attacker, from), (self.at(to), to));
+                        input(numberings.map(|numbering| numbering.input(entry)));
+                    }
                 }
             }
         }
@@ -489,12 +496,12 @@ impl Board {
     pub fn pairs_of_both(&self, mut input: impl FnMut([usize; 2])) {
         let numberings = self.numberings();
         let pawns = self.pawns();
+        let mut others = pawns;
         for a in pawns {
-            for b in LIST_TABLES.near_files[a.index()] & pawns {
-                if a.index() < b.index() {
-                    let entry = entry((self.at(a), a), (self.at(b), b));
-                    input(numberings.map(|numbering| numbering.input(entry)));
-                }
+            others = others.without(a);
+            for b in LIST_TABLES.near_files[a.index()] & others {
+                let entry = entry((self.at(a), a), (self.at(b), b));
+                input(numberings.map(|numbering| numbering.input(entry)));
             }
         }
     }
