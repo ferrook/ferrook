@@ -1,3 +1,7 @@
+// Ferrook, a UCI chess engine.
+// Copyright (C) 2026 The Ferrook developers
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! The first layer on an NVIDIA card, in kernels of the trainer's own
 //! (`first.cu`), with `--own-kernels`.
 //!

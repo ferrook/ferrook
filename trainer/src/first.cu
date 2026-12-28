@@ -1,3 +1,7 @@
+// Ferrook, a UCI chess engine.
+// Copyright (C) 2026 The Ferrook developers
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // The first layer on an NVIDIA card. `first.rs` says what these kernels are
 // for, puts the sizes in front of them and launches them in this order.
 //
