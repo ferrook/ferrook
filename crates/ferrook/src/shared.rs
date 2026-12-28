@@ -20,8 +20,8 @@
 //! copy of the node that it starts on.
 //!
 //! That engines can share a network was probably Monty's idea. Viridithas,
-//! Stockfish and others do so, and GaiaChess by nearly the same means, as the
-//! clean-room reader of M7 found.
+//! Stockfish, Coda and others do so, and GaiaChess and Incipit by nearly the
+//! same means, as the clean-room reader of M7 found.
 
 /// `bytes` of the program where all engines of this user share them, for as
 /// long as this process runs; or `None` where the system cannot do so without

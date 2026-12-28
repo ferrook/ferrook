@@ -1,3 +1,7 @@
+# Ferrook, a UCI chess engine.
+# Copyright (C) 2026 The Ferrook developers
+# SPDX-License-Identifier: GPL-3.0-or-later
+
 # Runs the memory's tests and the engine as an account that may lock pages in
 # memory, as Windows gives large pages only to such accounts. This is for the
 # CI's machines: it adds an account and changes the machine's list of rights.

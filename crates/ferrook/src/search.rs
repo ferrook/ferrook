@@ -2359,7 +2359,10 @@ impl<'a> Search<'a> {
     /// the singular extensions went by the iteration's depth in steps (2022),
     /// in Stockfish the least depth of the singular test was lower in deep
     /// iterations (15.1 to 17.1), and in Cosette the depth limits of two
-    /// pruning rules grow with the iteration's depth.
+    /// pruning rules grow with the iteration's depth. Nearest is Coda, where
+    /// the margins of reverse futility pruning and ProbCut and the reductions
+    /// have gone with that depth in a line since June 2026, and two more rules
+    /// since September.
     fn by_depth(&self, short: i32, long: i32) -> i32 {
         short + (((long - short) * self.far + 8) >> 4)
     }
@@ -2399,14 +2402,14 @@ impl<'a> Search<'a> {
     /// The correction learnt for `position` at `ply`, in centipawns: the
     /// weighted sum of what the tables hold for its side to move and its pawn
     /// structure, each side's other pieces, both sides' knights and bishops,
-    /// the squares of both kings (found in no other engine), the last two
-    /// moves, and the last and fourth-last move (as in Stockfish, Reckless and
-    /// PlentyChess) (CPW, "Static Evaluation Correction History"; the M4
-    /// clean-room report found keys for the pieces other than pawns, one per
-    /// colour, and for the last moves in Weiss, Stockfish, Reckless and
-    /// Viridithas, and for the minor pieces in Weiss, Stockfish and
-    /// Viridithas). Each table learns from the error left after the correction,
-    /// so together they settle where it is right, whatever their weights.
+    /// the squares of both kings (as in Leorik), the last two moves, and the
+    /// last and fourth-last move (as in Stockfish, Reckless and PlentyChess)
+    /// (CPW, "Static Evaluation Correction History"; the M4 clean-room report
+    /// found keys for the pieces other than pawns, one per colour, and for the
+    /// last moves in Weiss, Stockfish, Reckless and Viridithas, and for the
+    /// minor pieces in Weiss, Stockfish and Viridithas). Each table learns from
+    /// the error left after the correction, so together they settle where it is
+    /// right, whatever their weights.
     fn correction(&self, position: &Position, ply: usize) -> Score {
         let corrections = &self.histories.corrections;
         let [pawns, white, black, minor, kings] = corrections

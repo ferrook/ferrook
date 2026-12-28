@@ -33,15 +33,16 @@
 //!
 //! What a move loses on its way, the engine sees itself, by the clock that the
 //! next `go` brings (the clean-room reader of M7 found this in Minic; RubiChess
-//! measured it before). Until then it takes the Move Overhead option for it,
-//! which also says what a single move may lose at most, or twice the usual delay
-//! if that is more. Where the increment pays for the delay, it comes off each
-//! move's share once. What it does not pay for adds up. Up to a time control,
-//! the delays of all moves still to play come off the clock first. In a game of
-//! unknown length a share s becomes s² / (s + r), r being the delay of a few
-//! moves, so that a large share loses little of itself and a small one most.
-//! (Other programs keep back the delays of several moves, too, in other forms:
-//! Stockfish, Weiss, Berserk, Integral and Minic.)
+//! measured it before, and Incipit, Cadence and others measure it, too). Until
+//! then it takes the Move Overhead option for it, which also says what a single
+//! move may lose at most, or twice the usual delay if that is more. Where the
+//! increment pays for the delay, it comes off each move's share once. What it
+//! does not pay for adds up. Up to a time control, the delays of all moves
+//! still to play come off the clock first. In a game of unknown length a share
+//! s becomes s² / (s + r), r being the delay of a few moves, so that a large
+//! share loses little of itself and a small one most. (Other programs keep back
+//! the delays of several moves, too, in other forms: Stockfish, Weiss, Berserk,
+//! Integral and Minic.)
 //!
 //! Of an iteration that does not finish, at most a better move is kept, so the
 //! search does not start one that is unlikely to finish: see
