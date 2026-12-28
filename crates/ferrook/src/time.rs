@@ -35,9 +35,10 @@
 //! next `go` brings (the clean-room reader of M7 found this in Minic; RubiChess
 //! measured it before). Until then it takes the Move Overhead option for it,
 //! which also says what a single move may lose at most, or twice the usual delay
-//! if that is more. Where an increment or a time control pays for the delay, it
-//! comes off each move's share once. Otherwise it adds up over a game of unknown
-//! length: then a share s becomes s² / (s + r), r being the delay of a few
+//! if that is more. Where the increment pays for the delay, it comes off each
+//! move's share once. What it does not pay for adds up. Up to a time control,
+//! the delays of all moves still to play come off the clock first. In a game of
+//! unknown length a share s becomes s² / (s + r), r being the delay of a few
 //! moves, so that a large share loses little of itself and a small one most.
 //! (Other programs keep back the delays of several moves, too, in other forms:
 //! Stockfish, Weiss, Berserk, Integral and Minic.)
@@ -236,7 +237,11 @@ impl Limits {
             return None;
         }
         if let Some(move_time) = self.move_time {
-            let time = Duration::from_millis(move_time.saturating_sub(self.move_overhead).max(1));
+            // At least half of it is for thinking, however large the overhead.
+            // (The clean-room reader of M7 found such bounds in PlentyChess,
+            // Alexandria, Tucano and Anvil.)
+            let kept = self.move_overhead.min(move_time / 2);
+            let time = Duration::from_millis((move_time - kept).max(1));
             return Some(Budget {
                 soft: time,
                 hard: time,
@@ -253,7 +258,14 @@ impl Limits {
         // One move may lose more than the usual one. (Minic, too, adds to what it
         // has measured.)
         let single = self.move_overhead.max(2 * self.delay.unwrap_or(0));
-        let available = time.saturating_sub(single).max(1);
+        // Up to a time control, what the later moves will lose comes off first,
+        // from the plan and from the most that this move may take. (The
+        // clean-room reader of M7 found the former in Stockfish, Weiss,
+        // Alexandria, Obsidian and Smallbrain, the latter in RubiChess.)
+        let later = self.moves_to_go.map_or(0, |moves| moves.max(1) - 1);
+        let lost = later.saturating_mul(delay.saturating_sub(increment));
+        let left = time.saturating_sub(lost);
+        let available = left.saturating_sub(single).max(1);
         let most = available * 4 / 5;
         // In hundredths of a move. With a number of moves to go, each move
         // after the next counts for less than a whole one, so that the first
@@ -280,7 +292,7 @@ impl Limits {
             (Some(_), None) => delay.saturating_sub(increment),
             _ => 0,
         };
-        let share = (100 * time / moves + planned_increment).saturating_sub(delay - unpaid);
+        let share = (100 * left / moves + planned_increment).saturating_sub(delay - unpaid);
         let reserve = tune::time_unpaid() as u64 * unpaid;
         let kept = reserve - reserve * reserve / (share + reserve).max(1);
         let soft = share.saturating_sub(kept).min(most).max(1);
@@ -638,10 +650,12 @@ mod tests {
         // What is lost and not paid for: the share s becomes s² / (s + r).
         let (s, r) = (share(20_000), 51 * tune::time_unpaid() as u64);
         assert!(soft(20_000, 0, None, Some(50)).abs_diff(s * s / (s + r)) <= 1);
-        // An increment or a time control pays for it, but for its own once.
+        // An increment pays for it, but for its own once.
         assert_eq!(soft(60_000, 100, None, Some(50)), share(60_000) + 75 - 51);
+        // Before a time control it comes off for every move still to play.
         let ten = |delay| soft(20_000, 0, Some(10), Some(delay));
-        assert_eq!(ten(0) - ten(50), 50);
+        let counted = 100 + 9 * tune::time_to_go() as u64;
+        assert!((ten(0) - ten(50)).abs_diff(50 + 100 * 9 * 50 / counted) <= 1);
         // One move may lose the whole overhead, or twice the usual delay.
         let most = |time, delay| {
             let limits = Limits {
@@ -653,6 +667,46 @@ mod tests {
         };
         assert_eq!(most(1_100, 0), 800);
         assert_eq!(most(1_100, 300), 400);
+    }
+
+    #[test]
+    fn a_time_control_is_reached_though_every_move_loses_time() {
+        // 40 moves, of which each loses 100 ms on its way and thinks a third
+        // longer than planned, but one takes all that it may.
+        for start in [5_000, 8_000, 10_000, 15_000, 20_000, 60_000] {
+            for longest in 1..=40 {
+                let mut left = start;
+                for moves in (1..=40).rev() {
+                    let limits = Limits {
+                        move_overhead: 100,
+                        delay: Some(100),
+                        ..clock(left, 0, Some(moves))
+                    };
+                    let (soft, hard) = millis(limits.budget(Color::White).unwrap());
+                    let thought = if moves == longest {
+                        hard
+                    } else {
+                        hard.min(soft * 4 / 3)
+                    };
+                    let used = thought as u64 + 100;
+                    assert!(used < left, "{start} ms: {moves} moves to go, {left} left");
+                    left -= used;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn half_of_a_fixed_time_is_for_thinking() {
+        for (move_time, thinking) in [(1_000, 900), (200, 100), (100, 50), (1, 1)] {
+            let limits = Limits {
+                move_time: Some(move_time),
+                move_overhead: 100,
+                ..Limits::default()
+            };
+            let budget = limits.budget(Color::White).unwrap();
+            assert_eq!(millis(budget), (thinking, thinking));
+        }
     }
 
     #[test]
