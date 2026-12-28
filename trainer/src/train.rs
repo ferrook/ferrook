@@ -98,6 +98,12 @@
 //! the longer that is, the more finely the weights balance each other, and
 //! the more their rounding costs.
 //!
+//! `--own-kernels` computes the first layer of such a network, and its
+//! gradient, with kernels of the trainer's own on an NVIDIA card (`first.rs`):
+//! the same numbers up to the rounding of sums, in well under half the time
+//! of a whole training step. It needs king buckets and threats that feed all
+//! of the hidden units.
+//!
 //! `--threats`, with king buckets, adds the threat and pawn-pair inputs of
 //! `ferrook_core::threats`. They are an input of their own, with lists and
 //! weights beside the piece squares' (`threat_inputs.rs`), and feed the
@@ -178,6 +184,7 @@ mod board;
 mod checkpoints;
 mod expected;
 mod filter;
+mod first;
 mod games;
 mod men;
 mod mixed;
@@ -245,7 +252,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--above <x>] [--men <8 parts>] [--lr <x>] \
+                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--own-kernels] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--above <x>] [--men <8 parts>] [--lr <x>] \
                      [--lr-step <n> | --lr-end <x> [--lr-geometric] [--lr-first <n>] [--lr-last <n>]] [--batch <n>] [--beta1 <x>] [--beta2 <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
@@ -278,6 +285,9 @@ struct Options {
     /// Whether the training computes with the numbers that the engine will
     /// have (`--rounded`).
     rounded: bool,
+    /// Whether the first layer has kernels of the trainer's own instead of
+    /// bullet's (`--own-kernels`, see `first.rs`): the same numbers, sooner.
+    own_kernels: bool,
     /// Whether the network has the threat and pawn-pair inputs
     /// (`--threats`; needs king buckets).
     threats: bool,
@@ -344,6 +354,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         shared_stacks: false,
         sparsity: 0.0,
         rounded: false,
+        own_kernels: false,
         threats: false,
         threat_width: None,
         threat_clip: THREAT_CLIP,
@@ -386,6 +397,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if arg == "--rounded" {
             options.rounded = true;
+            continue;
+        }
+        if arg == "--own-kernels" {
+            options.own_kernels = true;
             continue;
         }
         if arg == "--threats" {
@@ -472,6 +487,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             options.threat_clip
         ));
     }
+    if options.own_kernels {
+        first_layer_fits(&options)?;
+    }
     if !(1.0..=4.0).contains(&options.power) {
         return Err(format!(
             "--power must be from 1 to 4, not {}",
@@ -556,6 +574,29 @@ fn parse(args: &[String]) -> Result<Options, String> {
         ));
     }
     Ok(options)
+}
+
+/// Whether the kernels of `first.rs` know the first layer that `options`
+/// describe, and this trainer runs where they do.
+fn first_layer_fits(options: &Options) -> Result<(), String> {
+    let hidden = options.hidden;
+    let all_fed = options.threats && options.threat_width.is_none_or(|width| width == hidden);
+    let shape = hidden.is_multiple_of(64) && (64..=4096).contains(&hidden);
+    if !(options.rounded && all_fed && shape && options.layout.buckets > 1) {
+        return Err(
+            "--own-kernels needs --rounded, king buckets, and --threats that feed all of the hidden units, 64 to 4096 in steps of 64".into(),
+        );
+    }
+    if 2 * options.threat_clip > first::MOST_THREAT {
+        return Err(format!(
+            "--own-kernels needs a --threat-clip of at most {}",
+            first::MOST_THREAT / 2
+        ));
+    }
+    if !cfg!(any(feature = "cuda", test)) {
+        return Err("--own-kernels needs a trainer built with --features cuda".into());
+    }
+    Ok(())
 }
 
 /// The superbatch after which a checkpoint was saved, the number that ends its
@@ -1239,7 +1280,8 @@ where
         ($n:literal, $stacks:expr) => {{
             let stacks: Stacks = $stacks;
             let shared = options.shared_stacks;
-            let (sparsity, rounded) = (options.sparsity, options.rounded);
+            let sparsity = options.sparsity;
+            let (rounded, own_kernels) = (options.rounded, options.own_kernels);
             let mut trainer = ValueTrainerBuilder::default()
                 .dual_perspective()
                 .optimiser(AdamW)
@@ -1286,9 +1328,12 @@ where
                         let first = layer("l1", hidden, stacks.first);
                         let second = layer("l2", stacks.second_inputs(), stacks.second);
                         let output = layer("l3", stacks.output_inputs(), 1);
-                        let products = l0
-                            .pairwise(0, stm_inputs)
-                            .concat(l0.pairwise(1, ntm_inputs));
+                        let products = if own_kernels {
+                            first::products(builder, hidden)
+                        } else {
+                            l0.pairwise(0, stm_inputs)
+                                .concat(l0.pairwise(1, ntm_inputs))
+                        };
                         let sums = first(products);
                         let read = if stacks.dual {
                             sums.crelu().concat(sums.abs_pow(2.0).crelu())
@@ -1305,6 +1350,9 @@ where
                         let mut loss = loss(signal, target);
                         if sparsity > 0.0 {
                             loss = loss + sparsity * products.reduce_sum_rows() / hidden as f32;
+                        }
+                        if own_kernels {
+                            first::put_in(builder);
                         }
                         (signal, loss)
                     },

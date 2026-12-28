@@ -76,6 +76,7 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--above 1` | What the loss weighs where the network expects more than the target, against 1 where it expects less. |
 | `--sparsity <x>` | Adds `x` times the mean of the stacks' inputs to the loss. More of them are then zero, and the engine skips the groups of four that are. bullet's `examples/advanced` takes 0.005. |
 | `--rounded` | Computes with the numbers that the engine will have, in its steps, while the exact weights go on moving (the straight-through gradient of Bengio, Léonard and Courville, https://arxiv.org/abs/1308.3432). For the last part of a long training with stacks: the longer it is, the more the rounding costs otherwise. |
+| `--own-kernels` | Computes the first layer and its gradient with kernels of the trainer's own on an NVIDIA card (`src/first.rs`), for networks with `--rounded`, king buckets, and `--threats` that feed all hidden units. They give the same numbers up to the rounding of sums; the program needs `--features cuda`. |
 | `--threads 4` | The processor threads that prepare batches. |
 | `--save-every 10` | How many superbatches apart checkpoints are. |
 | `--resume <checkpoint>` | Goes on after that checkpoint; with the same files, at the same place in the data. The network's shape must be the same. |
