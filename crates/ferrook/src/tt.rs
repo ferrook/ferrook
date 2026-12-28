@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering::Relaxed};
 
 use ferrook_core::Move;
 
-use crate::memory::{Pages, in_parts};
+use crate::memory::{Backing, Pages, in_parts};
 use crate::search::{MATE, MATE_BOUND, MAX_PLY};
 use crate::tune;
 
@@ -232,6 +232,11 @@ impl TranspositionTable {
             buckets: Pages::try_new(count, Bucket::default)?,
             generation: AtomicU8::new(0),
         })
+    }
+
+    /// See [`Pages::backing`].
+    pub fn backing(&self) -> Backing {
+        self.buckets.backing()
     }
 
     /// Empties the table.

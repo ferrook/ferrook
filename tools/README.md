@@ -70,6 +70,10 @@ Batches run side by side, one per group of `--batch-cores` cores. Each starts fr
 
 A tuned value is only a candidate: it is kept if an SPRT of the tuned engine against the untuned one passes. The `tune` build with every option at its default searches as the normal build does; CI checks that their bench counts agree.
 
+## `large-pages.ps1`: large memory pages on Windows
+
+Windows gives large memory pages only to accounts that have the right "Lock pages in memory". The CI runs this script on its Windows machine: it adds an account, gives it the right, and runs the memory's tests and the engine as that account. It is not meant for a machine that somebody uses, as it changes the machine's accounts and rights.
+
 ## Checking the pipeline itself
 
 Before relying on it, the pipeline was run on questions whose answers are known. Every run used one build of the same commit on both sides, so the only difference was the one put there on purpose.

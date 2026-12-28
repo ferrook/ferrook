@@ -103,6 +103,12 @@ jobs:
             *) arch=$(uname -m) ;;
           esac
           echo "$nodes $arch $OS" > "bench-$OS.txt"
+      # Windows gives large pages only to accounts that have a right of their
+      # own, which this step gives to a new one.
+      - name: Large pages (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./tools/large-pages.ps1
       # The tune build, which makes the search's parameters UCI options for
       # tools/spsa.py, must search exactly as the normal build does.
       - name: Tune build

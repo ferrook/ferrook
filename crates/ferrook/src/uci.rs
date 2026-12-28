@@ -41,6 +41,7 @@ use std::time::Instant;
 
 use ferrook_core::{Color, Move, Position};
 
+use crate::memory::Backing;
 use crate::numa::{Machine, Places};
 use crate::output::say;
 use crate::search::Histories;
@@ -473,11 +474,29 @@ impl Engine {
             "hash" => match value.parse::<usize>() {
                 Ok(megabytes) => {
                     let megabytes = megabytes.clamp(1, MAX_HASH);
-                    // Free the old table before allocating the new one.
-                    self.table = None;
-                    self.table = TranspositionTable::try_new(megabytes);
-                    if self.table.is_some() {
+                    if megabytes == self.hash_megabytes
+                        && let Some(table) = &mut self.table
+                    {
+                        // A GUI may set the size before every game. The table
+                        // stays then: large pages are harder to have again
+                        // once the machine's memory is broken up.
+                        table.clear();
+                    } else {
+                        // Free the old table before allocating the new one.
+                        self.table = None;
+                        self.table = TranspositionTable::try_new(megabytes);
+                    }
+                    if let Some(table) = &self.table {
                         self.hash_megabytes = megabytes;
+                        match table.backing() {
+                            Backing::Large => say!(
+                                "info string the hash table of {megabytes} MiB lies in large pages"
+                            ),
+                            Backing::Refused => say!(
+                                "info string Windows had no large pages for the hash table of {megabytes} MiB"
+                            ),
+                            Backing::Unknown => {}
+                        }
                     } else {
                         say!("info string ignoring Hash: no memory for {megabytes} MiB");
                         self.table = Some(TranspositionTable::new(self.hash_megabytes));
