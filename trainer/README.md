@@ -56,6 +56,7 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--decoders 4` | The processor threads that decode them. |
 | `--scored <file>...` | Positions that no game led to (`binpack --tree`), trained on the result that their score lets expect. Needs `--threats`. |
 | `--scored-share <x>` | The share of the samples they make up. Without it, that is their share of all positions. |
+| `--men <8 parts>` | Reads only a part of all these positions, another one for each output bucket: eight numbers from 0 to 1, from the fewest men to the most. Games hold many positions with few men, which are easy to judge, and a network errs most in the middlegame: `--men 0.1,0.3,0.7,1,1,1,1,0.7` (`src/men.rs`). |
 | `--wdl 0.4` | The weight of the game's result. In the clean lineage 0.4 beat 0.75 by SPRT on the same data, and in the fast lineage it brought fast-004's gain, where more data alone had brought none (`crates/ferrook/networks/README.md`). |
 | `--wdl-end <x>` | Moves that weight linearly to `x` by the last superbatch. |
 
@@ -68,9 +69,11 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--lr-end <x>` | Lets the learning rate fall along a cosine to `x` instead. |
 | `--lr-geometric` | With `--lr-end`, by the same factor every superbatch instead of along a cosine: a training that goes on from a finished network keeps more of what it had learned. |
 | `--lr-last <n>` | The superbatch at which the rate reaches `--lr-end`, if not this run's last: for a long training in several runs whose data change in between. |
+| `--lr-first <n>` | The superbatch at which the rate is `--lr`, if not the first: so a run that goes on from a checkpoint begins a new fall from a rate of its own (a warm restart: Loshchilov and Hutter, ICLR 2017, https://arxiv.org/abs/1608.03983). |
 | `--batch 16384` | The positions of a batch, a divisor of a superbatch's 100 million. Larger batches train faster, as each moves every weight once; four times larger ones go with twice the learning rate, `--beta1 0.6` and `--beta2 0.996` (the scaling rule of Malladi and others, NeurIPS 2022, https://arxiv.org/abs/2205.10287). |
 | `--beta1 0.9`, `--beta2 0.999` | How much of each of AdamW's two averages, of the gradients and of their squares, stays from one batch to the next. |
 | `--power 2` | The loss is the distance to the target, to this power. |
+| `--above 1` | What the loss weighs where the network expects more than the target, against 1 where it expects less. |
 | `--sparsity <x>` | Adds `x` times the mean of the stacks' inputs to the loss. More of them are then zero, and the engine skips the groups of four that are. bullet's `examples/advanced` takes 0.005. |
 | `--rounded` | Computes with the numbers that the engine will have, in its steps, while the exact weights go on moving (the straight-through gradient of Bengio, Léonard and Courville, https://arxiv.org/abs/1308.3432). For the last part of a long training with stacks: the longer it is, the more the rounding costs otherwise. |
 | `--threads 4` | The processor threads that prepare batches. |

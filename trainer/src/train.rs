@@ -11,8 +11,10 @@
 //!       [--scored <file>... [--scored-share <x>]]
 //!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks]
 //!       [--sparsity 0] [--hidden 512]
-//!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>] [--power 2]
-//!       [--lr 0.001] [--lr-step 18 | --lr-end <x> [--lr-geometric] [--lr-last <n>]]
+//!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>] [--power 2] [--above 1]
+//!       [--men <8 parts>]
+//!       [--lr 0.001] [--lr-step 18 | --lr-end <x> [--lr-geometric]
+//!       [--lr-first <n>] [--lr-last <n>]]
 //!       [--batch 16384] [--beta1 0.9] [--beta2 0.999] [--threads 4]
 //!       [--threats] [--threat-width <n>] [--threat-clip 127]
 //!       [--save-every 10] [--resume <checkpoint>]
@@ -111,7 +113,9 @@
 //! by the last superbatch (for example to 1.0, the game result alone, as
 //! engines whose labels come from shallow searches do at the end of
 //! training, by the M7 clean-room report). The loss is the square of the
-//! distance to that target, or with `--power` another power of it. The
+//! distance to that target, or with `--power` another power of it. With
+//! `--above 1.2` it weighs so many times as much where the network expects
+//! more than the target, as in Stockfish's trainer and in PlentyChess's. The
 //! network is saved quantised: the hidden layer's weights and biases times
 //! [`QA`], the output weights times [`QB`], the output bias times
 //! `QA * QB`, all as rounded `i16`. The engine reads that layout in
@@ -128,7 +132,10 @@
 //! long training whose data change on the way is several runs, each resumed
 //! from the one before with other files: `--lr-last` then names the
 //! superbatch at which the rate will have come down to `--lr-end`, after the
-//! last of them.
+//! last of them. Such a run can also begin a new fall from a rate of its own,
+//! `--lr`: `--lr-first` names its first superbatch (a warm restart: Loshchilov
+//! and Hutter, "SGDR", ICLR 2017, arXiv:1608.03983; Caissa's trainer can do
+//! it, too).
 //!
 //! With larger batches (`--batch`) the same positions take less time, as each
 //! batch moves every weight once. By the scaling rule of Malladi, Lyu,
@@ -153,7 +160,10 @@
 //! All are mixed in proportion to their positions (see `mixed.rs`). Files of
 //! positions that no game led to, but a search (`binpack --tree`), go into
 //! the same mixture as `--scored`: `result` is then what their score lets
-//! expect, and `--scored-share` sets how much of the samples they are.
+//! expect, and `--scored-share` sets how much of the samples they are. With
+//! `--men` only a part of all these positions is read, another one for each
+//! output bucket: eight numbers up to 1, from the fewest men to the most, such
+//! as `--men 0.1,0.3,0.7,1,1,1,1,0.7` (see `men.rs`).
 //! Checkpoints go to
 //! `<out>/<id>-<superbatch>/`, every ten superbatches, or every
 //! `--save-every`, and at the end. `--resume <checkpoint>`, with the options
@@ -169,6 +179,7 @@ mod checkpoints;
 mod expected;
 mod filter;
 mod games;
+mod men;
 mod mixed;
 mod netfile;
 mod packs;
@@ -211,6 +222,7 @@ use bulletformat::{BulletFormat, ChessBoard};
 
 use batches::Batches;
 use checkpoints::Checkpoints;
+use men::ByMen;
 use mixed::Mixed;
 use netfile::{Layout, QA, QB, SCALE, Stacks, set_against};
 use unpack::Unpacked;
@@ -233,8 +245,8 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--lr <x>] \
-                     [--lr-step <n> | --lr-end <x> [--lr-geometric] [--lr-last <n>]] [--batch <n>] [--beta1 <x>] [--beta2 <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
+                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--above <x>] [--men <8 parts>] [--lr <x>] \
+                     [--lr-step <n> | --lr-end <x> [--lr-geometric] [--lr-first <n>] [--lr-last <n>]] [--batch <n>] [--beta1 <x>] [--beta2 <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
     id: String,
@@ -283,6 +295,10 @@ struct Options {
     wdl_end: Option<f32>,
     /// The loss is the distance to the target to this power.
     power: f32,
+    /// What the loss weighs where the network expects more than the target.
+    above: f32,
+    /// Which part of the positions with so many men is read, if not all.
+    men: Option<ByMen>,
     lr: f32,
     lr_step: usize,
     /// The learning rate at the last superbatch, if it should fall along a
@@ -293,6 +309,9 @@ struct Options {
     /// The superbatch at which it gets there, if later runs go on from this
     /// one's last; otherwise the last superbatch.
     lr_last: Option<usize>,
+    /// The superbatch at which the rate is `lr`: the first, or the one with
+    /// which a resumed training begins a new fall.
+    lr_first: usize,
     /// The positions of a batch, and how much of each of AdamW's two
     /// averages stays from one batch to the next.
     batch: usize,
@@ -333,11 +352,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
         wdl: 0.4,
         wdl_end: None,
         power: 2.0,
+        above: 1.0,
+        men: None,
         lr: 0.001,
         lr_step: 18,
         lr_end: None,
         lr_geometric: false,
         lr_last: None,
+        lr_first: 1,
         batch: 16_384,
         beta1: 0.9,
         beta2: 0.999,
@@ -397,9 +419,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--wdl" => options.wdl = value.parse().map_err(|_| bad())?,
             "--wdl-end" => options.wdl_end = Some(value.parse().map_err(|_| bad())?),
             "--power" => options.power = value.parse().map_err(|_| bad())?,
+            "--above" => options.above = value.parse().map_err(|_| bad())?,
+            "--men" => options.men = Some(ByMen::parse(value).ok_or_else(bad)?),
             "--lr" => options.lr = value.parse().map_err(|_| bad())?,
             "--lr-step" => options.lr_step = value.parse().map_err(|_| bad())?,
             "--lr-end" => options.lr_end = Some(value.parse().map_err(|_| bad())?),
+            "--lr-first" => options.lr_first = value.parse().map_err(|_| bad())?,
             "--lr-last" => options.lr_last = Some(value.parse().map_err(|_| bad())?),
             "--batch" => options.batch = value.parse().map_err(|_| bad())?,
             "--beta1" => options.beta1 = value.parse().map_err(|_| bad())?,
@@ -453,6 +478,12 @@ fn parse(args: &[String]) -> Result<Options, String> {
             options.power
         ));
     }
+    if !(0.1..=10.0).contains(&options.above) {
+        return Err(format!(
+            "--above must be from 0.1 to 10, not {}",
+            options.above
+        ));
+    }
     if options.save_every == 0 {
         return Err("--save-every must be at least 1".into());
     }
@@ -460,6 +491,16 @@ fn parse(args: &[String]) -> Result<Options, String> {
         && (last < options.superbatches || options.lr_end.is_none())
     {
         return Err("--lr-last needs --lr-end, and cannot come before --superbatches".into());
+    }
+    // A run that has not come so far would train before its first rate.
+    let begins = options.resume.as_ref().map_or(1, |(_, done)| done + 1);
+    let last = options.lr_last.unwrap_or(options.superbatches);
+    if !(1..=begins.min(last)).contains(&options.lr_first)
+        || (options.lr_first > 1 && options.lr_end.is_none())
+    {
+        return Err(format!(
+            "--lr-first needs --lr-end and a checkpoint of the superbatch before, or a later one; this run begins with {begins}"
+        ));
     }
     if options.lr_geometric
         && !options
@@ -530,11 +571,20 @@ fn superbatch_of(checkpoint: &str) -> Result<usize, String> {
 /// The loss's power (`--power`), set before the network is built: bullet takes
 /// the loss as a plain function, which can hold no value of its own.
 static POWER: OnceLock<f32> = OnceLock::new();
+/// What the loss weighs where the network expects more than the target
+/// (`--above`), if not 1, set alike.
+static ABOVE: OnceLock<f32> = OnceLock::new();
 
 /// The distance between the result the network expects, the sigmoid of its
-/// `output`, and `target`, to the power [`POWER`].
+/// `output`, and `target`, to the power [`POWER`], and [`ABOVE`] times that
+/// where the network expects more.
 fn loss<'a>(output: ModelNode<'a>, target: ModelNode<'a>) -> ModelNode<'a> {
-    let output = output.sigmoid();
+    let mut output = output.sigmoid();
+    if let Some(&above) = ABOVE.get() {
+        // A distance this much longer has a power `above` times as high.
+        let longer = above.powf(1.0 / POWER.get().copied().unwrap_or(2.0));
+        output = output + (output - target).relu() * (longer - 1.0);
+    }
     match POWER.get() {
         Some(&power) if power != 2.0 => output.power_error(target, power),
         _ => output.squared_error(target),
@@ -569,7 +619,14 @@ impl Options {
 
 /// How the learning rate falls over the run.
 #[derive(Clone, Debug)]
-enum Rate {
+struct Rate {
+    /// The superbatches before this fall.
+    before: usize,
+    fall: Fall,
+}
+
+#[derive(Clone, Debug)]
+enum Fall {
     /// Tenfold, every so many superbatches.
     Steps(lr::StepLR),
     /// Along a cosine to the last superbatch, or to a later run's.
@@ -580,41 +637,48 @@ enum Rate {
 
 impl Rate {
     fn new(options: &Options) -> Rate {
-        let last = options.lr_last.unwrap_or(options.superbatches);
-        match options.lr_end {
-            Some(end) if options.lr_geometric => Rate::Geometric(lr::ExponentialDecayLR {
+        let before = options.lr_first - 1;
+        let last = options.lr_last.unwrap_or(options.superbatches) - before;
+        let fall = match options.lr_end {
+            Some(end) if options.lr_geometric => Fall::Geometric(lr::ExponentialDecayLR {
                 initial_lr: options.lr,
                 final_lr: end,
                 final_superbatch: last,
             }),
-            Some(end) => Rate::Cosine(lr::CosineDecayLR {
+            Some(end) => Fall::Cosine(lr::CosineDecayLR {
                 initial_lr: options.lr,
                 final_lr: end,
                 final_superbatch: last,
             }),
-            None => Rate::Steps(lr::StepLR {
+            None => Fall::Steps(lr::StepLR {
                 start: options.lr,
                 gamma: 0.1,
                 step: options.lr_step,
             }),
-        }
+        };
+        Rate { before, fall }
     }
 }
 
 impl LrScheduler for Rate {
     fn lr(&self, batch: usize, superbatch: usize) -> f32 {
-        match self {
-            Rate::Steps(rate) => rate.lr(batch, superbatch),
-            Rate::Cosine(rate) => rate.lr(batch, superbatch),
-            Rate::Geometric(rate) => rate.lr(batch, superbatch),
+        let superbatch = superbatch.saturating_sub(self.before).max(1);
+        match &self.fall {
+            Fall::Steps(rate) => rate.lr(batch, superbatch),
+            Fall::Cosine(rate) => rate.lr(batch, superbatch),
+            Fall::Geometric(rate) => rate.lr(batch, superbatch),
         }
     }
 
     fn colourful(&self) -> String {
-        match self {
-            Rate::Steps(rate) => rate.colourful(),
-            Rate::Cosine(rate) => rate.colourful(),
-            Rate::Geometric(rate) => rate.colourful(),
+        let fall = match &self.fall {
+            Fall::Steps(rate) => rate.colourful(),
+            Fall::Cosine(rate) => rate.colourful(),
+            Fall::Geometric(rate) => rate.colourful(),
+        };
+        match self.before {
+            0 => fall,
+            before => format!("{fall}, counted from superbatch {}", before + 1),
         }
     }
 }
@@ -901,6 +965,9 @@ fn evaluate_with_threats(
 
 fn train(options: &Options) -> Result<(), String> {
     POWER.get_or_init(|| options.power);
+    if options.above != 1.0 {
+        ABOVE.get_or_init(|| options.above);
+    }
     if options.threats && options.layout == Layout::NONE {
         return Err(
             "--threats needs king buckets (--buckets kb4, kb8, kb12, kb12q, kb32 or kb32h)".into(),
@@ -1118,13 +1185,19 @@ where
             let packed = if binpacks.is_empty() && by_bt6.is_empty() && folders.is_empty() {
                 None
             } else {
-                Some(Unpacked::new(binpacks, by_bt6, folders, options.decoders)?)
+                Some(Unpacked::new(
+                    binpacks,
+                    by_bt6,
+                    folders,
+                    options.decoders,
+                    options.men,
+                )?)
             };
             if let Some(games) = &packed {
                 println!("about {} positions in games to replay", games.positions());
             }
             let share = options.scored_share;
-            let data = Mixed::new(&options.data, packed, &options.scored, share)?;
+            let data = Mixed::new(&options.data, packed, &options.scored, share, options.men)?;
             println!("{} positions of data", data.positions());
             match batches {
                 Some(batches) => {
@@ -1409,7 +1482,18 @@ mod tests {
             even.windows(2)
                 .all(|two| (two[1] / two[0] - factor).abs() < 1e-5)
         );
+        // A second fall, after 90 superbatches, is the first one again.
+        let again = "--superbatches 180 --lr-geometric --lr-first 91 --resume y/x-90";
+        let all = format!("--id x --out y --data z --lr-end 0.00001 {again}");
+        let words: Vec<String> = all.split(' ').map(str::to_string).collect();
+        let rate = Rate::new(&parse(&words).unwrap());
+        let second: Vec<f32> = (91..=180).map(|n| rate.lr(0, n)).collect();
+        assert_eq!(second, even);
         for refused in [
+            "--lr-end 0.1 --superbatches 9 --lr-first 0",
+            "--lr-end 0.1 --superbatches 9 --lr-first 4",
+            "--lr-end 0.1 --superbatches 9 --lr-first 4 --resume y/x-2",
+            "--superbatches 9 --lr-first 4 --resume y/x-3",
             "--lr-end 0.1 --superbatches 9 --lr-last 8",
             "--superbatches 9 --lr-geometric",
             "--superbatches 9 --lr-geometric --lr-end 0",

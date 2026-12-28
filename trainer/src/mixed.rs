@@ -25,14 +25,18 @@
 //! as so much longer or shorter than they are, and go on from pass to pass
 //! where they stopped.
 
+use std::fs::File;
+use std::io::Read;
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::thread;
 
 use bullet_lib::value::loader::DirectSequentialDataLoader;
 use bullet_trainer::reader::DataReader;
 use bulletformat::ChessBoard;
+use ferrook_core::rng::SplitMix64;
 
 use crate::expected;
+use crate::men::ByMen;
 use crate::unpack::Unpacked;
 
 /// Positions among which each file has its share: a quarter of a batch.
@@ -78,8 +82,12 @@ enum Source {
 #[derive(Clone)]
 pub struct Mixed {
     files: Vec<Source>,
-    /// How many positions each file holds.
+    /// How many positions each file holds, of those that are taken.
     sizes: Vec<usize>,
+    /// Which part of the positions is taken, if not all, and what part of each
+    /// file that is, by its first positions.
+    men: Option<ByMen>,
+    parts: Vec<f64>,
     /// `starts[i]` positions of a pass come from the files before file i;
     /// the last entry counts all.
     starts: Vec<usize>,
@@ -114,24 +122,27 @@ impl Mixed {
     /// The files must hold bulletformat positions, each file shuffled: `played`
     /// those from games, to which come the games in `packed`, `scored` those
     /// without a result, which make up `share` of the mixture, or as much as
-    /// they are of all positions.
+    /// they are of all positions. Of each file only that part of the positions
+    /// is taken that `men` names; `packed` must do the same.
     pub fn new(
         played: &[String],
         packed: Option<Unpacked>,
         scored: &[String],
         share: Option<f64>,
+        men: Option<ByMen>,
     ) -> Result<Self, String> {
         let records = |files: &[String]| files.iter().cloned().map(Source::File).collect();
         let mut files: Vec<Source> = records(played);
         files.extend(packed.map(Source::Games));
         let played = files.len();
         files.extend::<Vec<_>>(records(scored));
-        let mut sizes = Vec::new();
+        let (mut sizes, mut parts) = (Vec::new(), Vec::new());
         for source in &files {
             let file = match source {
                 Source::File(file) => file,
                 Source::Games(games) => {
                     sizes.push(games.positions());
+                    parts.push(1.0);
                     continue;
                 }
             };
@@ -142,7 +153,12 @@ impl Mixed {
             if bytes == 0 || !bytes.is_multiple_of(size_of::<ChessBoard>()) {
                 return Err(format!("{file}: not a whole number of positions"));
             }
-            sizes.push(bytes / size_of::<ChessBoard>());
+            let part = match men {
+                Some(men) => men.part(&men_of(file)?),
+                None => 1.0,
+            };
+            parts.push(part);
+            sizes.push((part * (bytes / size_of::<ChessBoard>()) as f64) as usize);
         }
         let from_games: usize = sizes[..played].iter().sum();
         let without: usize = sizes[played..].iter().sum();
@@ -159,6 +175,8 @@ impl Mixed {
         Ok(Mixed {
             files,
             sizes,
+            men,
+            parts,
             starts,
             played,
         })
@@ -179,6 +197,19 @@ impl Mixed {
         };
         before(file + 1) - before(file)
     }
+}
+
+/// How many men the first positions of `file` have, some 260,000 of them. A
+/// record begins with the bitboard of all men.
+fn men_of(file: &str) -> Result<Vec<u32>, String> {
+    let failed = |error| format!("{file}: {error}");
+    let mut bytes = Vec::new();
+    let most = (PART * size_of::<ChessBoard>()) as u64;
+    let mut start = File::open(file).map_err(failed)?.take(most);
+    start.read_to_end(&mut bytes).map_err(failed)?;
+    let (records, _) = bytes.as_chunks::<{ size_of::<ChessBoard>() }>();
+    let men = |record: &[u8; 32]| record[..8].iter().map(|byte| byte.count_ones()).sum();
+    Ok(records.iter().map(men).collect())
 }
 
 impl DataReader<ChessBoard> for Mixed {
@@ -205,17 +236,26 @@ impl DataReader<ChessBoard> for Mixed {
                     let marked = &marked;
                     match &self.files[i] {
                         Source::File(file) => {
-                            let start = earlier % self.sizes[i];
+                            // In the file, whose positions are not all taken.
+                            let start = (earlier as f64 / self.parts[i]) as usize;
+                            let whole = (self.sizes[i] as f64 / self.parts[i]) as usize;
+                            let start = start % whole.max(1);
+                            let mut rng = SplitMix64::new((i << 40 ^ earlier) as u64);
                             scope.spawn(move || {
                                 DirectSequentialDataLoader::new(&[file]).read_chunks(
                                     start,
                                     |chunk| {
                                         chunk.chunks(PART).any(|part| {
-                                            let part = if i < self.played {
+                                            let mut part = if i < self.played {
                                                 part.to_vec()
                                             } else {
                                                 part.iter().map(marked).collect()
                                             };
+                                            if let Some(men) = self.men {
+                                                part.retain(|position| {
+                                                    men.takes(position.occ().count_ones(), &mut rng)
+                                                });
+                                            }
                                             sender.send(part).is_err()
                                         })
                                     },
@@ -327,7 +367,7 @@ mod tests {
         let (folder, paths) = files("mixed-games", &[16_384]);
         let (packs, binpacks) = unpack::tests::binpacks("mixed-packs", &[7, 5]);
         let games = || Some(unpack::tests::with_pool(&binpacks, 1, 0));
-        let mixed = Mixed::new(&paths, games(), &[], None).unwrap();
+        let mixed = Mixed::new(&paths, games(), &[], None, None).unwrap();
         assert_eq!(mixed.positions(), 16_504);
         let seen = records(&mixed, 0, 2 * 16_504);
         // Their records have pawns, the others none.
@@ -353,7 +393,7 @@ mod tests {
             assert!(same.count() >= 7_000 - games.len(), "{skipped} skipped");
         }
         // Without any records, and with positions that no game led to.
-        let mixed = Mixed::new(&[], games(), &paths, Some(0.5)).unwrap();
+        let mixed = Mixed::new(&[], games(), &paths, Some(0.5), None).unwrap();
         assert_eq!(mixed.positions(), 240);
         assert_eq!(from_games(&records(&mixed, 0, 240)).len(), 120);
         std::fs::remove_dir_all(folder).unwrap();
@@ -365,7 +405,7 @@ mod tests {
         let sizes = [9_000, 1, 20_000, 3_000];
         let all: usize = sizes.iter().sum();
         let (folder, paths) = files("mixed-shares", &sizes);
-        let mixed = Mixed::new(&paths, None, &[], None).unwrap();
+        let mixed = Mixed::new(&paths, None, &[], None, None).unwrap();
         assert_eq!(mixed.positions(), all);
         let seen = read(&mixed, 0, 2 * all);
         assert_eq!(seen[..all], seen[all..], "both passes are alike");
@@ -389,7 +429,7 @@ mod tests {
     #[test]
     fn a_resumed_run_goes_on_at_the_same_place() {
         let (folder, paths) = files("mixed-resume", &[7_000, 12_345, 4_000]);
-        let mixed = Mixed::new(&paths, None, &[], None).unwrap();
+        let mixed = Mixed::new(&paths, None, &[], None, None).unwrap();
         let seen = read(&mixed, 0, 60_000);
         // Within a group too, in the first pass and in the second.
         for skipped in [1, 4096, 10_000, 23_344, 23_345, 30_000] {
@@ -402,7 +442,11 @@ mod tests {
     #[test]
     fn one_file_is_read_in_its_order() {
         let (folder, paths) = files("mixed-one", &[10_000]);
-        let seen = read(&Mixed::new(&paths, None, &[], None).unwrap(), 0, 25_000);
+        let seen = read(
+            &Mixed::new(&paths, None, &[], None, None).unwrap(),
+            0,
+            25_000,
+        );
         assert!(seen.into_iter().eq((0..10_000).cycle().take(25_000)));
         std::fs::remove_dir_all(folder).unwrap();
     }
@@ -426,7 +470,7 @@ mod tests {
     #[test]
     fn positions_without_a_game_are_marked_with_their_expected_points() {
         let (folder, paths) = files("mixed-scored", &[6_000, 5_000]);
-        let mixed = Mixed::new(&paths[..1], None, &paths[1..], None).unwrap();
+        let mixed = Mixed::new(&paths[..1], None, &paths[1..], None, None).unwrap();
         let mut seen = [0, 0];
         mixed.read_chunks(0, |chunk| {
             for position in chunk {
@@ -450,7 +494,7 @@ mod tests {
         let sizes = [9_000, 7_000, 3_000, 2_000];
         let (folder, paths) = files("mixed-stretched", &sizes);
         for share in [0.1, 0.45, 0.8] {
-            let mixed = Mixed::new(&paths[..2], None, &paths[2..], Some(share)).unwrap();
+            let mixed = Mixed::new(&paths[..2], None, &paths[2..], Some(share), None).unwrap();
             let seen = read(&mixed, 0, 100_000);
             // Every group holds the share: each file gave its part within one
             // position before the group, and again up to its end.
@@ -490,6 +534,33 @@ mod tests {
     }
 
     #[test]
+    fn only_a_part_of_the_positions_with_few_men_is_read() {
+        let (folder, paths) = files("mixed-men", &[8_000, 8_000]);
+        // Every second position of the second file has 20 men.
+        let crowded: ChessBoard = "4k3/pppppppp/8/8/8/8/PPPPPPPP/3BKB2 w - - 0 1 | 1 | 0.5"
+            .parse()
+            .unwrap();
+        let mut positions = vec![crowded; 8_000];
+        let bare: ChessBoard = "4k3/8/8/8/8/8/8/4K3 w - - 0 1 | 2 | 0.5".parse().unwrap();
+        positions.iter_mut().step_by(2).for_each(|p| *p = bare);
+        std::fs::write(&paths[1], ChessBoard::as_bytes_slice(&positions)).unwrap();
+        let men = Some(ByMen([0.25, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]));
+        let mixed = Mixed::new(&paths[..1], None, &paths[1..], Some(0.5), men).unwrap();
+        assert_eq!(mixed.sizes, [2_000, 5_000]);
+        for skipped in [0, 300_000] {
+            let seen = records(&mixed, skipped, 200_000);
+            let share = |of: &dyn Fn(&ChessBoard) -> bool| {
+                seen.iter().filter(|position| of(position)).count() as f64 / 200_000.0
+            };
+            // The parts of the mixture stay as they are, and of the second
+            // file a fifth has few men now.
+            assert!((share(&|p| p.extra[0] == 0) - 0.5).abs() < 0.001);
+            assert!((share(&|p| p.occ().count_ones() == 20) - 0.4).abs() < 0.01);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn files_that_hold_no_positions_are_refused() {
         let (folder, paths) = files("mixed-refused", &[10]);
         assert!(
@@ -497,14 +568,15 @@ mod tests {
                 &[folder.join("none").to_str().unwrap().to_owned()],
                 None,
                 &[],
+                None,
                 None
             )
             .is_err()
         );
         std::fs::write(&paths[0], [0; 33]).unwrap();
-        assert!(Mixed::new(&paths, None, &[], None).is_err());
+        assert!(Mixed::new(&paths, None, &[], None, None).is_err());
         std::fs::write(&paths[0], []).unwrap();
-        assert!(Mixed::new(&paths, None, &[], None).is_err());
+        assert!(Mixed::new(&paths, None, &[], None, None).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 }
