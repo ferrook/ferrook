@@ -432,6 +432,9 @@ tunables! {
     time_to_go = "TimeToGo": 70 in 20..=200;
     /// The hard limit, in hundredths of the soft one.
     time_hard = "TimeHard": 895 in 150..=1200;
+    /// How many moves' delays the clock keeps back where no increment pays for
+    /// them.
+    time_unpaid = "TimeUnpaid": 16 in 0..=60;
     /// How much more time a move gets for a lead on the clock, in per cent
     /// for a lead of all of it.
     time_lead = "TimeLead": 90 in 0..=150;

@@ -7,14 +7,13 @@
 //! The time manager is deliberately simple. It splits the remaining time
 //! over the moves still to play (about two dozen if the GUI does not say;
 //! if it does, the next move gets more than those after it), adds some of
-//! the increment, takes off the Move Overhead option, the time each move
-//! loses in communication, and never plans to use more than four-fifths of
-//! the clock. The result is a soft limit, after which no new iteration
-//! starts, and a hard limit, several times as long, after which the search
-//! stops. The soft limit grows and shrinks with how settled the search is
-//! (see [`time_scale`]), and is longer for the side ahead on the clock than
-//! for the one behind. The numbers are options of a tune build: see
-//! [`tune`].
+//! the increment, takes off what each move loses on its way to the GUI, and
+//! never plans to use more than four-fifths of the clock. The result is a soft
+//! limit, after which no new iteration starts, and a hard limit, several times
+//! as long, after which the search stops. The soft limit grows and shrinks with
+//! how settled the search is (see [`time_scale`]), and is longer for the side
+//! ahead on the clock than for the one behind. The numbers are options of a
+//! tune build: see [`tune`].
 //!
 //! The increment counts for three quarters while the clock holds at least
 //! 10 increments, then less and less, down to nothing at 2. Without that,
@@ -32,6 +31,17 @@
 //! same window as the rest, and the reserve stays that of a 100 ms
 //! increment, until the cap of four-fifths of the clock takes over.
 //!
+//! What a move loses on its way, the engine sees itself, by the clock that the
+//! next `go` brings (the clean-room reader of M7 found this in Minic; RubiChess
+//! measured it before). Until then it takes the Move Overhead option for it,
+//! which also says what a single move may lose at most, or twice the usual delay
+//! if that is more. Where an increment or a time control pays for the delay, it
+//! comes off each move's share once. Otherwise it adds up over a game of unknown
+//! length: then a share s becomes s² / (s + r), r being the delay of a few
+//! moves, so that a large share loses little of itself and a small one most.
+//! (Other programs keep back the delays of several moves, too, in other forms:
+//! Stockfish, Weiss, Berserk, Integral and Minic.)
+//!
 //! Of an iteration that does not finish, at most a better move is kept, so the
 //! search does not start one that is unlikely to finish: see
 //! [`Budget::starts_another`]. That keeps the time per move near the soft limit
@@ -45,8 +55,8 @@ use ferrook_core::Color;
 
 use crate::tune;
 
-/// The default of the Move Overhead option: milliseconds kept back on
-/// every move for the GUI and the operating system.
+/// The default of the Move Overhead option: the milliseconds that a move may
+/// lose at most between the engine and the GUI's clock.
 pub const MOVE_OVERHEAD: u64 = 5;
 
 /// The largest increment, in milliseconds, that the clock's reserve is
@@ -77,9 +87,13 @@ pub struct Limits {
     pub ponder: bool,
     /// Restrict the search to these root moves, in UCI notation.
     pub search_moves: Vec<String>,
-    /// Milliseconds kept back on every move for the GUI and the operating
-    /// system. Not part of `go`: it comes from the Move Overhead option.
+    /// The milliseconds that a move may lose at most between the engine and the
+    /// GUI's clock. Not part of `go`: it comes from the Move Overhead option.
     pub move_overhead: u64,
+    /// Milliseconds that a move has lost on its way so far, by the clock; `None`
+    /// before the first one is known. Not part of `go`: [`crate::uci`] measures
+    /// it.
+    pub delay: Option<u64>,
     /// The most pieces a position may have for the search to consult the
     /// Syzygy tablebases, if any are loaded; 0 for never. Not part of `go`:
     /// it comes from the SyzygyProbeLimit option.
@@ -234,7 +248,12 @@ impl Limits {
             Color::White => (self.white_time.or(self.black_time)?, self.white_increment),
             Color::Black => (self.black_time.or(self.white_time)?, self.black_increment),
         };
-        let available = time.saturating_sub(self.move_overhead).max(1);
+        // A millisecond more than measured, for what a clock does not show.
+        let delay = self.delay.map_or(self.move_overhead, |delay| delay + 1);
+        // One move may lose more than the usual one. (Minic, too, adds to what it
+        // has measured.)
+        let single = self.move_overhead.max(2 * self.delay.unwrap_or(0));
+        let available = time.saturating_sub(single).max(1);
         let most = available * 4 / 5;
         // In hundredths of a move. With a number of moves to go, each move
         // after the next counts for less than a whole one, so that the first
@@ -255,10 +274,16 @@ impl Limits {
         } else {
             3 * ramp / 32 + (increment - unit) * ramp / (8 * unit)
         };
-        let soft = (100 * time / moves + planned_increment)
-            .saturating_sub(self.move_overhead)
-            .min(most)
-            .max(1);
+        // Of the delay, `unpaid` is what neither an increment nor a time control
+        // makes up for, as far as it has been measured.
+        let unpaid = match (self.delay, self.moves_to_go) {
+            (Some(_), None) => delay.saturating_sub(increment),
+            _ => 0,
+        };
+        let share = (100 * time / moves + planned_increment).saturating_sub(delay - unpaid);
+        let reserve = tune::time_unpaid() as u64 * unpaid;
+        let kept = reserve - reserve * reserve / (share + reserve).max(1);
+        let soft = share.saturating_sub(kept).min(most).max(1);
         // Less for the side behind on the clock (the second clean-room report
         // of M7 found this in Caissa and Stockfish), and more for the one
         // ahead, by the size of the lead, up to a limit. Not for the last move
@@ -589,6 +614,45 @@ mod tests {
             },
             plan,
         );
+    }
+
+    #[test]
+    fn a_measured_delay_counts_instead_of_the_overhead() {
+        let soft = |time, increment, moves_to_go, delay| {
+            let limits = Limits {
+                move_overhead: 100,
+                delay,
+                ..clock(time, increment, moves_to_go)
+            };
+            limits.budget(Color::White).unwrap().soft.as_millis() as u64
+        };
+        let share = |time: u64| time / tune::time_horizon() as u64;
+        // Nothing is lost on the way: all but a little of the share is for
+        // thinking, on a low clock too, where the overhead would leave none.
+        assert_eq!(soft(1_000, 0, None, None), 1);
+        for time in [1_000, 10_000, 100_000] {
+            let little = tune::time_unpaid() as u64 + 1;
+            let soft = soft(time, 0, None, Some(0));
+            assert!(soft <= share(time) && soft + little >= share(time));
+        }
+        // What is lost and not paid for: the share s becomes s² / (s + r).
+        let (s, r) = (share(20_000), 51 * tune::time_unpaid() as u64);
+        assert!(soft(20_000, 0, None, Some(50)).abs_diff(s * s / (s + r)) <= 1);
+        // An increment or a time control pays for it, but for its own once.
+        assert_eq!(soft(60_000, 100, None, Some(50)), share(60_000) + 75 - 51);
+        let ten = |delay| soft(20_000, 0, Some(10), Some(delay));
+        assert_eq!(ten(0) - ten(50), 50);
+        // One move may lose the whole overhead, or twice the usual delay.
+        let most = |time, delay| {
+            let limits = Limits {
+                move_overhead: 100,
+                delay: Some(delay),
+                ..clock(time, 0, Some(1))
+            };
+            limits.budget(Color::White).unwrap().hard.as_millis() as u64
+        };
+        assert_eq!(most(1_100, 0), 800);
+        assert_eq!(most(1_100, 300), 400);
     }
 
     #[test]

@@ -28,6 +28,9 @@
 //! `go ponder` while the opponent thinks. `ponderhit` says that the opponent
 //! has played it: from then on the clock counts (see
 //! [`Search::pondering`]).
+//!
+//! The clock that a `go` brings shows less than the last move left by what was
+//! lost on the way: [`Delays`] takes a mean of that for the time manager.
 
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +39,7 @@ use std::sync::{Arc, LazyLock};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use ferrook_core::{Move, Position};
+use ferrook_core::{Color, Move, Position};
 
 use crate::numa::{Machine, Places};
 use crate::output::say;
@@ -108,7 +111,8 @@ struct Engine {
     helpers: Helpers,
     /// The machine's groups of cores; none if NumaPolicy says so.
     machine: LazyLock<Machine>,
-    /// Milliseconds kept back on every move: the Move Overhead option.
+    /// The Move Overhead option: the milliseconds that a move may lose at most
+    /// between the engine and the GUI's clock.
     move_overhead: u64,
     /// The SyzygyProbeLimit, SyzygyProbeDepth and Syzygy50MoveRule options
     /// (SyzygyPath opens the tables at once: see [`crate::tablebase`]).
@@ -122,7 +126,108 @@ struct Engine {
     stop: Arc<AtomicBool>,
     /// Set from `go ponder` until `ponderhit`.
     pondering: Arc<AtomicBool>,
-    worker: Option<JoinHandle<(TranspositionTable, Vec<Histories>)>>,
+    worker: Option<JoinHandle<Ended>>,
+    delays: Delays,
+}
+
+/// What a search hands back: the table, the histories, and when it printed its
+/// `bestmove`.
+type Ended = (TranspositionTable, Vec<Histories>, Option<Instant>);
+
+/// The most that one move counts for in [`Delays`], in milliseconds, unless the
+/// Move Overhead option allows for more.
+const MAX_DELAY: i64 = 1_000;
+
+/// What the engine's moves lose between its `bestmove` and the GUI's clock, and
+/// between that clock and the next `go`.
+#[derive(Default)]
+struct Delays {
+    /// The clock of the last `go`, if it brought one.
+    last: Option<Clock>,
+    /// When the last search printed its `bestmove`.
+    answered: Option<Instant>,
+    /// The mean so far, in sixteenths of a millisecond; the last moves count
+    /// the most.
+    mean: Option<i64>,
+}
+
+/// A clock of the side to move.
+struct Clock {
+    side: Color,
+    /// The move's number, as in a FEN.
+    number: u16,
+    /// What it shows, in milliseconds, and what the move adds to it.
+    time: u64,
+    increment: u64,
+    /// Whether it came with a `go ponder`.
+    pondered: bool,
+    /// Since when it runs: from `go` or from `ponderhit` on.
+    started: Option<Instant>,
+}
+
+impl Delays {
+    /// A `go` has brought `now`: learns from it what the last move lost, if it
+    /// is the clock after that move. `overhead` is the Move Overhead option.
+    fn learn(&mut self, now: Option<Clock>, overhead: u64) {
+        let (last, answered) = (self.last.take(), self.answered.take());
+        if let (Some(now), Some(last), Some(answered)) = (&now, last, answered)
+            && let Some(lost) = last.lost(answered, now)
+        {
+            let overhead = overhead as i64;
+            let lost = 16 * lost.min(overhead.max(MAX_DELAY));
+            // The first move is the least typical one: if it has lost more than
+            // the option allows for, it counts as if the mean had been that.
+            let mean = self.mean.unwrap_or(lost.min(16 * overhead));
+            self.mean = Some((3 * mean + lost) / 4);
+        }
+        self.last = now;
+    }
+
+    /// What a move loses, in milliseconds, if that is known.
+    fn per_move(&self) -> Option<u64> {
+        self.mean.map(|mean| (mean.max(0) as u64).div_ceil(16))
+    }
+}
+
+impl Clock {
+    /// The clock of `limits` for the side to move in `position`, which runs
+    /// from `start` on unless the engine is to ponder first.
+    fn of(limits: &Limits, position: &Position, start: Instant) -> Option<Clock> {
+        let side = position.side_to_move();
+        let (time, increment) = match side {
+            Color::White => (limits.white_time, limits.white_increment),
+            Color::Black => (limits.black_time, limits.black_increment),
+        };
+        Some(Clock {
+            side,
+            number: position.fullmove_number(),
+            time: time?,
+            increment,
+            pondered: limits.ponder,
+            started: (!limits.ponder).then_some(start),
+        })
+    }
+
+    /// How many milliseconds are missing on `next`, the clock a move later, if
+    /// this one stopped when the move was `answered`; fewer than none where a
+    /// GUI rounds its clocks, to whole seconds even, which the mean evens out.
+    /// `None` if that cannot be told:
+    /// - if `next` is not the clock a move later, or one of another kind: for a
+    ///   `go ponder` some programs send a clock that they have worked out
+    ///   themselves, and what the last move lost is not in it;
+    /// - if it shows far more than was left, as a new period has begun then;
+    /// - if it shows what this one did, though a move adds to it: on a clock
+    ///   with a delay instead of an increment a quick move costs nothing.
+    fn lost(&self, answered: Instant, next: &Clock) -> Option<i64> {
+        let used = answered.saturating_duration_since(self.started?);
+        let left = (self.time + self.increment).saturating_sub(used.as_millis() as u64);
+        let follows = next.side == self.side
+            && next.number == self.number.saturating_add(1)
+            && next.pondered == self.pondered;
+        let stands = self.increment > 0 && next.time == self.time;
+        let lost = left as i64 - next.time as i64;
+        (follows && !stands && lost >= -MAX_DELAY).then_some(lost)
+    }
 }
 
 impl Engine {
@@ -146,6 +251,7 @@ impl Engine {
             stop: Arc::new(AtomicBool::new(false)),
             pondering: Arc::new(AtomicBool::new(false)),
             worker: None,
+            delays: Delays::default(),
         }
     }
 
@@ -168,6 +274,8 @@ impl Engine {
             "ucinewgame" => {
                 self.stop_search();
                 self.forget();
+                // The way to the GUI stays the same, but not its clock.
+                self.delays.last = None;
             }
             "position" => {
                 // Without waiting for the helpers of the last search, as the
@@ -184,6 +292,9 @@ impl Engine {
             }
             "stop" => self.stop_search(),
             "ponderhit" => {
+                if let Some(clock) = &mut self.delays.last {
+                    clock.started.get_or_insert_with(Instant::now);
+                }
                 self.pondering.store(false, Ordering::Relaxed);
                 // Wake a search that is holding its bestmove back.
                 if let Some(worker) = &self.worker {
@@ -239,17 +350,19 @@ impl Engine {
     fn stop_search(&mut self) {
         self.tell_to_stop();
         if let Some(worker) = self.worker.take() {
-            let (table, histories) = worker.join().unwrap_or_else(|_| {
+            let (table, histories, answered) = worker.join().unwrap_or_else(|_| {
                 say!(
                     "info string the search thread failed; the hash table and histories were reset"
                 );
                 (
                     TranspositionTable::new(self.hash_megabytes),
                     vec![Histories::new()],
+                    None,
                 )
             });
             self.table = Some(table);
             self.histories = Some(histories);
+            self.delays.answered = answered;
         }
     }
 
@@ -298,6 +411,11 @@ impl Engine {
     fn go(&mut self, args: &[&str], start: Instant) {
         let mut limits = parse_go(args);
         limits.move_overhead = self.move_overhead;
+        self.delays.learn(
+            Clock::of(&limits, &self.position, start),
+            self.move_overhead,
+        );
+        limits.delay = self.delays.per_move();
         limits.syzygy_probe_limit = self.syzygy_probe_limit;
         limits.syzygy_probe_depth = self.syzygy_probe_depth;
         limits.syzygy_rule50 = self.syzygy_rule50;
@@ -460,13 +578,13 @@ const BUILT_IN_NETWORK: &str = "<built-in>";
 
 /// The main search of `task`, with `helpers` other threads that send a report
 /// each once they have let go of it: prints the `bestmove`, and returns the
-/// table and the histories.
+/// table, the histories and the time of that answer.
 fn search(
     task: Arc<Task>,
     pondering: &AtomicBool,
     helpers: usize,
     reports: &Receiver<()>,
-) -> (TranspositionTable, Vec<Histories>) {
+) -> Ended {
     let outcome = task
         .search(0)
         .with_helpers(&task.company)
@@ -490,9 +608,11 @@ fn search(
         (Some(mv), None) => say!("bestmove {}", written(mv)),
         (None, _) => say!("bestmove 0000"),
     }
+    let answered = Instant::now();
     assert_eq!(reports.iter().count(), helpers, "a helper has failed");
     let task = Arc::into_inner(task).expect("the helpers have let go of the task");
-    task.end()
+    let (table, histories) = task.end();
+    (table, histories, Some(answered))
 }
 
 fn identify() {
@@ -591,7 +711,135 @@ fn is_go_keyword(word: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+
+    #[test]
+    fn the_next_clock_tells_what_a_move_lost() {
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let clock = |number, time, started: Option<u64>| Clock {
+            side: Color::Black,
+            number,
+            time,
+            increment: 100,
+            pondered: false,
+            started: started.map(after),
+        };
+        let first = clock(20, 5_000, Some(0));
+        // 5,000 + 100 - 300 = 4,800 ms should be left.
+        assert_eq!(first.lost(after(300), &clock(21, 4_760, None)), Some(40));
+        assert_eq!(first.lost(after(300), &clock(21, 5_010, None)), Some(-210));
+        // Another game, a move taken back, a new period of time, and a search
+        // that never got its ponderhit.
+        assert_eq!(first.lost(after(300), &clock(30, 4_760, None)), None);
+        assert_eq!(first.lost(after(300), &clock(20, 4_760, None)), None);
+        assert_eq!(first.lost(after(300), &clock(21, 9_800, None)), None);
+        let missed = clock(20, 5_000, None);
+        assert_eq!(missed.lost(after(300), &clock(21, 4_760, None)), None);
+        let white = Clock {
+            side: Color::White,
+            ..clock(21, 4_760, None)
+        };
+        assert_eq!(first.lost(after(300), &white), None);
+        // A clock with a delay of 100 ms, after a move of 30 and one of 300.
+        assert_eq!(first.lost(after(30), &clock(21, 5_000, None)), None);
+        assert_eq!(first.lost(after(300), &clock(21, 4_800, None)), Some(0));
+
+        // The mean of what the moves lose: 40, then (3 · 40 + 80) / 4 = 50 ms.
+        let mut delays = Delays::default();
+        delays.learn(Some(first), 100);
+        assert_eq!(delays.per_move(), None);
+        delays.answered = Some(after(300));
+        delays.learn(Some(clock(21, 4_760, Some(1_000))), 100);
+        assert_eq!(delays.per_move(), Some(40));
+        delays.answered = Some(after(1_500));
+        delays.learn(Some(clock(22, 4_280, Some(3_000))), 100);
+        assert_eq!(delays.per_move(), Some(50));
+        // A `go` without a clock says nothing, nor does the one after it.
+        delays.answered = Some(after(3_100));
+        delays.learn(None, 100);
+        delays.answered = Some(after(4_000));
+        delays.learn(Some(clock(24, 1_000, Some(5_000))), 100);
+        assert_eq!(delays.per_move(), Some(50));
+
+        // A first move that loses three seconds counts in full if the option
+        // allows for it, else for a second, and for a quarter of it.
+        for (overhead, mean) in [(3_000, 3_000), (0, 250), (100, 325)] {
+            let mut delays = Delays::default();
+            delays.learn(Some(clock(1, 60_000, Some(0))), overhead);
+            delays.answered = Some(after(300));
+            delays.learn(Some(clock(2, 56_800, None)), overhead);
+            assert_eq!(delays.per_move(), Some(mean));
+        }
+
+        // A GUI that shows whole seconds, for moves of 300 ms that lose nothing:
+        // the clock is short by 700 ms at times, and has 300 more at others.
+        let (mut delays, mut most) = (Delays::default(), 0);
+        for number in 1..100 {
+            let left = 100_000 - 300 * u64::from(number);
+            delays.answered = Some(after(300));
+            let shown = Clock {
+                increment: 0,
+                ..clock(number, left / 1_000 * 1_000, Some(0))
+            };
+            delays.learn(Some(shown), 5);
+            most = most.max(delays.per_move().unwrap_or(0));
+        }
+        assert!((100..400).contains(&most) && delays.per_move() < Some(250));
+    }
+
+    #[test]
+    fn a_clock_made_for_pondering_is_no_measure() {
+        // Each move takes 300 ms and loses 150, and gets 2,000. A `go ponder`
+        // brings the last true clock, less the time that the GUI's own watch
+        // shows. After a plain `go` nothing is missing on that one, after a
+        // `ponderhit` what the move before had lost.
+        let start = Instant::now();
+        let after = |millis| start + Duration::from_millis(millis);
+        let clock = |number, time, pondered, started: Option<u64>| Clock {
+            side: Color::White,
+            number,
+            time,
+            increment: 2_000,
+            pondered,
+            started: started.map(after),
+        };
+        let mut delays = Delays::default();
+        delays.learn(Some(clock(10, 100_000, false, Some(0))), 200);
+        delays.answered = Some(after(300));
+        delays.learn(Some(clock(11, 101_700, true, None)), 200);
+        assert_eq!(delays.per_move(), None);
+        delays.last.as_mut().unwrap().started = Some(after(5_000));
+        delays.answered = Some(after(5_300));
+        delays.learn(Some(clock(12, 103_250, true, None)), 200);
+        assert_eq!(delays.per_move(), Some(150));
+    }
+
+    #[test]
+    fn a_game_shows_the_delay() {
+        let mut engine = Engine::new();
+        engine.handle("position startpos");
+        engine.handle("go depth 1 wtime 100000 btime 100000");
+        engine.handle("position startpos moves e2e4 e7e5");
+        // Ten seconds are gone, most of them not the engine's.
+        engine.handle("go depth 1 wtime 90000 btime 100000");
+        let mean = (3 * engine.move_overhead + MAX_DELAY as u64).div_ceil(4);
+        assert_eq!(engine.delays.per_move(), Some(mean));
+        // While it ponders, its clock stands still; from `ponderhit` on it runs.
+        engine.handle("position startpos moves e2e4 e7e5 g1f3 b8c6");
+        engine.handle("go ponder depth 1 wtime 88000 btime 100000");
+        assert!(engine.delays.last.as_ref().unwrap().started.is_none());
+        engine.handle("ponderhit");
+        assert!(engine.delays.last.as_ref().unwrap().started.is_some());
+        engine.stop_search();
+        assert!(engine.delays.answered.is_some());
+        // Another game has another clock.
+        engine.handle("ucinewgame");
+        assert!(engine.delays.last.is_none());
+        assert_eq!(engine.delays.per_move(), Some(mean));
+    }
 
     #[test]
     fn parses_go_commands() {
