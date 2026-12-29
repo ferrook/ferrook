@@ -31,6 +31,8 @@
 //! so that its inner loops have fixed lengths. The sums keep [`UNROLL`]
 //! accumulators, so that a multiply-add need not wait for the one before.
 
+use std::sync::atomic::AtomicI16;
+
 use crate::nnue::{Layer, Layer8, MAX_OUTPUT_WEIGHT, MOST_UNITS, QA, QS, QW, STEP};
 
 /// The largest output term in size: an activation (at most [`QA`]) times an
@@ -75,6 +77,46 @@ fn prefetch_next<const H: usize, const COUNT: usize>(column: *const i8, block: u
         for line in (0..COUNT).step_by(64) {
             prefetch(column.wrapping_add(next + line).cast());
         }
+    }
+}
+
+/// The scores of a learning table, from the start of a cache line on, so that
+/// those of a piece for its 64 destinations lie in two lines.
+pub struct Scores(Box<[ScoreLine]>);
+
+/// A cache line of scores.
+#[repr(C, align(64))]
+struct ScoreLine([AtomicI16; 32]);
+
+impl Scores {
+    /// `count` scores that start at `start`: whole lines of them.
+    pub fn new(count: usize, start: i16) -> Scores {
+        assert_eq!(count % 32, 0, "a table is made of whole lines");
+        let line = || ScoreLine(std::array::from_fn(|_| AtomicI16::new(start)));
+        Scores(std::iter::repeat_with(line).take(count / 32).collect())
+    }
+}
+
+impl std::ops::Deref for Scores {
+    type Target = [AtomicI16];
+
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn deref(&self) -> &[AtomicI16] {
+        const { assert!(size_of::<ScoreLine>() == 32 * size_of::<AtomicI16>()) };
+        // SAFETY: a line is 32 scores and nothing else, by its size, so the
+        // scores of all lines lie one behind the other. They are borrowed for
+        // as long as the lines are.
+        unsafe { std::slice::from_raw_parts(self.0.as_ptr().cast(), 32 * self.0.len()) }
+    }
+}
+
+impl std::ops::DerefMut for Scores {
+    #[inline(always)]
+    #[allow(unsafe_code)]
+    fn deref_mut(&mut self) -> &mut [AtomicI16] {
+        // SAFETY: as in `deref`, and the lines are borrowed for this alone.
+        unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr().cast(), 32 * self.0.len()) }
     }
 }
 
@@ -1965,6 +2007,7 @@ mod neon {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::atomic::Ordering;
 
     use ferrook_core::rng::SplitMix64;
 
@@ -1977,6 +2020,23 @@ mod tests {
         /// without Arm's dot product. A build for newer CPUs only stays with
         /// its version.
         pub(super) static OLDER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    #[test]
+    fn a_table_of_scores_starts_at_a_cache_line() {
+        let mut table = Scores::new(96, -7);
+        assert_eq!(table.len(), 96);
+        assert_eq!(table.as_ptr().addr() % 64, 0);
+        *table[95].get_mut() = 5;
+        table[31].store(6, Ordering::Relaxed);
+        let read: Vec<i16> = table.iter().map(|x| x.load(Ordering::Relaxed)).collect();
+        let expected = |at| {
+            [(31, 6), (95, 5)]
+                .iter()
+                .find(|x| x.0 == at)
+                .map_or(-7, |x| x.1)
+        };
+        assert!(read.iter().copied().eq((0..96).map(expected)));
     }
 
     /// `count` rounds of a test, or a fiftieth of them under Miri.

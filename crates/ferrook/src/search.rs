@@ -99,6 +99,7 @@ use crate::nnue::{self, Change, Evaluator};
 use crate::output::say;
 use crate::sample::Sample;
 use crate::see;
+use crate::simd::Scores;
 use crate::tablebase;
 use crate::time::{self, Budget, Limits, Signs};
 use crate::tt::{Bound, Hit, TranspositionTable};
@@ -297,17 +298,17 @@ pub struct Histories {
     /// How well each quiet move, by side to move, whether the opponent
     /// attacks its from and its to square, and those squares, has done: see
     /// [`quiet_index`] and [`update_history`].
-    quiet: Box<[AtomicI16]>,
+    quiet: Scores,
     /// How well each quiet move, by its piece and destination, has done where
     /// the pawns stood the same: see [`quiet_places`].
-    pawns: Box<[AtomicI16]>,
+    pawns: Scores,
     /// How well each quiet move, by its piece and destination, has done
     /// right after an earlier move, by that move's piece and destination:
     /// see [`continuation_index`].
-    continuation: Box<[AtomicI16]>,
+    continuation: Scores,
     /// How well each capture, by its piece, its destination and the piece it
     /// takes, has done: see [`capture_index`].
-    capture: Box<[AtomicI16]>,
+    capture: Scores,
     /// The static evaluation's average errors.
     corrections: Corrections,
     /// The key of the position that the last search expected at the next one:
@@ -319,28 +320,28 @@ pub struct Histories {
 /// 1/256 centipawn: see [`Search::correction`].
 struct Corrections {
     /// Per side to move and pawn structure: see [`pawn_index`].
-    pawns: Box<[AtomicI16]>,
+    pawns: Scores,
     /// Per owner, side to move and arrangement of that owner's pieces other
     /// than pawns: see [`nonpawn_index`].
-    pieces: Box<[AtomicI16]>,
+    pieces: Scores,
     /// Per side to move and arrangement of both sides' knights, bishops and
     /// kings: see [`minor_index`].
-    minor: Box<[AtomicI16]>,
+    minor: Scores,
     /// Per side to move and squares of both kings.
-    kings: Box<[AtomicI16]>,
+    kings: Scores,
     /// Per last two moves, each by its piece and destination: see
     /// [`Search::move_correction_index`].
-    moves: Box<[AtomicI16]>,
+    moves: Scores,
 }
 
 impl Corrections {
     fn new() -> Corrections {
         Corrections {
-            pawns: zeros(2 * CORRECTION_SIZE),
-            pieces: zeros(4 * CORRECTION_SIZE),
-            minor: zeros(2 * CORRECTION_SIZE),
-            kings: zeros(2 * 64 * 64),
-            moves: zeros(CONTINUATIONS * CONTINUATIONS),
+            pawns: scores(2 * CORRECTION_SIZE, 0),
+            pieces: scores(4 * CORRECTION_SIZE, 0),
+            minor: scores(2 * CORRECTION_SIZE, 0),
+            kings: scores(2 * 64 * 64, 0),
+            moves: scores(CONTINUATIONS * CONTINUATIONS, 0),
         }
     }
 
@@ -427,9 +428,8 @@ impl Histories {
 }
 
 /// `count` scores that start at `start`.
-fn scores(count: usize, start: Score) -> Box<[AtomicI16]> {
-    let start = || AtomicI16::new(start as i16);
-    std::iter::repeat_with(start).take(count).collect()
+fn scores(count: usize, start: Score) -> Scores {
+    Scores::new(count, start as i16)
 }
 
 impl Default for Histories {
