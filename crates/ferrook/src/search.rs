@@ -94,9 +94,10 @@ use std::time::{Duration, Instant};
 
 use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, Position};
-use ferrook_core::{attacks, cycles, threats};
+use ferrook_core::{cycles, threats};
 
 use crate::chances;
+use crate::checks::Checks;
 use crate::eval::{Score, is_insufficient_material, won_ending};
 use crate::nnue::{self, Change, Evaluator};
 use crate::output::say;
@@ -1689,6 +1690,8 @@ impl<'a> Search<'a> {
         // history needs them.
         let attacked = OnceCell::new();
         let attacked = || attacked.get_or_init(|| position.attacked(!position.side_to_move()));
+        let checks = OnceCell::new();
+        let checks = || checks.get_or_init(|| Checks::of(position));
         let mut picker = Picker::new(generated.as_ref(), table_move_here);
         picker.noisy = noisy.as_ref();
         picker.bar = (!in_check).then(tune::quiet_bar);
@@ -1728,7 +1731,7 @@ impl<'a> Search<'a> {
         // How many moves the order has had so far.
         let mut next = 0;
         while let Some((mv, order)) = picker.pick(position, &self.histories.capture, || {
-            Some(self.quiet_order(position, attacked(), ply))
+            Some(self.quiet_order(position, attacked(), checks(), ply))
         }) {
             if Some(mv) == excluded {
                 continue;
@@ -1736,9 +1739,7 @@ impl<'a> Search<'a> {
             let i = next;
             next += 1;
             let quiet = is_quiet(mv);
-            // Whether it gives check, found when first asked for.
-            let checking = OnceCell::new();
-            let checking = || *checking.get_or_init(|| position.gives_check(mv));
+            let checking = || checks().given_by(position, mv);
             let extension = if Some(mv) == table_move { extension } else { 0 };
             let mut new_depth = depth - 1 + extension;
             // On the principal variation the table's move does not drop into
@@ -2265,11 +2266,13 @@ impl<'a> Search<'a> {
         let hope = plain.map(|plain| plain + tune::qs_fut_margin());
         let attacked: OnceCell<Attacked> = OnceCell::new();
         let attacked = || attacked.get_or_init(|| position.attacked(!position.side_to_move()));
+        let checks = OnceCell::new();
+        let checks = || checks.get_or_init(|| Checks::of(position));
         while let Some((mv, _)) = picker.pick(position, &self.histories.capture, || {
             // The quiet answers to a check come in the order of the main
             // search (as in Stockfish, Reckless, PlentyChess, Viridithas and
             // Stormphrax).
-            in_check.then(|| self.quiet_order(position, attacked(), ply))
+            in_check.then(|| self.quiet_order(position, attacked(), checks(), ply))
         }) {
             // In check, once a move holds, the other quiet ones are not needed
             // (as in Stockfish, Reckless and PlentyChess).
@@ -2286,7 +2289,7 @@ impl<'a> Search<'a> {
                 let hope = hope.filter(|_| {
                     last_to != Some(mv.to().index())
                         && mv.promotion().is_none()
-                        && !position.gives_check(mv)
+                        && !checks().given_by(position, mv)
                 });
                 if hope.is_some() && seen > tune::qs_moves() {
                     continue;
@@ -2649,8 +2652,14 @@ impl<'a> Search<'a> {
     }
 
     /// What scores the quiet moves of `position` at `ply`, where the opponent
-    /// attacks the squares `attacked`.
-    fn quiet_order(&self, position: &Position, attacked: &Attacked, ply: usize) -> QuietOrder<'_> {
+    /// attacks the squares `attacked` and `checks` says what gives check.
+    fn quiet_order(
+        &self,
+        position: &Position,
+        attacked: &Attacked,
+        checks: &Checks,
+        ply: usize,
+    ) -> QuietOrder<'_> {
         let own = QUIET_SCORES * position.side_to_move().index();
         let after = |back: usize| {
             ply.checked_sub(back)
@@ -2675,7 +2684,7 @@ impl<'a> Search<'a> {
             after_sixth: after(6),
             attacked: attacked.by_any,
             threats: threats(attacked),
-            checks: check_squares(position),
+            checks: checks.squares,
             by_root: (ply == 0).then(|| {
                 self.histories.by_root[64 * 64 * position.side_to_move().index()..]
                     .first_chunk()
@@ -3510,22 +3519,6 @@ struct QuietOrder<'a> {
     checks: [Bitboard; 6],
     /// At the root, how well its own moves have done.
     by_root: Option<&'a [AtomicI16; 64 * 64]>,
-}
-
-/// For each kind of piece, the squares from which one of the side to move gives
-/// check.
-fn check_squares(position: &Position) -> [Bitboard; 6] {
-    let enemy = !position.side_to_move();
-    let (king, occupied) = (position.king(enemy), position.occupied());
-    let straight = attacks::rook_attacks(king, occupied);
-    let slanting = attacks::bishop_attacks(king, occupied);
-    let mut checks = [Bitboard::EMPTY; 6];
-    checks[PieceKind::Pawn.index()] = attacks::pawn_attacks(enemy, king);
-    checks[PieceKind::Knight.index()] = attacks::knight_attacks(king);
-    checks[PieceKind::Bishop.index()] = slanting;
-    checks[PieceKind::Rook.index()] = straight;
-    checks[PieceKind::Queen.index()] = straight | slanting;
-    checks
 }
 
 /// Whether the quiet move `mv` gives check with the piece that moves, from one
@@ -5031,7 +5024,7 @@ mod tests {
                 attacked: attacked.by_any,
                 threats: threats(&attacked),
                 by_root: None,
-                checks: check_squares(&position),
+                checks: Checks::of(&position).squares,
             };
             let table_move =
                 (rng.below(2) == 0).then(|| moves[rng.below(moves.len() as u64) as usize]);
