@@ -12,7 +12,7 @@
 //!       [--buckets none] [--outputs 1] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks]
 //!       [--sparsity 0] [--hidden 512]
 //!       [--superbatches 40] [--wdl 0.4] [--wdl-end <x>] [--power 2] [--above 1]
-//!       [--men <8 parts>]
+//!       [--men <8 parts>] [--losing-captures]
 //!       [--lr 0.001] [--lr-step 18 | --lr-end <x> [--lr-geometric]
 //!       [--lr-first <n>] [--lr-last <n>]]
 //!       [--batch 16384] [--beta1 0.9] [--beta2 0.999] [--threads 4]
@@ -169,7 +169,11 @@
 //! expect, and `--scored-share` sets how much of the samples they are. With
 //! `--men` only a part of all these positions is read, another one for each
 //! output bucket: eight numbers up to 1, from the fewest men to the most, such
-//! as `--men 0.1,0.3,0.7,1,1,1,1,0.7` (see `men.rs`).
+//! as `--men 0.1,0.3,0.7,1,1,1,1,0.7` (see `men.rs`). With
+//! `--losing-captures` the positions of binpacks are read, too, that a game
+//! went on from with a capture that lost material (`exchange.rs`), as in
+//! trainings of Stockfish in 2024 and of PlentyChess: no search plays such a
+//! capture first, so the network has to judge these positions as they stand.
 //! Checkpoints go to
 //! `<out>/<id>-<superbatch>/`, every ten superbatches, or every
 //! `--save-every`, and at the end. `--resume <checkpoint>`, with the options
@@ -182,6 +186,7 @@
 mod batches;
 mod board;
 mod checkpoints;
+mod exchange;
 mod expected;
 mod filter;
 mod first;
@@ -232,7 +237,7 @@ use checkpoints::Checkpoints;
 use men::ByMen;
 use mixed::Mixed;
 use netfile::{Layout, QA, QB, SCALE, Stacks, set_against};
-use unpack::Unpacked;
+use unpack::{Unpacked, Wanted};
 
 /// The positions of a superbatch: 6,104 batches of 16,384.
 const POSITIONS: usize = 6_104 * 16_384;
@@ -252,7 +257,7 @@ const QW: i16 = 64;
 const QS: i32 = 127 * QW as i32;
 
 const USAGE: &str = "usage: train --id <name> --out <dir> (--data <file> | --binpack <file> | --binpack-bt6 <file> | --games <folder>)... [--decoders <n>] [--scored <file>... [--scored-share <x>]] \
-                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--own-kernels] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--above <x>] [--men <8 parts>] [--lr <x>] \
+                     [--buckets <none|kb4|kb8|kb12|kb12q|kb32|kb32h>] [--outputs <1|2|4|8>] [--stacks <a>x<b>] [--dual] [--skip] [--shared-stacks] [--sparsity <x>] [--rounded] [--own-kernels] [--threats] [--threat-width <n>] [--threat-clip <n>] [--hidden <n>] [--superbatches <n>] [--wdl <x>] [--wdl-end <x>] [--power <x>] [--above <x>] [--men <8 parts>] [--losing-captures] [--lr <x>] \
                      [--lr-step <n> | --lr-end <x> [--lr-geometric] [--lr-first <n>] [--lr-last <n>]] [--batch <n>] [--beta1 <x>] [--beta2 <x>] [--threads <n>] [--save-every <n>] [--resume <checkpoint>]";
 
 struct Options {
@@ -309,6 +314,8 @@ struct Options {
     above: f32,
     /// Which part of the positions with so many men is read, if not all.
     men: Option<ByMen>,
+    /// Those too before a capture that lost material.
+    losing_captures: bool,
     lr: f32,
     lr_step: usize,
     /// The learning rate at the last superbatch, if it should fall along a
@@ -365,6 +372,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         power: 2.0,
         above: 1.0,
         men: None,
+        losing_captures: false,
         lr: 0.001,
         lr_step: 18,
         lr_end: None,
@@ -405,6 +413,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
         }
         if arg == "--threats" {
             options.threats = true;
+            continue;
+        }
+        if arg == "--losing-captures" {
+            options.losing_captures = true;
             continue;
         }
         if arg == "--lr-geometric" {
@@ -526,6 +538,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
             .is_some_and(|end| end > 0.0 && options.lr > 0.0)
     {
         return Err("--lr-geometric needs --lr-end, above 0 like --lr".into());
+    }
+    if options.losing_captures && options.binpacks.is_empty() && options.by_bt6.is_empty() {
+        return Err("--losing-captures needs --binpack or --binpack-bt6".into());
     }
     if options.batch == 0 || !POSITIONS.is_multiple_of(options.batch) {
         return Err(format!(
@@ -1231,7 +1246,10 @@ where
                     by_bt6,
                     folders,
                     options.decoders,
-                    options.men,
+                    Wanted {
+                        men: options.men,
+                        losing_captures: options.losing_captures,
+                    },
                 )?)
             };
             if let Some(games) = &packed {
@@ -1538,6 +1556,7 @@ mod tests {
         let second: Vec<f32> = (91..=180).map(|n| rate.lr(0, n)).collect();
         assert_eq!(second, even);
         for refused in [
+            "--losing-captures",
             "--lr-end 0.1 --superbatches 9 --lr-first 0",
             "--lr-end 0.1 --superbatches 9 --lr-first 4",
             "--lr-end 0.1 --superbatches 9 --lr-first 4 --resume y/x-2",

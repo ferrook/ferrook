@@ -33,7 +33,8 @@ use bulletformat::ChessBoard;
 use ferrook_core::rng::SplitMix64;
 use sfbinpack::ChunkReader;
 
-use crate::filter::{DECISIVE, Verdict, verdict};
+use crate::exchange;
+use crate::filter::{DECISIVE, Verdict, is_plain_capture, verdict};
 use crate::games::{Counts, Keep, replay};
 use crate::men::ByMen;
 use crate::packs::{HEADER, payload, random_symmetry, to_chess_board};
@@ -68,6 +69,17 @@ struct Chunk {
     at: u64,
 }
 
+/// Which positions of the games are taken, of those that `filter.rs` keeps and
+/// beside them.
+#[derive(Clone, Copy, Default)]
+pub struct Wanted {
+    /// Which part of those with so many men, if not all.
+    pub men: Option<ByMen>,
+    /// Those too that a game in a binpack went on from with a capture that lost
+    /// material (see [`exchange`]).
+    pub losing_captures: bool,
+}
+
 #[derive(Clone)]
 pub struct Unpacked {
     files: Vec<(String, Format)>,
@@ -76,19 +88,19 @@ pub struct Unpacked {
     positions: usize,
     threads: usize,
     pool: usize,
-    /// Which part of the positions is taken, if not all.
-    men: Option<ByMen>,
+    wanted: Wanted,
 }
 
-/// Decodes `chunk` of `file`, and hands on every position to train on, or the
-/// part of them that `men` names.
+/// Decodes `chunk` of `file`, and hands on every position to train on that is
+/// `wanted`.
 fn decode(
     chunk: &[u8],
     (file, format): &(String, Format),
-    men: Option<ByMen>,
+    wanted: Wanted,
     rng: &mut SplitMix64,
     mut take: impl FnMut(ChessBoard, &mut SplitMix64),
 ) {
+    let men = wanted.men;
     if *format == Format::Records {
         let rules = Keep {
             max_score: DECISIVE.into(),
@@ -107,9 +119,14 @@ fn decode(
     let mut reader = ChunkReader::default();
     while reader.has_next(chunk) {
         let mut entry = reader.next(chunk);
-        if matches!(verdict(&entry), Verdict::Kept | Verdict::Decisive)
-            && men.is_none_or(|men| men.takes(entry.pos.occupied().count(), rng))
-        {
+        let kept = match verdict(&entry) {
+            Verdict::Kept | Verdict::Decisive => true,
+            Verdict::Noisy => {
+                wanted.losing_captures && is_plain_capture(&entry) && exchange::loses(&entry)
+            }
+            _ => false,
+        };
+        if kept && men.is_none_or(|men| men.takes(entry.pos.occupied().count(), rng)) {
             if *format == Format::ScoredByBt6 {
                 entry.score = bt6_as_bt4(entry.score);
             }
@@ -177,11 +194,7 @@ fn stretches(bytes: &[u8], least: usize) -> Vec<(u64, u32)> {
 
 /// The chunks of `files`, whose first has the number `first`, and how many
 /// positions to train on they hold, estimated from [`SAMPLES`] of them.
-fn index(
-    files: &[(String, Format)],
-    first: u32,
-    men: Option<ByMen>,
-) -> io::Result<(Vec<Chunk>, f64)> {
+fn index(files: &[(String, Format)], first: u32, wanted: Wanted) -> io::Result<(Vec<Chunk>, f64)> {
     let mut chunks = Vec::new();
     for (file, (path, format)) in (first..).zip(files) {
         let found = match format {
@@ -197,8 +210,8 @@ fn index(
         let chunk = chunks[(2 * sample + 1) * chunks.len() / (2 * samples)];
         let file = &files[(chunk.file - first) as usize];
         read(&mut File::open(&file.0)?, chunk, &mut bytes)?;
-        decode(&bytes, file, men, &mut SplitMix64::new(0), |_, _| {
-            found += 1
+        decode(&bytes, file, wanted, &mut SplitMix64::new(0), |_, _| {
+            found += 1;
         });
     }
     let mean = f64::from(found) / samples.max(1) as f64;
@@ -227,13 +240,13 @@ fn records(folder: &str) -> io::Result<Vec<(String, Format)>> {
 impl Unpacked {
     /// The games in `binpacks`, in the binpacks `by_bt6` that Lc0's network BT6
     /// has scored and in the folders of records `folders`, decoded by `threads`
-    /// threads; of their positions the part that `men` names.
+    /// threads; of their positions those that are `wanted`.
     pub fn new(
         binpacks: &[String],
         by_bt6: &[String],
         folders: &[String],
         threads: usize,
-        men: Option<ByMen>,
+        wanted: Wanted,
     ) -> Result<Self, String> {
         // The files, and for each binpack and folder which of them it is.
         let mut files: Vec<(String, Format)> = Vec::new();
@@ -252,7 +265,7 @@ impl Unpacked {
         let indexed: Vec<io::Result<(Vec<Chunk>, f64)>> = thread::scope(|scope| {
             let readers: Vec<_> = (sources.iter())
                 .map(|(_, its)| (&files[its.clone()], its.start as u32))
-                .map(|(its_files, first)| scope.spawn(move || index(its_files, first, men)))
+                .map(|(its_files, first)| scope.spawn(move || index(its_files, first, wanted)))
                 .collect();
             let joined = readers.into_iter().map(|reader| reader.join());
             joined.map(|one| one.expect("no panic")).collect()
@@ -273,7 +286,7 @@ impl Unpacked {
             positions: positions as usize,
             threads,
             pool: POOL,
-            men,
+            wanted,
         })
     }
 
@@ -334,7 +347,7 @@ impl Unpacked {
             handle
                 .and_then(|handle| read(handle, chunk, &mut bytes))
                 .unwrap_or_else(|error| panic!("{}: {error}", games.0));
-            decode(&bytes, games, self.men, &mut rng, |mut position, rng| {
+            decode(&bytes, games, self.wanted, &mut rng, |mut position, rng| {
                 if pool.len() < room {
                     pool.push(position);
                     return;
@@ -399,7 +412,7 @@ pub mod tests {
 
     /// [`Unpacked`] with small pools.
     pub fn with_pool(files: &[String], threads: usize, pool: usize) -> Unpacked {
-        let games = Unpacked::new(files, &[], &[], threads, None).unwrap();
+        let games = Unpacked::new(files, &[], &[], threads, Wanted::default()).unwrap();
         Unpacked { pool, ..games }
     }
 
@@ -428,8 +441,11 @@ pub mod tests {
     fn a_pass_takes_the_part_with_so_many_men() {
         let (folder, files) = binpacks("unpack-men", &[160, 120]);
         let of_men = |part| {
-            let men = ByMen([part, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
-            Unpacked::new(&files, &[], &[], 1, Some(men))
+            let wanted = Wanted {
+                men: Some(ByMen([part, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0])),
+                ..Wanted::default()
+            };
+            Unpacked::new(&files, &[], &[], 1, wanted)
         };
         assert!(of_men(0.0).is_err());
         assert_eq!(of_men(1.0).unwrap().positions(), 280 * EACH);
@@ -444,6 +460,46 @@ pub mod tests {
         let part = seen.len() as f64 / (280 * EACH) as f64;
         assert!((part - 0.3).abs() < 0.05, "{part}");
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn captures_that_lose_material_are_taken_when_wanted() {
+        let square = |name| Square::from_string(name).unwrap();
+        // A quiet move, a queen given for a pawn, a pawn won, a check answered
+        // by a losing capture.
+        let moves = [
+            ("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 30", "d1", "d2"),
+            ("4k3/8/4p3/3p4/8/8/8/3QK3 w - - 0 30", "d1", "d5"),
+            ("4k3/8/8/3p4/8/8/8/3QK3 w - - 0 30", "d1", "d5"),
+            ("4k3/8/8/7p/6r1/8/8/3Q2K1 w - - 0 30", "d1", "g4"),
+        ];
+        let mut writer = CompressedTrainingDataEntryWriter::new_in_memory().unwrap();
+        for (score, (fen, from, to)) in (1..).zip(moves) {
+            let entry = TrainingDataEntry {
+                pos: Position::from_fen(fen).unwrap(),
+                mv: Move::normal(square(from), square(to)),
+                score,
+                ply: 40,
+                result: 0,
+            };
+            writer.write_entry(&entry).unwrap();
+        }
+        let bytes = writer.into_bytes().unwrap();
+        let taken = |losing_captures| {
+            let men = None;
+            let wanted = Wanted {
+                men,
+                losing_captures,
+            };
+            let (mut scores, file) = (Vec::new(), (String::new(), Format::Binpack));
+            let mut rng = SplitMix64::new(1);
+            decode(&bytes[HEADER..], &file, wanted, &mut rng, |record, _| {
+                scores.push(record.score);
+            });
+            scores
+        };
+        assert_eq!(taken(false), [1]);
+        assert_eq!(taken(true), [1, 2]);
     }
 
     #[test]
@@ -468,7 +524,7 @@ pub mod tests {
     #[test]
     fn scores_of_bt6_are_put_on_bt4s_scale() {
         let (folder, files) = binpacks("unpack-bt6", &[7, 5]);
-        let both = Unpacked::new(&files[..1], &files[1..], &[], 1, None).unwrap();
+        let both = Unpacked::new(&files[..1], &files[1..], &[], 1, Wanted::default()).unwrap();
         let both = Unpacked { pool: 0, ..both };
         let mut seen = scores(&both, 0, 12 * EACH);
         seen.sort_unstable();
@@ -507,9 +563,9 @@ pub mod tests {
         let whole = std::fs::read(&files[0]).unwrap();
         for broken in [&whole[..0], &whole[..whole.len() - 1], &whole[1..]] {
             std::fs::write(&files[0], broken).unwrap();
-            assert!(Unpacked::new(&files, &[], &[], 2, None).is_err());
+            assert!(Unpacked::new(&files, &[], &[], 2, Wanted::default()).is_err());
         }
-        assert!(Unpacked::new(&["nowhere".to_owned()], &[], &[], 2, None).is_err());
+        assert!(Unpacked::new(&["nowhere".to_owned()], &[], &[], 2, Wanted::default()).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -585,7 +641,7 @@ pub mod tests {
         }
         std::fs::write(folder.join("1.txt"), "what datagen logs").unwrap();
         let folders = [folder.to_str().unwrap().to_owned()];
-        let games = Unpacked::new(&[], &[], &folders, 1, None).unwrap();
+        let games = Unpacked::new(&[], &[], &folders, 1, Wanted::default()).unwrap();
         let games = Unpacked { pool: 0, ..games };
         let all = score as usize;
         assert_eq!((games.positions(), games.chunks.len()), (all, 3));
@@ -599,11 +655,11 @@ pub mod tests {
             sorted.sort_unstable();
             assert!(sorted == Vec::from_iter(0..all));
         }
-        assert!(Unpacked::new(&[], &[], &["nowhere".to_owned()], 1, None).is_err());
+        assert!(Unpacked::new(&[], &[], &["nowhere".to_owned()], 1, Wanted::default()).is_err());
         for number in 0..3 {
             std::fs::remove_file(folder.join(format!("{number}.games"))).unwrap();
         }
-        assert!(Unpacked::new(&[], &[], &folders, 1, None).is_err());
+        assert!(Unpacked::new(&[], &[], &folders, 1, Wanted::default()).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

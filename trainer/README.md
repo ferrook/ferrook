@@ -57,6 +57,7 @@ Building: `cargo build --release --bin convert` needs nothing special. `train` n
 | `--scored <file>...` | Positions that no game led to (`binpack --tree`), trained on the result that their score lets expect. Needs `--threats`. |
 | `--scored-share <x>` | The share of the samples they make up. Without it, that is their share of all positions. |
 | `--men <8 parts>` | Reads only a part of all these positions, another one for each output bucket: eight numbers from 0 to 1, from the fewest men to the most. Games hold many positions with few men, which are easy to judge, and a network errs most in the middlegame: `--men 0.1,0.3,0.7,1,1,1,1,0.7` (`src/men.rs`). |
+| `--losing-captures` | Reads those positions of binpacks, too, that a game went on from with a capture that lost material by exchange; without it no position before a capture is read. Stockfish's trainings of 2024 and PlentyChess's read them. |
 | `--wdl 0.4` | The weight of the game's result. In the clean lineage 0.4 beat 0.75 by SPRT on the same data, and in the fast lineage it brought fast-004's gain, where more data alone had brought none (`crates/ferrook/networks/README.md`). |
 | `--wdl-end <x>` | Moves that weight linearly to `x` by the last superbatch. |
 

@@ -4,12 +4,14 @@
 
 //! Which positions of a Stockfish-format binpack are trained on, for
 //! `binpack`, which decodes them into bulletformat, and for `train
-//! --binpack`, which decodes them on the way (`unpack.rs`). A position is kept from ply 16 on, not in check, played on with a quiet move (no
-//! capture, promotion, castling or en passant) and scored within
-//! [`DECISIVE`] centipawns: the conditions of the filter in bullet's
-//! `examples/simple.rs`, with a bound of 3,000 centipawns. Ferrook's own
-//! games pass through the same rules in `convert`, apart from the first
-//! plies, which its random openings already skip.
+//! --binpack`, which decodes them on the way (`unpack.rs`). A position is kept
+//! from ply 16 on, not in check, played on with a quiet move (no capture,
+//! promotion, castling or en passant; `train --losing-captures` also keeps
+//! those before a capture that loses material) and scored within [`DECISIVE`]
+//! centipawns: the conditions of the filter in bullet's `examples/simple.rs`,
+//! with a bound of 3,000 centipawns. Ferrook's own games pass through the same
+//! rules in `convert`, apart from the first plies, which its random openings
+//! already skip.
 
 use sfbinpack::TrainingDataEntry;
 use sfbinpack::chess::{r#move::MoveType, piecetype::PieceType};
@@ -39,6 +41,14 @@ pub enum Verdict {
     Decisive,
     /// Marked by the set it comes from as not to be trained on.
     LeftOut,
+}
+
+/// Whether the game went on with a capture that is neither a promotion nor en
+/// passant.
+#[allow(dead_code)] // Only `train` asks; `binpack` drops them all.
+pub fn is_plain_capture(entry: &TrainingDataEntry) -> bool {
+    entry.mv.mtype() == MoveType::Normal
+        && entry.pos.piece_at(entry.mv.to()).piece_type() != PieceType::None
 }
 
 pub fn verdict(entry: &TrainingDataEntry) -> Verdict {
