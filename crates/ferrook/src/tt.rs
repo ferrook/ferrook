@@ -18,14 +18,15 @@
 //! two exceptions. A much deeper result of the current search stays, unless
 //! the new one is exact; one a few plies deeper goes, as it answered an
 //! earlier question, with another window. And a quiescence search's result, at
-//! depth 0, never replaces a deeper one. A position new to the bucket takes the
-//! place of the entry worth least, by its depth and by how many searches ago
-//! it was written. There are many times more results of the quiescence search
-//! than others, so they mostly replace each other. Mate scores are stored
-//! relative to the node rather than the root, so that they stay right when the
-//! same position is reached at another distance from the root. An entry also
-//! keeps the position's static evaluation, so that a position met again needs
-//! no second one.
+//! depth 0, replaces only an entry of few plies or of an earlier search, and
+//! none at all if it is exact or a mere evaluation (the depths and the ages as
+//! in Stockfish). A position new to the bucket takes the place of the entry
+//! worth least, by its depth and by how many searches ago it was written. There
+//! are many times more results of the quiescence search than others, so they
+//! mostly replace each other. Mate scores are stored relative to the node rather
+//! than the root, so that they stay right when the same position is reached at
+//! another distance from the root. An entry also keeps the position's static
+//! evaluation, so that a position met again needs no second one.
 //!
 //! Several search threads share the table without locks (CPW, "Shared Hash
 //! Table"). An entry's data (move, score, depth, flags and evaluation) is one
@@ -308,6 +309,17 @@ impl TranspositionTable {
         self.store(key, 0, found);
     }
 
+    /// Makes the entry of the position with `key` a ply shallower.
+    pub fn weaken(&self, key: u64) {
+        let bucket = self.bucket(key);
+        if let Some((place, mut entry)) = bucket.find(key)
+            && entry.depth > 1
+        {
+            entry.depth -= 1;
+            bucket.data[place].store(entry.pack(), Relaxed);
+        }
+    }
+
     /// Stores what a search `ply` plies from the root found for the position
     /// with `key`.
     pub fn store(&self, key: u64, ply: usize, found: Hit) {
@@ -316,10 +328,21 @@ impl TranspositionTable {
         let old = bucket.find(key);
         if let Some((_, old)) = old
             && found.depth < old.depth
-            && (found.depth == 0
-                || old.age(generation) == 0
+            && if found.depth == 0 {
+                // What gives way of quiescence: exact results, which come from
+                // the principal variation and would wipe out its deep entries,
+                // what has no score, and all beside an entry of this search that
+                // is more than three plies deep.
+                found.bound == Bound::Exact
+                    || found.score == i32::from(i16::MAX)
+                    || old.depth > 3 && old.age(generation) == 0
+            } else {
+                // Where the node is marked, the old entry must be deeper still.
+                let further = tune::table_keep() + 2 * i32::from(found.was_pv);
+                old.age(generation) == 0
                     && found.bound != Bound::Exact
-                    && i32::from(found.depth) + tune::table_keep() < i32::from(old.depth))
+                    && i32::from(found.depth) + further < i32::from(old.depth)
+            }
         {
             return;
         }
