@@ -1323,6 +1323,7 @@ impl<'a> Search<'a> {
             self.quiet_played[ply] = None;
             self.capture_played[ply] = None;
             self.keys.push(child.key());
+            self.ask_for_errors(&child, ply + 1);
             let barrier = std::mem::replace(&mut self.null_barrier, self.keys.len() - 1);
             // A ply less deep where the table's move is a capture: a side with
             // something to take can more easily afford to pass (the third
@@ -1405,6 +1406,7 @@ impl<'a> Search<'a> {
                     self.record_change(ply + 1, Change::of(position, mv));
                     self.played[ply] = Some(piece_and_destination(position, mv));
                     self.keys.push(child.key());
+                    self.ask_for_errors(&child, ply + 1);
                     let mut score = -self.quiescence(&child, ply + 1, -raised, -raised + 1);
                     if score >= raised && !self.aborted {
                         score = -self.negamax(
@@ -1835,6 +1837,7 @@ impl<'a> Search<'a> {
                 is_quiet(mv).then(|| quiet_places(position, attacked().by_any, mv));
             self.capture_played[ply] = mv.is_capture().then(|| capture_index(position, mv));
             self.keys.push(child.key());
+            self.ask_for_errors(&child, ply + 1);
             self.led[ply + 1] = (i as i32, Some(mv) == table_move_here);
             let nodes_before = self.nodes;
             // Principal variation search: after the first move, a move only
@@ -2290,6 +2293,7 @@ impl<'a> Search<'a> {
             self.record_change(ply + 1, Change::of(position, mv));
             self.played[ply] = Some(piece_and_destination(position, mv));
             self.keys.push(child.key());
+            self.ask_for_errors(&child, ply + 1);
             let score = -self.quiescence(&child, ply + 1, -beta, -alpha);
             self.keys.pop();
             if self.aborted {
@@ -2410,6 +2414,21 @@ impl<'a> Search<'a> {
             + tune::correction_moves() * moves
             + tune::correction_fourth() * fourth;
         sum / (64 * CORRECTION_GRAIN)
+    }
+
+    /// Asks for the errors of the evaluation of `position`, the one at `ply`,
+    /// which will soon be needed (see [`Search::correction`]).
+    #[inline]
+    fn ask_for_errors(&self, position: &Position, ply: usize) {
+        let corrections = &self.histories.corrections;
+        for entry in corrections.entries(position) {
+            crate::simd::prefetch(std::ptr::from_ref(entry).cast());
+        }
+        for index in [2, 4].map(|back| self.move_correction_index(ply, back)) {
+            if let Some(entry) = index.and_then(|index| corrections.moves.get(index)) {
+                crate::simd::prefetch(std::ptr::from_ref(entry).cast());
+            }
+        }
     }
 
     /// The place in the correction history of the last move before `ply` after
