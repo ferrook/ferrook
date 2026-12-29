@@ -119,6 +119,8 @@ pub struct Limits {
     /// Whether the game began from another arrangement of the pieces than the
     /// usual one: the network may have stacks of its own for that.
     pub rearranged: bool,
+    /// How many threads search: the Threads option. 0 counts as 1.
+    pub threads: usize,
 }
 
 /// How long the search may run.

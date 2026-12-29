@@ -2,23 +2,25 @@
 // Copyright (C) 2026 The Ferrook developers
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Writes the built-in network to `$OUT_DIR/default.nnue`, which `src/nnue.rs`
-//! includes: unpacked if it is packed (see `src/packed.rs`), and with its
-//! threat inputs' weights in the order that suits the CPUs the engine is built
-//! for (see `src/order.rs`). `$OUT_DIR/default.hash` is the hash that logs know
-//! it by: working that out would hold up every start of the engine.
-//! `$OUT_DIR/default.key` is a hash of what the engine includes, by which
-//! engines that run at once know each other's (see `src/shared.rs`).
+//! Writes the built-in networks to `$OUT_DIR`, where `src/nnue.rs` includes
+//! them: `default.nnue`, and `many.nnue` for searches from positions with many
+//! men. Each is unpacked if it is packed (see `src/packed.rs`), and its threat
+//! inputs' weights get the order that suits the CPUs the engine is built for
+//! (see `src/order.rs`). `default.hash` and `many.hash` are the hashes that
+//! logs know them by: working these out would hold up every start of the
+//! engine. `default.key` and `many.key` are hashes of what the engine includes,
+//! by which engines that run at once know each other's (see `src/shared.rs`).
 //!
-//! The repository holds the network as `networks/default.bin`. The crate on
-//! crates.io, which limits a crate's size, may come without it. Then the
-//! script takes the file that the environment variable `FERROOK_NETWORK`
-//! names (by its full path, as Cargo runs the script in the crate's folder)
-//! or, if that is not set, downloads the network from the release of the
-//! crate's version on GitHub with `curl` or `wget`. Such a file must have the
-//! SHA-256 that `networks/default.sha256` gives.
-//! `networks/default-chess960.bin` holds what the network uses in games of
-//! Chess960 alone (see `src/chess960.rs`).
+//! `networks/<name>.sha256` says which file a network is. The script takes
+//! `networks/<name>.bin`, if it is there and has that hash: the crate comes
+//! without these files, as crates.io limits a crate's size, and the repository
+//! without the large one, as GitHub takes no file of more than 100 MiB. Then the
+//! script takes the file that an environment variable (see [`NETWORKS`]) names
+//! (by its full path, as Cargo runs the script in the crate's folder) or, if
+//! that is not set, downloads the network with `curl` or `wget` from the release
+//! on GitHub that holds every network by its hash (see [`PLACE`]).
+//! `networks/<name>-chess960.bin` holds the stacks that the network uses in games
+//! of Chess960 alone (see `src/chess960.rs`).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,43 +37,120 @@ mod packed;
 #[path = "src/sha256.rs"]
 mod sha256;
 
-const NETWORK: &str = "networks/default.bin";
-const HASH: &str = "networks/default.sha256";
-const CHESS960: &str = "networks/default-chess960.bin";
+/// A built-in network.
+struct BuiltIn {
+    /// The name of its files.
+    name: &'static str,
+    /// The environment variable that may name a file with it.
+    variable: &'static str,
+    /// Whether it has stacks of its own for games of Chess960.
+    chess960: bool,
+}
+
+const NETWORKS: [BuiltIn; 2] = [
+    BuiltIn {
+        name: "default",
+        variable: "FERROOK_NETWORK",
+        chess960: true,
+    },
+    BuiltIn {
+        name: "many",
+        variable: "FERROOK_NETWORK_MANY",
+        chess960: true,
+    },
+];
+
+/// Where the networks can be downloaded, each as `<its SHA-256>.bin`.
+const PLACE: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/download/networks");
 
 fn main() {
     let sources = ["chess960", "order", "packed", "sha256"].map(|name| format!("src/{name}.rs"));
-    let files = sources.iter().map(String::as_str);
-    for file in files.chain(["build.rs", HASH, CHESS960]) {
+    for file in sources.iter().map(String::as_str).chain(["build.rs"]) {
         println!("cargo::rerun-if-changed={file}");
     }
-    println!("cargo::rerun-if-env-changed=FERROOK_NETWORK");
     let out_dir = env::var_os("OUT_DIR").expect("cargo sets OUT_DIR for build scripts");
     let out_dir = Path::new(&out_dir);
-    let mut network = if Path::new(NETWORK).exists() {
-        println!("cargo::rerun-if-changed={NETWORK}");
-        fs::read(NETWORK).expect("read the built-in network")
-    } else if env::var_os("DOCS_RS").is_some() {
+    for built_in in &NETWORKS {
+        println!("cargo::rerun-if-changed={}", built_in.hash_file());
+        println!("cargo::rerun-if-env-changed={}", built_in.variable);
+        built_in.write(out_dir);
+    }
+}
+
+impl BuiltIn {
+    /// Where the crate gives the network's SHA-256.
+    fn hash_file(&self) -> String {
+        format!("networks/{}.sha256", self.name)
+    }
+
+    /// Writes the network and its hash, as the engine includes them.
+    fn write(&self, out_dir: &Path) {
         // docs.rs builds without a connection, and documents need no network.
-        Vec::new()
-    } else {
-        fetched(out_dir)
-    };
-    if packed::is_packed(&network) {
-        network = packed::unpack(&network).expect("the built-in network is whole");
-    }
-    if !network.is_empty() {
-        let stacks = fs::read(CHESS960).expect("read the stacks for Chess960");
-        if let Err(why) = chess960::join(&mut network, &stacks) {
-            panic!("{CHESS960}: {why}");
+        let mut network = if env::var_os("DOCS_RS").is_some() {
+            Vec::new()
+        } else {
+            self.read(out_dir)
+        };
+        if packed::is_packed(&network) {
+            network = packed::unpack(&network).expect("the built-in network is whole");
         }
+        if self.chess960 && !network.is_empty() {
+            let stacks = format!("networks/{}-chess960.bin", self.name);
+            println!("cargo::rerun-if-changed={stacks}");
+            let own = fs::read(&stacks).unwrap_or_else(|error| panic!("read {stacks}: {error}"));
+            if let Err(why) = chess960::join(&mut network, &own) {
+                panic!("{stacks}: {why}");
+            }
+        }
+        let hash = chess960::fnv1a(network.get(64..).unwrap_or_default());
+        let file = |kind: &str| out_dir.join(format!("{}.{kind}", self.name));
+        fs::write(file("hash"), hash.to_string()).expect("write the hash");
+        order::reorder(&mut network, lanes());
+        fs::write(file("key"), chess960::fnv1a(&network).to_string()).expect("write the key");
+        fs::write(file("nnue"), network).expect("write the network");
     }
-    let hash = chess960::fnv1a(network.get(64..).unwrap_or_default());
-    fs::write(out_dir.join("default.hash"), hash.to_string()).expect("write the hash");
-    order::reorder(&mut network, lanes());
-    let key = chess960::fnv1a(&network);
-    fs::write(out_dir.join("default.key"), key.to_string()).expect("write the key");
-    fs::write(out_dir.join("default.nnue"), network).expect("write the network");
+
+    /// The network's file, which must have the right hash: the one here, or
+    /// the one that the variable names, or a download. A file here that another
+    /// version used is passed over.
+    fn read(&self, out_dir: &Path) -> Vec<u8> {
+        let hash = fs::read_to_string(self.hash_file()).expect("read the network's hash");
+        let hash = hash.split_whitespace().next().unwrap_or_default();
+        let here = format!("networks/{}.bin", self.name);
+        if let Ok(network) = fs::read(&here) {
+            println!("cargo::rerun-if-changed={here}");
+            if sha256::sha256(&network) == hash {
+                return network;
+            }
+            println!("cargo::warning={here} is not this version's network, so it is not used");
+        }
+        let file = if let Some(named) = env::var_os(self.variable) {
+            PathBuf::from(named)
+        } else {
+            let url = format!("{PLACE}/{hash}.bin");
+            let file = out_dir.join(format!("{}.bin", self.name));
+            let there = fs::read(&file).is_ok_and(|network| sha256::sha256(&network) == hash);
+            if !there && let Err(reasons) = download(&url, &file) {
+                panic!(
+                    "the network {} is not here, and downloading it from {url} failed \
+                     ({reasons}); download it yourself and give its full path in {}",
+                    self.name, self.variable
+                );
+            }
+            file
+        };
+        let network = fs::read(&file)
+            .unwrap_or_else(|error| panic!("read the network {}: {error}", file.display()));
+        let found = sha256::sha256(&network);
+        assert!(
+            found == hash,
+            "{} is not the network {}: its SHA-256 is {found}, not {hash}; \
+             the right file is {PLACE}/{hash}.bin",
+            file.display(),
+            self.name
+        );
+        network
+    }
 }
 
 /// How many 16-byte lanes the registers have in which the engine adds up threat
@@ -86,38 +165,6 @@ fn lanes() -> usize {
     } else {
         1
     }
-}
-
-/// The network from outside the crate, once its hash is right.
-fn fetched(out_dir: &Path) -> Vec<u8> {
-    let expected = fs::read_to_string(HASH).expect("read the network's hash");
-    let expected = expected.split_whitespace().next().unwrap_or_default();
-    let version = env!("CARGO_PKG_VERSION");
-    let url = format!(
-        "{}/releases/download/v{version}/ferrook-{version}-default.bin",
-        env!("CARGO_PKG_REPOSITORY")
-    );
-    let named = env::var_os("FERROOK_NETWORK").map(PathBuf::from);
-    let file = named.unwrap_or_else(|| {
-        let file = out_dir.join("default.bin");
-        if let Err(reasons) = download(&url, &file) {
-            panic!(
-                "this crate comes without its network, and downloading that from {url} \
-                 failed ({reasons}); download it yourself and give its full path in FERROOK_NETWORK"
-            );
-        }
-        file
-    });
-    let network = fs::read(&file)
-        .unwrap_or_else(|error| panic!("read the network {}: {error}", file.display()));
-    let found = sha256::sha256(&network);
-    assert!(
-        found == expected,
-        "{} is not Ferrook {version}'s network: its SHA-256 is {found}, not {expected}; \
-         the right one is at {url}",
-        file.display()
-    );
-    network
 }
 
 /// Downloads `url` to `file` with the first of `curl` and `wget` that can.

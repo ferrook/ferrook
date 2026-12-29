@@ -2,7 +2,7 @@
 // Copyright (C) 2026 The Ferrook developers
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! The evaluation network: a perspective network `(768 x B -> HIDDEN)x2 -> 1`,
+//! The evaluation network: a perspective network `(768 x B -> H)x2 -> 1`,
 //! as bullet's documentation describes it ("NNUE Basics"), where B is the
 //! number of input buckets that the kings choose (1 for a network without).
 //!
@@ -13,7 +13,7 @@
 //! the square of a side's own king, as that side sees it, picks the set its
 //! view uses (the network's layout says which), and in a mirrored network a
 //! side whose king stands on files e–h sees the board mirrored left to
-//! right as well. A hidden layer of [`HIDDEN`] values per side, the
+//! right as well. A hidden layer of `H` values per side, the
 //! accumulator, sums the weights of the inputs present and a bias; the same
 //! weights serve both sides. The output reads the side to move's
 //! accumulator, then the other, each value through the squared clipped ReLU
@@ -41,6 +41,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::{Arc, LazyLock, RwLock};
+use std::time::Duration;
 use std::time::SystemTime;
 
 use ferrook_core::threats::{self, ThreatList};
@@ -49,12 +50,19 @@ use ferrook_core::{Bitboard, Color, Move, Piece, PieceKind, Position, Square};
 use crate::chess960::fnv1a;
 use crate::eval::Score;
 use crate::memory::{Pages, Rows};
-use crate::{order, shared, simd};
+use crate::{order, shared, simd, tune};
 
-/// The width of each side's hidden layer.
+/// The width of each side's hidden layer in the narrow networks, such as the
+/// smaller built-in one. The arithmetic takes any width `H` that is a multiple of
+/// [`STEP`], up to [`MOST_UNITS`].
 pub const HIDDEN: usize = 512;
+/// What a hidden layer's width is a multiple of.
+pub const STEP: usize = 256;
+/// The most units that a side's hidden layer may have: those of the wide
+/// networks.
+pub const MOST_UNITS: usize = 1024;
 
-const _: () = assert!(HIDDEN.is_multiple_of(simd::DOT_STEP));
+const _: () = assert!(STEP.is_multiple_of(simd::DOT_STEP));
 /// The scale of the hidden layer's weights and biases.
 pub(crate) const QA: i32 = 255;
 /// The scale of the output weights.
@@ -96,36 +104,50 @@ pub(crate) const QS: i32 = QI * QW;
 /// The most neurons a stack layer may have.
 const MAX_STACK_WIDTH: usize = 64;
 
-/// The network built into the engine: `networks/default.bin`, as the build
-/// script unpacks and orders it (see [`order`]).
+/// The networks built into the engine, as the build script unpacks and orders
+/// them (see [`order`]): `networks/default.bin`, and `networks/many.bin`, with
+/// more hidden units, for searches from positions with many men (see
+/// [`for_root`]).
 static BUILT_IN: &[u8] = &ALIGNED.0;
-/// Its [`Network::hash`], as the build script worked it out from the file.
+static BUILT_IN_FOR_MANY: &[u8] = &ALIGNED_FOR_MANY.0;
+/// Their [`Network::hash`]es, as the build script worked them out from the
+/// files.
 const BUILT_IN_HASH: u64 = include!(concat!(env!("OUT_DIR"), "/default.hash"));
-/// A hash of what lies in `BUILT_IN` in this build.
+const BUILT_IN_HASH_FOR_MANY: u64 = include!(concat!(env!("OUT_DIR"), "/many.hash"));
+/// Hashes of what lies in `BUILT_IN` and `BUILT_IN_FOR_MANY` in this build.
 const BUILT_IN_KEY: u64 = include!(concat!(env!("OUT_DIR"), "/default.key"));
+const BUILT_IN_KEY_FOR_MANY: u64 = include!(concat!(env!("OUT_DIR"), "/many.key"));
 const _: () = assert!(order::COLUMNS == threats::NO_INPUT);
 static ALIGNED: &Aligned<[u8]> =
     &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/default.nnue")));
+static ALIGNED_FOR_MANY: &Aligned<[u8]> =
+    &Aligned(*include_bytes!(concat!(env!("OUT_DIR"), "/many.nnue")));
 
 /// Something that starts where a cache line does, so that the rows of a
 /// network file's weights do too.
 #[repr(C, align(64))]
 struct Aligned<T: ?Sized>(T);
 
-/// The built-in network, read on first use. Its rows of weights are shared with
-/// the other engines that run now, where that is possible (see [`shared`]).
-static BUILT_IN_NETWORK: LazyLock<Arc<Network>> = LazyLock::new(|| {
-    let shared = shared::copy(BUILT_IN, BUILT_IN_KEY);
-    let network = Network::read(BUILT_IN, "built-in", shared);
-    Arc::new(network.expect("the built-in network is valid"))
-});
+/// The built-in networks, each read on first use.
+static BUILT_IN_NETWORK: LazyLock<Arc<Network>> =
+    LazyLock::new(|| built_in(BUILT_IN, BUILT_IN_KEY));
+static BUILT_IN_NETWORK_FOR_MANY: LazyLock<Arc<Network<MOST_UNITS>>> =
+    LazyLock::new(|| built_in(BUILT_IN_FOR_MANY, BUILT_IN_KEY_FOR_MANY));
 
-/// The network chosen instead of the built-in one, if any: by the EvalFile
+/// The built-in network in `bytes`. Its rows of weights are shared with the other
+/// engines that run now, where that is possible (see [`shared`]).
+fn built_in<const H: usize>(bytes: &'static [u8], key: u64) -> Arc<Network<H>> {
+    let network = Network::read(bytes, "built-in", shared::copy(bytes, key));
+    Arc::new(network.expect("the built-in networks are valid"))
+}
+
+/// The network chosen instead of the built-in ones, if any: by the EvalFile
 /// option, or by `datagen --net`.
 static CHOSEN: RwLock<Option<Arc<Network>>> = RwLock::new(None);
 
-/// The network searches start with: the chosen one, else the built-in one.
-/// A search keeps the network it started with.
+/// The network that searches start with, unless their position has many men
+/// (see [`for_root`]): the chosen one, else the smaller built-in one. A search
+/// keeps the network it started with.
 pub fn current() -> Arc<Network> {
     let chosen = CHOSEN
         .read()
@@ -135,7 +157,7 @@ pub fn current() -> Arc<Network> {
         .unwrap_or_else(|| Arc::clone(&BUILT_IN_NETWORK))
 }
 
-/// Makes `network` the one later searches use, or the built-in one again
+/// Makes `network` the one later searches use, or the built-in ones again
 /// for `None`.
 pub fn choose(network: Option<Network>) {
     let mut chosen = CHOSEN
@@ -158,7 +180,10 @@ pub fn choose_file(path: &Path) -> Result<(Arc<Network>, bool), String> {
 
 /// The network of the file at `path`, unless `now` was read from it and it has
 /// not changed since.
-fn read_if_changed(now: &Network, path: &Path) -> Result<Option<Network>, String> {
+fn read_if_changed<const H: usize>(
+    now: &Network<H>,
+    path: &Path,
+) -> Result<Option<Network<H>>, String> {
     let state = file_state(path);
     if state.is_some() && now.file == state && now.name == path.display().to_string() {
         return Ok(None);
@@ -188,12 +213,12 @@ fn file_state(path: &Path) -> Option<(u64, SystemTime, u64)> {
 /// A hidden layer, or a column of hidden weights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
-pub struct Layer(pub [i16; HIDDEN]);
+pub struct Layer<const H: usize>(pub [i16; H]);
 
 /// A column of int8 hidden weights: a threat or pawn-pair input's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(64))]
-pub struct Layer8(pub [i8; HIDDEN]);
+pub struct Layer8<const H: usize>(pub [i8; H]);
 
 /// A row of weights as a network file holds it.
 ///
@@ -206,11 +231,11 @@ unsafe trait Row {}
 // SAFETY: an array of integers, and nothing else, as its length is a
 // multiple of its alignment.
 #[allow(unsafe_code)]
-unsafe impl Row for Layer {}
+unsafe impl<const H: usize> Row for Layer<H> {}
 
 // SAFETY: as for `Layer`.
 #[allow(unsafe_code)]
-unsafe impl Row for Layer8 {}
+unsafe impl<const H: usize> Row for Layer8<H> {}
 
 /// The rows that `bytes` are, where they lie; `None` if they do not start
 /// where a row must, or if this machine reads 16 bits the other way round.
@@ -222,7 +247,7 @@ fn rows_in<T: Row>(bytes: &'static [u8]) -> Option<&'static [T]> {
 }
 
 /// The weights of the network.
-pub struct Network {
+pub struct Network<const H: usize = HIDDEN> {
     /// Where it came from: a file name, or "built-in".
     pub name: String,
     /// The state of the file it was read from, if any.
@@ -247,13 +272,13 @@ pub struct Network {
     /// Whether a king move can change a side's inputs: with buckets or
     /// mirroring.
     refreshes: bool,
-    /// The hidden layer's weights, one column of [`HIDDEN`] per input,
+    /// The hidden layer's weights, one column of `H` per input,
     /// bucket after bucket.
-    hidden_weights: Rows<Layer>,
-    hidden_bias: Layer,
+    hidden_weights: Rows<Layer<H>>,
+    hidden_bias: Layer<H>,
     /// The output weights of each output bucket: for the side to move's
     /// activations, then the other side's.
-    output_weights: Box<[[Layer; 2]]>,
+    output_weights: Box<[[Layer<H>; 2]]>,
     /// The output bias of each output bucket.
     output_bias: Box<[i16]>,
     /// A position's pieces, kings included, less two and divided by this,
@@ -265,24 +290,24 @@ pub struct Network {
     scale: i32,
     /// In a network of format 2, the dense layers after the accumulator,
     /// which then take the place of the output layers.
-    stacks: Option<Stacks>,
+    stacks: Option<Stacks<H>>,
     /// The stacks for games of Chess960, in a network that has others for
     /// them.
-    chess960: Option<Stacks>,
+    chess960: Option<Stacks<H>>,
     /// In a network with threat inputs, their int8 columns: the threats,
     /// then the pawn pairs (`ferrook_core::threats`); none otherwise.
-    threat_weights: Rows<Layer8>,
+    threat_weights: Rows<Layer8<H>>,
 }
 
 /// The dense layers of a network of format 2, one stack per output bucket,
 /// as in bullet's multi-layer examples: each perspective's accumulator
 /// halves are clipped to [0, 1] and multiplied pairwise into bytes (side to
-/// move first, [`HIDDEN`] bytes in all), then a layer of `first` neurons,
+/// move first, `H` bytes in all), then a layer of `first` neurons,
 /// one of `second`, and one output, with the squared clipped ReLU between
 /// them. Weights are int8 at [`QW`], inputs bytes at [`QI`] (those of the
 /// first layer at twice as much, and its sums of products are halved), sums
 /// and biases int32 at [`QS`]: integers, so every build gives the same result.
-struct Stacks {
+struct Stacks<const H: usize> {
     first: usize,
     second: usize,
     /// Whether the second layer reads each neuron of the first twice, its
@@ -291,7 +316,7 @@ struct Stacks {
     dual: bool,
     /// Whether the output reads what the second layer reads, too.
     skip: bool,
-    /// Per output bucket and neuron, [`HIDDEN`] weights.
+    /// Per output bucket and neuron, `H` weights.
     first_weights: Box<[i8]>,
     first_bias: Box<[i32]>,
     /// Per output bucket and neuron, a weight for each value the layer reads.
@@ -305,7 +330,7 @@ struct Stacks {
     grouped: Option<Grouped>,
 }
 
-impl Stacks {
+impl<const H: usize> Stacks<H> {
     /// How many values the second layer reads, and how many the output, in a
     /// network whose header (see [`Network::from_bytes`]) says `dual` and
     /// `skip` of layers of `first` and `second` neurons.
@@ -337,12 +362,12 @@ impl Stacks {
     fn output_of<const READ: usize>(
         &self,
         grouped: &Grouped,
-        input: &[u8; HIDDEN],
+        input: &[u8; H],
         bucket: usize,
     ) -> i32 {
         let bias = self.first_bias[16 * bucket..][..16].try_into();
-        let weights = grouped.first[16 * HIDDEN * bucket..][..16 * HIDDEN].try_into();
-        let sums = simd::first_layer(input, weights.expect("a bucket"), bias.expect("16"));
+        let weights = &grouped.first[16 * H * bucket..][..16 * H];
+        let sums = simd::first_layer(input, weights, bias.expect("16"));
         let mut first = [0; READ];
         self.activate_first(&sums, &mut first);
         let bias = self.second_bias[32 * bucket..][..32].try_into();
@@ -358,20 +383,20 @@ impl Stacks {
     }
 
     /// As [`Stacks::output_of`], for stacks of any size.
-    fn output_of_any(&self, input: &[u8; HIDDEN], bucket: usize) -> i32 {
+    fn output_of_any(&self, input: &[u8; H], bucket: usize) -> i32 {
         let layer = |weights: &[i8], bias: &[i32], inputs: &[u8], neurons: usize| -> Vec<i32> {
             (bucket * neurons..(bucket + 1) * neurons)
                 .map(|row| bias[row] + dot(&weights[row * inputs.len()..][..inputs.len()], inputs))
                 .collect()
         };
-        let (by_second, by_output) = Stacks::reads(self.first, self.second, self.dual, self.skip);
+        let (by_second, by_output) = Self::reads(self.first, self.second, self.dual, self.skip);
         let mut first = vec![0; by_second];
         // As in `simd::first_layer`: half the products, to the nearest.
         let sums: Vec<i32> = self.first_bias[bucket * self.first..][..self.first]
             .iter()
             .zip(
-                self.first_weights[bucket * self.first * HIDDEN..]
-                    .as_chunks::<HIDDEN>()
+                self.first_weights[bucket * self.first * H..]
+                    .as_chunks::<H>()
                     .0,
             )
             .map(|(&bias, weights)| (2 * bias + 1 + dot(weights, input)) >> 1)
@@ -419,7 +444,7 @@ fn grouped(rows: &[i8], inputs: usize, outputs: usize) -> Box<[i8]> {
     grouped.into_boxed_slice()
 }
 
-impl Network {
+impl<const H: usize> Network<H> {
     /// Reads a network file: a header of [`HEADER`] bytes, then the weights
     /// as the trainer saves them, little-endian `i16`s: the hidden weights
     /// input by input, bucket after bucket, the hidden biases, the output
@@ -454,13 +479,13 @@ impl Network {
     ///
     /// Refuses a network whose integer arithmetic could overflow: see
     /// [`Accumulator`] and [`Accumulator::evaluate`] for the bounds.
-    pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Network, String> {
-        Network::read(bytes, name, None)
+    pub fn from_bytes(bytes: &[u8], name: &str) -> Result<Self, String> {
+        Self::read(bytes, name, None)
     }
 
     /// The same. If `shared` is given, `bytes` again where several engines use
     /// them, the network uses its rows of weights there.
-    fn read(bytes: &[u8], name: &str, shared: Option<&'static [u8]>) -> Result<Network, String> {
+    fn read(bytes: &[u8], name: &str, shared: Option<&'static [u8]>) -> Result<Self, String> {
         if bytes.get(..4) != Some(b"FRKN".as_slice()) {
             return Err(
                 "not a Ferrook network file: the networks of Ferrook 0.1 and 0.2 have \
@@ -517,17 +542,17 @@ impl Network {
             other => return Err(format!("an inputs flag of {other}")),
         };
         let hidden = usize::from(word(42));
-        if hidden != HIDDEN {
+        if hidden != H {
             return Err(format!(
-                "a hidden layer of {hidden}, where this engine has {HIDDEN}"
+                "a hidden layer of {hidden}, where this engine has {H}"
             ));
         }
         // Bytes 56-57: the hidden units the threat inputs feed when they feed
         // only the first ones (0 when they feed all, or there are none). The
         // others then get weights of zero.
         let fed = match usize::from(word(56)) {
-            0 => HIDDEN,
-            fed if threat_inputs && fed < HIDDEN && fed.is_multiple_of(8) => fed,
+            0 => H,
+            fed if threat_inputs && fed < H && fed.is_multiple_of(8) => fed,
             other => return Err(format!("threat inputs feeding {other} units")),
         };
         let (dual, skip) = (bytes[58] & 1 != 0, bytes[58] & 2 != 0);
@@ -552,7 +577,7 @@ impl Network {
         // The order of the threat columns: the units' own in a file.
         let ordered = match bytes[order::LANES] {
             0 => 1,
-            lanes @ (2 | 4) if threat_inputs && fed == HIDDEN => usize::from(lanes),
+            lanes @ (2 | 4) if threat_inputs && fed == H => usize::from(lanes),
             other => return Err(format!("threat weights in an order for {other} lanes")),
         };
         if bytes[60] != 0 {
@@ -583,15 +608,15 @@ impl Network {
         } else {
             0
         };
-        let (read_by_second, read_by_output) = Stacks::reads(first, second, dual, skip);
+        let (read_by_second, read_by_output) = Stacks::<H>::reads(first, second, dual, skip);
         let output_bytes = if format == FORMAT_STACKS {
-            let weights = first * HIDDEN + second * read_by_second + read_by_output;
+            let weights = first * H + second * read_by_second + read_by_output;
             outputs * (weights + 4 * (first + second + 1))
         } else {
-            2 * outputs * (2 * HIDDEN + 1)
+            2 * outputs * (2 * H + 1)
         };
-        let one_set = HEADER
-            + (2 * (bucketed * HIDDEN + HIDDEN) + threat_bytes + output_bytes).next_multiple_of(64);
+        let one_set =
+            HEADER + (2 * (bucketed * H + H) + threat_bytes + output_bytes).next_multiple_of(64);
         let length = one_set + usize::from(two_sets) * output_bytes.next_multiple_of(64);
         if bytes.len() != length {
             return Err(format!(
@@ -607,7 +632,7 @@ impl Network {
         let weights = &bytes[HEADER..];
         // The 16-bit values: the bucketed columns, then, after the int8
         // threat columns if any, the rest.
-        let (head, tail) = weights.split_at(2 * bucketed * HIDDEN);
+        let (head, tail) = weights.split_at(2 * bucketed * H);
         let (threat_block, rest) = tail.split_at(threat_bytes);
         fn numbers(bytes: &[u8]) -> impl Iterator<Item = i16> {
             let pairs = bytes.as_chunks::<2>().0.iter();
@@ -616,12 +641,12 @@ impl Network {
         // The rows of a narrower network lack units, so they cannot be used
         // where they lie.
         let shared = shared
-            .filter(|_| hidden == HIDDEN)
+            .filter(|_| hidden == H)
             .map(|bytes| bytes[HEADER..].split_at(head.len()));
-        let hidden_weights = match shared.and_then(|(head, _)| rows_in::<Layer>(head)) {
+        let hidden_weights = match shared.and_then(|(head, _)| rows_in::<Layer<H>>(head)) {
             Some(rows) => Rows::Shared(rows),
             None => {
-                let mut rows = Pages::new(bucketed, || Layer([0; HIDDEN]));
+                let mut rows = Pages::new(bucketed, || Layer([0; H]));
                 let mut values = numbers(head);
                 for row in rows.iter_mut() {
                     for (slot, value) in row.0[..hidden].iter_mut().zip(&mut values) {
@@ -633,7 +658,7 @@ impl Network {
         };
         let mut values = numbers(rest);
         let mut layer = || {
-            let mut layer = Layer([0; HIDDEN]);
+            let mut layer = Layer([0; H]);
             for (slot, value) in layer.0.iter_mut().zip(&mut values) {
                 *slot = value;
             }
@@ -652,16 +677,18 @@ impl Network {
             ));
         }
         let threat_rows = shared
-            .filter(|_| !double && fed == HIDDEN && ordered == simd::lanes())
+            .filter(|_| !double && fed == H && ordered == simd::lanes())
             .map(|(_, tail)| &tail[..threat_bytes]);
-        let threat_weights = match threat_rows.and_then(rows_in::<Layer8>) {
+        let threat_weights = match threat_rows.and_then(rows_in::<Layer8<H>>) {
             Some(rows) => Rows::Shared(rows),
             None => {
                 let factor = if double { 2 } else { 1 };
-                let places = |lanes| std::array::from_fn(|eight| order::place_of(eight, lanes));
-                let (from, to): ([usize; HIDDEN / 8], _) = (places(ordered), places(simd::lanes()));
-                let to: [usize; HIDDEN / 8] = to;
-                let mut rows = Pages::new(threat_bytes / fed, || Layer8([0; HIDDEN]));
+                let places = |lanes| -> Vec<usize> {
+                    let eights = 0..H / 8;
+                    eights.map(|eight| order::place_of(eight, lanes)).collect()
+                };
+                let (from, to) = (places(ordered), places(simd::lanes()));
+                let mut rows = Pages::new(threat_bytes / fed, || Layer8([0; H]));
                 for (row, column) in rows.iter_mut().zip(threat_block.chunks_exact(fed)) {
                     let (own, column) = (row.0.as_chunks_mut::<8>().0, column.as_chunks::<8>().0);
                     for (&from, &to) in from.iter().zip(&to).take(column.len()) {
@@ -678,14 +705,14 @@ impl Network {
                     rest = left;
                     taken.iter().map(|&byte| byte as i8).collect()
                 };
-                let first_weights = take(outputs * first * HIDDEN);
+                let first_weights = take(outputs * first * H);
                 let first_bias = words(&take(4 * outputs * first));
                 let second_weights = take(outputs * second * read_by_second);
                 let second_bias = words(&take(4 * outputs * second));
                 let output_weights = take(outputs * read_by_output);
                 let output_bias = words(&take(4 * outputs));
                 let grouped = ((first, second) == (16, 32)).then(|| Grouped {
-                    first: grouped(&first_weights, HIDDEN, first),
+                    first: grouped(&first_weights, H, first),
                     second: grouped(&second_weights, read_by_second, second),
                 });
                 Stacks {
@@ -702,11 +729,11 @@ impl Network {
                     output_bias,
                 }
             };
-            let standard = read(&rest[2 * HIDDEN..]);
+            let standard = read(&rest[2 * H..]);
             let chess960 = two_sets.then(|| read(&bytes[one_set..]));
             (Box::default(), Box::default(), Some(standard), chess960)
         } else {
-            let output_weights: Box<[[Layer; 2]]> =
+            let output_weights: Box<[[Layer<H>; 2]]> =
                 (0..outputs).map(|_| [layer(), layer()]).collect();
             let output_bias: Box<[i16]> = (0..outputs)
                 .map(|_| values.next().expect("the length was checked"))
@@ -718,6 +745,8 @@ impl Network {
             file: None,
             hash: if std::ptr::eq(bytes, BUILT_IN) {
                 BUILT_IN_HASH
+            } else if std::ptr::eq(bytes, BUILT_IN_FOR_MANY) {
+                BUILT_IN_HASH_FOR_MANY
             } else {
                 fnv1a(weights)
             },
@@ -742,10 +771,10 @@ impl Network {
     }
 
     /// Reads a network file.
-    pub fn from_file(path: &Path) -> Result<Network, String> {
+    pub fn from_file(path: &Path) -> Result<Self, String> {
         let file = file_state(path);
         let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let network = Network::from_bytes(&bytes, &path.display().to_string())
+        let network = Self::from_bytes(&bytes, &path.display().to_string())
             .map_err(|why| format!("{}: {why}", path.display()))?;
         Ok(Network { file, ..network })
     }
@@ -755,7 +784,7 @@ impl Network {
     /// activation must fit in 16 bits too; [`simd::dot`] then sums the
     /// output terms exactly, whatever the width.
     fn check_bounds(&self) -> Result<(), String> {
-        let largest = |layer: &Layer| {
+        let largest = |layer: &Layer<H>| {
             layer
                 .0
                 .iter()
@@ -782,7 +811,7 @@ impl Network {
             return Err(format!("an output weight exceeds {MAX_OUTPUT_WEIGHT}"));
         }
         // A stack layer's sum is a bias, in the first layer twice one, plus at
-        // most HIDDEN products of a byte and an int8 weight, under 2^25: biases
+        // most H products of a byte and an int8 weight, under 2^25: biases
         // within 2^24 keep it far from overflowing 32 bits.
         for stacks in self.stacks.iter().chain(&self.chess960) {
             let biases = stacks
@@ -805,7 +834,7 @@ impl Network {
 
     /// The stacks, if the network has any, for games that began from the usual
     /// position or from another arrangement.
-    fn stacks_for(&self, rearranged: bool) -> Option<&Stacks> {
+    fn stacks_for(&self, rearranged: bool) -> Option<&Stacks<H>> {
         let own = self.chess960.as_ref().filter(|_| rearranged);
         own.or(self.stacks.as_ref())
     }
@@ -942,9 +971,9 @@ pub fn pieces(position: &Position) -> [u64; 12] {
 
 /// Both sides' hidden layers for one position, before activation.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Accumulator {
+pub struct Accumulator<const H: usize = HIDDEN> {
     /// White's, then Black's.
-    sides: [Layer; 2],
+    sides: [Layer<H>; 2],
     /// How each side's inputs are numbered, White's then Black's.
     keys: [Key; 2],
 }
@@ -953,9 +982,9 @@ pub struct Accumulator {
 /// Black's: those whose `Key` the move changed.
 pub type Refresh = [bool; 2];
 
-impl Accumulator {
+impl<const H: usize> Accumulator<H> {
     /// Sums the accumulators of `position` afresh.
-    pub fn new(network: &Network, position: &Position) -> Accumulator {
+    pub fn new(network: &Network<H>, position: &Position) -> Accumulator<H> {
         let keys = Color::ALL.map(|perspective| network.key_in(perspective, position));
         let mut sides = [network.hidden_bias; 2];
         for perspective in Color::ALL {
@@ -987,8 +1016,8 @@ impl Accumulator {
     #[must_use]
     pub fn apply_from(
         &mut self,
-        parent: &Accumulator,
-        network: &Network,
+        parent: &Accumulator<H>,
+        network: &Network<H>,
         change: &Change,
     ) -> Refresh {
         if !network.refreshes {
@@ -1038,8 +1067,8 @@ impl Accumulator {
     #[inline(always)]
     fn update(
         &mut self,
-        parent: &Accumulator,
-        network: &Network,
+        parent: &Accumulator<H>,
+        network: &Network<H>,
         change: &Change,
         perspective: Color,
         key: Key,
@@ -1069,8 +1098,8 @@ impl Accumulator {
     /// [`pieces`]), through `cache`.
     pub fn refresh(
         &mut self,
-        network: &Network,
-        cache: &mut Cache,
+        network: &Network<H>,
+        cache: &mut Cache<H>,
         perspective: Color,
         pieces: &[u64; 12],
     ) {
@@ -1085,10 +1114,11 @@ impl Accumulator {
     }
 
     /// The evaluation for the side to move in `position`, which this
-    /// accumulator belongs to, in standard chess: [`Accumulator::evaluate`],
-    /// or in a network with threat inputs [`Accumulator::evaluate_with`] their
-    /// sums for `position` taken afresh.
-    pub fn evaluate_position(&self, network: &Network, position: &Position) -> Score {
+    /// accumulator belongs to, in standard chess: [`Accumulator::evaluate`], or in a network
+    /// with threat inputs [`Accumulator::evaluate_with`] their sums for
+    /// `position` taken afresh. For tests.
+    #[cfg(test)]
+    pub fn evaluate_position(&self, network: &Network<H>, position: &Position) -> Score {
         let (side, pieces) = (position.side_to_move(), position.occupied().count());
         if network.has_threats() {
             let sums = ThreatSums::new(network, &threats::Board::from_position(position));
@@ -1103,8 +1133,8 @@ impl Accumulator {
     /// [`simd::dot_shifted`] and [`simd::pairwise_shifted`]).
     pub fn evaluate_with(
         &self,
-        network: &Network,
-        sums: &ThreatSums,
+        network: &Network<H>,
+        sums: &ThreatSums<H>,
         side: Color,
         pieces: u32,
         rearranged: bool,
@@ -1114,7 +1144,7 @@ impl Accumulator {
             return self.evaluate_stacks(network, stacks, Some(sums), side, bucket);
         }
         let [ours_weights, theirs_weights] = &network.output_weights[bucket];
-        let sum_for = |side: Color, weights: &Layer| -> i64 {
+        let sum_for = |side: Color, weights: &Layer<H>| -> i64 {
             let s = side.index();
             simd::dot_shifted(&self.sides[s].0, &sums.sides[s], &weights.0)
         };
@@ -1130,7 +1160,13 @@ impl Accumulator {
     ///
     /// [`simd::dot`] sums the terms exactly in 64 bits, where even the
     /// widest network's largest output is far from overflowing.
-    pub fn evaluate(&self, network: &Network, side: Color, pieces: u32, rearranged: bool) -> Score {
+    pub fn evaluate(
+        &self,
+        network: &Network<H>,
+        side: Color,
+        pieces: u32,
+        rearranged: bool,
+    ) -> Score {
         let bucket = network.bucket(pieces);
         if let Some(stacks) = network.stacks_for(rearranged) {
             return self.evaluate_stacks(network, stacks, None, side, bucket);
@@ -1148,15 +1184,14 @@ impl Accumulator {
     /// [`simd::pairwise_shifted`]).
     fn evaluate_stacks(
         &self,
-        network: &Network,
-        stacks: &Stacks,
-        sums: Option<&ThreatSums>,
+        network: &Network<H>,
+        stacks: &Stacks<H>,
+        sums: Option<&ThreatSums<H>>,
         side: Color,
         bucket: usize,
     ) -> Score {
-        let mut input = [0u8; HIDDEN];
-        let (halves, _) = input.as_chunks_mut::<{ HIDDEN / 2 }>();
-        for (half, side) in halves.iter_mut().zip([side, !side]) {
+        let mut input = [0u8; H];
+        for (half, side) in input.chunks_exact_mut(H / 2).zip([side, !side]) {
             let layer = &self.sides[side.index()];
             match sums {
                 Some(sums) => simd::pairwise_shifted(layer, &sums.sides[side.index()], half),
@@ -1202,18 +1237,18 @@ const _: () = assert!(MAX_INPUTS * 128 <= i16::MAX as i32 - 2 * QA);
 /// [`MAX_INPUTS`]), added to the piece-square layers at evaluation
 /// ([`Accumulator::evaluate_with`]). With stacks they stand at twice [`QA`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThreatSums {
+pub struct ThreatSums<const H: usize = HIDDEN> {
     /// White's, then Black's.
-    sides: [[i16; HIDDEN]; 2],
+    sides: [[i16; H]; 2],
     /// Which way each side saw the board (see [`threats::mirror_of`]).
     mirrors: [usize; 2],
 }
 
-impl ThreatSums {
+impl<const H: usize> ThreatSums<H> {
     /// The sums for `board`, afresh.
-    pub fn new(network: &Network, board: &threats::Board) -> ThreatSums {
+    pub fn new(network: &Network<H>, board: &threats::Board) -> ThreatSums<H> {
         let mut sums = ThreatSums {
-            sides: [[0; HIDDEN]; 2],
+            sides: [[0; H]; 2],
             mirrors: Color::ALL.map(|side| board.mirror(side)),
         };
         for side in Color::ALL {
@@ -1223,7 +1258,7 @@ impl ThreatSums {
     }
 
     /// `side`'s sums for `board`, afresh.
-    fn sum(&mut self, network: &Network, board: &threats::Board, side: Color) {
+    fn sum(&mut self, network: &Network<H>, board: &threats::Board, side: Color) {
         let columns = &network.threat_weights;
         let sums = &mut self.sides[side.index()];
         // Long enough for any position: at most 8 threats by each of 30 pieces
@@ -1241,7 +1276,7 @@ impl ThreatSums {
             inputs[count] = threats::NO_INPUT as u32;
             count += 1;
         }
-        simd::accumulate(sums, &[0; HIDDEN], columns, &[], &inputs[..count]);
+        simd::accumulate(sums, &[0; H], columns, &[], &inputs[..count]);
     }
 
     /// The sums after a move, from `parent`, those before it. `board`, the
@@ -1256,8 +1291,8 @@ impl ThreatSums {
     /// move.
     pub fn apply_from(
         &mut self,
-        parent: &ThreatSums,
-        network: &Network,
+        parent: &ThreatSums<H>,
+        network: &Network<H>,
         board: &mut threats::Board,
         change: &Change,
         list: &mut ThreatList,
@@ -1294,19 +1329,19 @@ impl ThreatSums {
 /// summed for. Summing a side again then adds and removes only the pieces
 /// that differ between that board and the new one. Each entry starts as the
 /// bias over an empty board.
-pub struct Cache {
-    entries: Box<[CacheEntry]>,
+pub struct Cache<const H: usize = HIDDEN> {
+    entries: Box<[CacheEntry<H>]>,
 }
 
 #[derive(Clone)]
-struct CacheEntry {
-    layer: Layer,
+struct CacheEntry<const H: usize> {
+    layer: Layer<H>,
     pieces: [u64; 12],
 }
 
-impl Cache {
+impl<const H: usize> Cache<H> {
     /// An empty cache for `network`.
-    pub fn new(network: &Network) -> Cache {
+    pub fn new(network: &Network<H>) -> Cache<H> {
         let entry = CacheEntry {
             layer: network.hidden_bias,
             pieces: [0; 12],
@@ -1320,11 +1355,11 @@ impl Cache {
     /// inputs numbered by `key`.
     fn refresh(
         &mut self,
-        network: &Network,
+        network: &Network<H>,
         perspective: Color,
         key: Key,
         pieces: &[u64; 12],
-        out: &mut Layer,
+        out: &mut Layer<H>,
     ) {
         let entry = &mut self.entries[network.slot(perspective, key)];
         let mut subtract = [&network.hidden_bias; MAX_PIECES as usize];
@@ -1482,22 +1517,246 @@ impl Change {
     }
 }
 
+/// A network at work on the positions of a line of play, one a ply.
+pub struct Line<const H: usize> {
+    network: Arc<Network<H>>,
+    /// Per ply, the accumulator for the position there, valid where the
+    /// search says so; the root's always is.
+    accumulators: Box<[Accumulator<H>]>,
+    /// Per ply likewise, in a network with threat inputs, their sums (see
+    /// [`ThreatSums`]); empty for any other network.
+    threat_sums: Box<[ThreatSums<H>]>,
+    /// The sums kept for each king bucket, for this thread's refreshes.
+    cache: Cache<H>,
+    /// Whether the game began from another arrangement of the pieces than the
+    /// usual one, for which a network may have stacks of its own.
+    rearranged: bool,
+}
+
+impl<const H: usize> Line<H> {
+    /// `network` at work on lines of up to `plies` positions from `root` on.
+    fn new(network: Arc<Network<H>>, root: &Position, plies: usize, rearranged: bool) -> Line<H> {
+        let threat_sums = if network.has_threats() {
+            let root = ThreatSums::new(&network, &threats::Board::from_position(root));
+            vec![root; plies].into_boxed_slice()
+        } else {
+            Box::new([])
+        };
+        Line {
+            accumulators: vec![Accumulator::new(&network, root); plies].into_boxed_slice(),
+            threat_sums,
+            cache: Cache::new(&network),
+            network,
+            rearranged,
+        }
+    }
+
+    /// The evaluation of `position`, the one at `ply` of the line, for the
+    /// side to move, once the accumulators are brought up to date from the
+    /// last valid one: `changes` holds what each move changed, at the ply that
+    /// it leads to.
+    fn evaluate(
+        &mut self,
+        position: &Position,
+        ply: usize,
+        changes: &[Change],
+        computed: &mut [bool],
+        list: &mut ThreatList,
+    ) -> Score {
+        let mut valid = ply;
+        while !computed[valid] {
+            valid -= 1;
+        }
+        if valid < ply && !self.threat_sums.is_empty() {
+            // The board at `valid`, the one at `ply` with the later moves
+            // taken back, played forward again ply by ply.
+            let mut board = threats::Board::from_position(position);
+            for change in changes[valid + 1..=ply].iter().rev() {
+                change.undo_board(&mut board);
+            }
+            for next in valid + 1..=ply {
+                let (before, after) = self.threat_sums.split_at_mut(next);
+                after[0].apply_from(
+                    &before[next - 1],
+                    &self.network,
+                    &mut board,
+                    &changes[next],
+                    list,
+                );
+            }
+        }
+        for next in valid + 1..=ply {
+            let (before, after) = self.accumulators.split_at_mut(next);
+            let refresh = after[0].apply_from(&before[next - 1], &self.network, &changes[next]);
+            if refresh.contains(&true) {
+                // A king changed bucket: that side is summed again from the
+                // board at `next`, the one at `ply` with the later moves
+                // taken back.
+                let mut pieces = pieces(position);
+                for change in changes[next + 1..=ply].iter().rev() {
+                    change.undo(&mut pieces);
+                }
+                for perspective in Color::ALL {
+                    if refresh[perspective.index()] {
+                        after[0].refresh(&self.network, &mut self.cache, perspective, &pieces);
+                    }
+                }
+            }
+            computed[next] = true;
+        }
+        let (side, pieces) = (position.side_to_move(), position.occupied().count());
+        let accumulator = &self.accumulators[ply];
+        match self.threat_sums.get(ply) {
+            Some(sums) => {
+                #[cfg(test)]
+                assert_eq!(
+                    *sums,
+                    ThreatSums::new(&self.network, &threats::Board::from_position(position)),
+                    "threat sums at ply {ply}: {}",
+                    position.to_fen()
+                );
+                accumulator.evaluate_with(&self.network, sums, side, pieces, self.rearranged)
+            }
+            None => accumulator.evaluate(&self.network, side, pieces, self.rearranged),
+        }
+    }
+}
+
+/// The network that a search has chosen, at work on its line.
+pub enum Evaluator {
+    Narrow(Line<HIDDEN>),
+    Wide(Line<MOST_UNITS>),
+}
+
+impl Evaluator {
+    /// See [`Line::evaluate`].
+    #[inline]
+    pub fn evaluate(
+        &mut self,
+        position: &Position,
+        ply: usize,
+        changes: &[Change],
+        computed: &mut [bool],
+        list: &mut ThreatList,
+    ) -> Score {
+        match self {
+            Evaluator::Narrow(line) => line.evaluate(position, ply, changes, computed, list),
+            Evaluator::Wide(line) => line.evaluate(position, ply, changes, computed, list),
+        }
+    }
+}
+
+/// Which network serves searches from positions with many men.
+enum ForMany {
+    /// The built-in one for them, unless another network takes the place of
+    /// the built-in ones: that one then serves all searches.
+    BuiltIn,
+    /// The one that serves all other searches.
+    None,
+    Chosen(Arc<Network<MOST_UNITS>>),
+}
+
+/// The choice for later searches, by the EvalFileMany option.
+static FOR_MANY: RwLock<ForMany> = RwLock::new(ForMany::BuiltIn);
+
+/// The network that searches from positions with many men start with, if they
+/// have one of their own.
+pub fn for_many() -> Option<Arc<Network<MOST_UNITS>>> {
+    let choice = FOR_MANY
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let chosen = CHOSEN
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match &*choice {
+        ForMany::Chosen(network) => Some(Arc::clone(network)),
+        ForMany::BuiltIn if chosen.is_none() => Some(Arc::clone(&BUILT_IN_NETWORK_FOR_MANY)),
+        ForMany::BuiltIn | ForMany::None => None,
+    }
+}
+
+/// The network for a search of `root` that has `time` for all its threads
+/// together, if it is on the clock, in a game that is `rearranged` (see
+/// [`Line`]) or not, at work on lines of up to `plies` positions. All of the
+/// search uses it, so that its evaluations agree with each other, however many
+/// men are left at the end of a line. (Scorpio has chosen among its networks by
+/// the number of men at the root since 2019. Booot and Patricia have several
+/// built in and go by the pieces or the material, as Stockfish did from version
+/// 16.1 to version 18.)
+pub fn for_root(
+    root: &Position,
+    plies: usize,
+    time: Option<Duration>,
+    rearranged: bool,
+) -> Evaluator {
+    let least = Duration::from_millis(tune::many_time() as u64);
+    let many = root.occupied().count() as i32 >= tune::many_from()
+        && time.is_none_or(|time| time >= least);
+    match for_many().filter(|_| many) {
+        Some(network) => Evaluator::Wide(Line::new(network, root, plies, rearranged)),
+        None => Evaluator::Narrow(Line::new(current(), root, plies, rearranged)),
+    }
+}
+
+/// `network` for a search of `root`: for tests.
+#[cfg(test)]
+pub fn at_work(network: Arc<Network>, root: &Position, plies: usize) -> Evaluator {
+    Evaluator::Narrow(Line::new(network, root, plies, false))
+}
+
+/// Makes the built-in network for positions with many men serve them again, or
+/// none, so that one network serves all searches.
+pub fn choose_for_many(built_in: bool) {
+    let choice = if built_in {
+        ForMany::BuiltIn
+    } else {
+        ForMany::None
+    };
+    *FOR_MANY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = choice;
+}
+
+/// [`choose_file`] for positions with many men.
+pub fn choose_file_for_many(path: &Path) -> Result<(Arc<Network<MOST_UNITS>>, bool), String> {
+    let now = for_many();
+    let network = match &now {
+        Some(now) => read_if_changed(now, path)?,
+        None => Some(Network::from_file(path)?),
+    };
+    let another = network.is_some();
+    let network = network
+        .map(Arc::new)
+        .or(now)
+        .expect("the network in use, if the file is still its own");
+    *FOR_MANY
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = ForMany::Chosen(Arc::clone(&network));
+    Ok((network, another))
+}
+
 /// A random network with king buckets and threat inputs, for tests.
 #[cfg(test)]
 pub(crate) fn test_network_with_threats(seed: u64) -> Network {
     tests::threats_network(seed)
 }
 
-/// The evaluation of `position` from scratch, for the side to move: for
-/// tests and for callers outside the search.
+/// The evaluation of `position` from scratch, for the side to move, by the
+/// network that a search of it would use: for tests and for callers outside the
+/// search.
 pub fn evaluate(position: &Position) -> Score {
-    let network = current();
-    Accumulator::new(&network, position).evaluate_position(&network, position)
+    let mut list = ThreatList::new();
+    for_root(position, 1, None, false).evaluate(position, 0, &[], &mut [true], &mut list)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Network = super::Network<HIDDEN>;
+    type Accumulator = super::Accumulator<HIDDEN>;
+    type ThreatSums = super::ThreatSums<HIDDEN>;
+    type Cache = super::Cache<HIDDEN>;
     use ferrook_core::STARTPOS_FEN;
     use ferrook_core::rng::SplitMix64;
 
@@ -1958,7 +2217,8 @@ mod tests {
         file
     }
 
-    /// The networks that Ferrook ships: the built-in one and the clean one.
+    /// The narrow networks that Ferrook ships: the smaller built-in one and the
+    /// clean one.
     fn shipped_networks() -> Vec<Arc<Network>> {
         let clean =
             clean_network().map(|bytes| Arc::new(Network::from_bytes(&bytes, "clean").unwrap()));
@@ -3088,6 +3348,19 @@ mod tests {
                 seen += usize::from(score(&small) != 0);
             }
             assert!(seen > positions.len() / 2, "{seen}");
+        }
+    }
+
+    #[test]
+    fn positions_with_many_men_have_a_network_of_their_own() {
+        let network = |fen: &str| for_root(&Position::from_fen(fen).unwrap(), 1, None, false);
+        let wide = |fen: &str| matches!(network(fen), Evaluator::Wide(_));
+        assert!(wide(STARTPOS_FEN));
+        assert!(!wide("8/8/4kp2/8/3K1P2/8/5R2/3r4 w - - 0 1"));
+        // Its hash, too, is that of the weights in its file.
+        let many = &BUILT_IN_NETWORK_FOR_MANY;
+        if BUILT_IN_FOR_MANY[order::LANES] == 0 {
+            assert_eq!(many.hash, fnv1a(&BUILT_IN_FOR_MANY[HEADER..]));
         }
     }
 

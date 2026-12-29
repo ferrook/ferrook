@@ -241,7 +241,7 @@ fn generate(options: &Options) -> io::Result<()> {
     let mut note = |line: &str| logs.iter_mut().try_for_each(|log| writeln!(log, "{line}"));
     note(&format!(
         "ferrook {} datagen: games {}, threads {}, soft nodes {} (hard {}), seed {}, random plies {}, \
-         hash {} MiB, book {} ({} positions), network {} ({:016x}){}{}",
+         hash {} MiB, book {} ({} positions), network {} ({:016x}){}{}{}",
         env!("CARGO_PKG_VERSION"),
         options.games,
         options.threads,
@@ -258,6 +258,9 @@ fn generate(options: &Options) -> io::Result<()> {
         book.len(),
         network.name,
         network.hash,
+        nnue::for_many().map_or(String::new(), |many| {
+            format!(", for many men {} ({:016x})", many.name, many.hash)
+        }),
         options.searched.as_ref().map_or(String::new(), |folder| {
             let take = options.take;
             format!(

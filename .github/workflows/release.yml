@@ -2,9 +2,10 @@ name: Release
 
 # Builds Ferrook for each platform and CPU level, guided by a profile of its
 # bench, and checks each build's bench where the runner's CPU can run it. A tag
-# v* also drafts a GitHub release with the archives, both networks (the crate's
-# build script downloads the built-in one from there) and SHA256SUMS; a pull
-# request that changes this file, or a manual run, only builds and checks.
+# v* also drafts a GitHub release with the archives, the networks (for builds
+# without a connection: the build script itself asks the release `networks`) and
+# SHA256SUMS; a pull request that changes this file, or a manual run, only builds
+# and checks.
 
 on:
   push:
@@ -62,6 +63,8 @@ jobs:
           persist-credentials: false
           # The whole history, to find the last "Bench:" line.
           fetch-depth: 0
+      - name: Download the networks that the repository does not hold
+        run: ./tools/networks.sh
       - name: Install the pinned toolchain, its LLVM tools and the target
         run: |
           rustup toolchain install --no-self-update
@@ -160,7 +163,7 @@ jobs:
     needs: build
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -173,7 +176,8 @@ jobs:
           merge-multiple: true
       - name: Add the networks and the checksums
         run: |
-          for network in default clean; do
+          ./tools/networks.sh
+          for network in default many clean; do
             cp crates/ferrook/networks/$network.bin "dist/ferrook-${GITHUB_REF_NAME#v}-$network.bin"
           done
           cd dist

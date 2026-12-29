@@ -1,3 +1,5 @@
 /target
 /trainer/target
+# Too large for the repository: the build script downloads it.
+/crates/ferrook/networks/many.bin
 __pycache__/

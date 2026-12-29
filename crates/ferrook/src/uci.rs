@@ -270,9 +270,9 @@ impl Engine {
         match words[start] {
             "uci" => identify(),
             "isready" => {
-                // The first use of the built-in network unpacks it: better
+                // The first use of the built-in networks unpacks them: better
                 // here than on the first move's clock.
-                let _ = crate::nnue::current();
+                let _ = (crate::nnue::current(), crate::nnue::for_many());
                 say!("readyok");
             }
             "ucinewgame" => {
@@ -428,6 +428,7 @@ impl Engine {
         limits.multi_pv = self.multi_pv;
         limits.chess960 = self.chess960;
         limits.rearranged = self.chess960 && !self.usual_start;
+        limits.threads = self.threads;
         self.stop.store(false, Ordering::Relaxed);
         self.pondering.store(limits.ponder, Ordering::Relaxed);
         // The main search's thread starts first, and waits for its task: where
@@ -560,6 +561,26 @@ impl Engine {
                     }
                 }
             }
+            "evalfilemany" => {
+                if value.is_empty() || value == BUILT_IN_NETWORK || value == NO_NETWORK {
+                    crate::nnue::choose_for_many(value != NO_NETWORK);
+                    self.forget();
+                } else {
+                    match crate::nnue::choose_file_for_many(std::path::Path::new(&value)) {
+                        Ok((network, another)) => {
+                            say!(
+                                "info string using the network {} ({:016x}) for many men",
+                                network.name,
+                                network.hash
+                            );
+                            if another {
+                                self.forget();
+                            }
+                        }
+                        Err(why) => say!("info string ignoring EvalFileMany: {why}"),
+                    }
+                }
+            }
             "syzygypath" => say!("info string {}", crate::tablebase::choose(&value)),
             "syzygyprobelimit" => match value.trim().parse::<u32>() {
                 Ok(pieces) => self.syzygy_probe_limit = pieces.min(MAX_SYZYGY_PIECES),
@@ -597,8 +618,11 @@ impl Engine {
     }
 }
 
-/// The EvalFile value that stands for the network built into the engine.
+/// The value of EvalFile and EvalFileMany that stands for the network built into
+/// the engine.
 const BUILT_IN_NETWORK: &str = "<built-in>";
+/// The value of EvalFileMany by which one network serves all positions.
+const NO_NETWORK: &str = "<none>";
 
 /// The main search of `task`, with `helpers` other threads that send a report
 /// each once they have let go of it: prints the `bestmove`, and returns the
@@ -651,6 +675,7 @@ fn identify() {
     say!("option name MultiPV type spin default 1 min 1 max {MAX_MULTI_PV}");
     say!("option name Ponder type check default false");
     say!("option name EvalFile type string default {BUILT_IN_NETWORK}");
+    say!("option name EvalFileMany type string default {BUILT_IN_NETWORK}");
     say!("option name SyzygyPath type string default <empty>");
     say!(
         "option name SyzygyProbeLimit type spin default {MAX_SYZYGY_PIECES} min 0 max {MAX_SYZYGY_PIECES}"

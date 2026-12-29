@@ -574,6 +574,11 @@ tunables! {
     /// How much more it gets if the score lies 35 centipawns below the
     /// evaluation.
     prior_below = "PriorBelow": 64 in -64..=256;
+    /// From how many men on the root's board the network for many men is used.
+    many_from = "ManyFrom": 18 in 2..=33;
+    /// How many milliseconds a move must have for it, all threads together: it
+    /// judges a position better, but lets the search see fewer of them.
+    many_time = "ManyTime": 0 in 0..=10_000;
 }
 
 /// Sets the parameter whose UCI name is `name` (any case) to `value`, kept
@@ -605,6 +610,6 @@ mod tests {
             assert_eq!(VALUES[index].load(Ordering::Relaxed), default, "{name}");
         }
         assert_eq!(table_keep(), OPTIONS[0].1);
-        assert_eq!(prior_below(), OPTIONS[OPTIONS.len() - 1].1);
+        assert_eq!(many_time(), OPTIONS[OPTIONS.len() - 1].1);
     }
 }

@@ -95,7 +95,7 @@ use ferrook_core::{cycles, threats};
 
 use crate::chances;
 use crate::eval::{Score, is_insufficient_material, won_ending};
-use crate::nnue::{self, Accumulator, Cache, Change, Network, ThreatSums};
+use crate::nnue::{self, Change, Evaluator};
 use crate::output::say;
 use crate::sample::Sample;
 use crate::see;
@@ -228,23 +228,15 @@ pub struct Search<'a> {
     quiet_played: [Option<(usize, usize)>; MAX_PLY],
     /// Per ply, its place in the history of captures, if it is one.
     capture_played: [Option<usize>; MAX_PLY],
-    /// Per ply of the current line, the network's accumulator for the
-    /// position there, valid where `computed` says so; the root's always
-    /// is. Each make of a move records its change at the next ply, and an
-    /// evaluation brings the accumulators up to date from the last valid
-    /// one (see [`Search::evaluate`]).
-    accumulators: Box<[Accumulator]>,
-    /// Per ply likewise, in a network with threat inputs, their sums (see
-    /// [`ThreatSums`]); empty for any other network.
-    threat_sums: Box<[ThreatSums]>,
+    /// The evaluation network at work on the current line, the one chosen when
+    /// the search began. Each make of a move records its change at the next
+    /// ply, and an evaluation brings the accumulators up to date from the last
+    /// valid one, as `computed` says (see [`nnue::Line`]); the root's always is.
+    evaluator: Evaluator,
     /// Room for the threat inputs one move changes, used for every move.
     threat_list: Box<threats::ThreatList>,
     changes: Box<[Change; MAX_PLY + 1]>,
     computed: [bool; MAX_PLY + 1],
-    /// The sums kept for each king bucket, for this thread's refreshes.
-    cache: Cache,
-    /// The evaluation network, the current one when the search began.
-    network: Arc<Network>,
     /// The Syzygy tablebases loaded when the search began, if any.
     tablebases: Option<Arc<Tablebases>>,
     /// The tablebases' rank for each of the root's moves, the best first, and
@@ -450,23 +442,9 @@ impl Default for Histories {
 impl Search<'_> {
     /// This search with `network` in place of the current one: for tests,
     /// which must not change the network other tests' searches take.
-    fn with_network(mut self, network: Arc<Network>, root: &Position) -> Self {
-        self.accumulators = vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice();
-        self.threat_sums = threat_sums(&network, root);
-        self.cache = Cache::new(&network);
-        self.network = network;
+    fn with_network(mut self, network: Arc<nnue::Network>, root: &Position) -> Self {
+        self.evaluator = nnue::at_work(network, root, MAX_PLY + 1);
         self
-    }
-}
-
-/// The search's per-ply threat sums, all the root's to begin with, in a
-/// network with threat inputs; none for any other.
-fn threat_sums(network: &Network, root: &Position) -> Box<[ThreatSums]> {
-    if network.has_threats() {
-        let root = ThreatSums::new(network, &threats::Board::from_position(root));
-        vec![root; MAX_PLY + 1].into_boxed_slice()
-    } else {
-        Box::new([])
     }
 }
 
@@ -508,12 +486,12 @@ impl<'a> Search<'a> {
             .unwrap_or_default();
         let mut keys = history.to_vec();
         keys.push(root.key());
-        let network = nnue::current();
+        let budget = limits.budget(root.side_to_move());
         Search {
             table,
             stop,
             limits,
-            budget: limits.budget(root.side_to_move()),
+            budget,
             pondering: None,
             overdue: false,
             start,
@@ -549,13 +527,15 @@ impl<'a> Search<'a> {
             played: [None; MAX_PLY],
             quiet_played: [None; MAX_PLY],
             capture_played: [None; MAX_PLY],
-            accumulators: vec![Accumulator::new(&network, root); MAX_PLY + 1].into_boxed_slice(),
-            threat_sums: threat_sums(&network, root),
+            evaluator: nnue::for_root(
+                root,
+                MAX_PLY + 1,
+                budget.map(|budget| budget.soft * limits.threads.max(1) as u32),
+                limits.rearranged,
+            ),
             threat_list: threats::ThreatList::new(),
             changes: Box::new([Change::NONE; MAX_PLY + 1]),
             computed: std::array::from_fn(|ply| ply == 0),
-            cache: Cache::new(&network),
-            network,
             tablebases,
             root_ranks,
             tb_hits,
@@ -2453,64 +2433,13 @@ impl<'a> Search<'a> {
         if let Some(sample) = &mut self.sample {
             sample.offer(position);
         }
-        let mut valid = ply;
-        while !self.computed[valid] {
-            valid -= 1;
-        }
-        if valid < ply && !self.threat_sums.is_empty() {
-            // The board at `valid`, the one at `ply` with the later moves
-            // taken back, played forward again ply by ply.
-            let mut board = threats::Board::from_position(position);
-            for change in self.changes[valid + 1..=ply].iter().rev() {
-                change.undo_board(&mut board);
-            }
-            for next in valid + 1..=ply {
-                let (before, after) = self.threat_sums.split_at_mut(next);
-                after[0].apply_from(
-                    &before[next - 1],
-                    &self.network,
-                    &mut board,
-                    &self.changes[next],
-                    &mut self.threat_list,
-                );
-            }
-        }
-        for next in valid + 1..=ply {
-            let (before, after) = self.accumulators.split_at_mut(next);
-            let refresh =
-                after[0].apply_from(&before[next - 1], &self.network, &self.changes[next]);
-            if refresh.contains(&true) {
-                // A king changed bucket: that side is summed again from the
-                // board at `next`, the one at `ply` with the later moves
-                // taken back.
-                let mut pieces = nnue::pieces(position);
-                for change in self.changes[next + 1..=ply].iter().rev() {
-                    change.undo(&mut pieces);
-                }
-                for perspective in Color::ALL {
-                    if refresh[perspective.index()] {
-                        after[0].refresh(&self.network, &mut self.cache, perspective, &pieces);
-                    }
-                }
-            }
-            self.computed[next] = true;
-        }
-        let (side, pieces) = (position.side_to_move(), position.occupied().count());
-        let accumulator = &self.accumulators[ply];
-        let rearranged = self.limits.rearranged;
-        let score = match self.threat_sums.get(ply) {
-            Some(sums) => {
-                #[cfg(test)]
-                assert_eq!(
-                    *sums,
-                    ThreatSums::new(&self.network, &threats::Board::from_position(position)),
-                    "threat sums at ply {ply}: {}",
-                    position.to_fen()
-                );
-                accumulator.evaluate_with(&self.network, sums, side, pieces, rearranged)
-            }
-            None => accumulator.evaluate(&self.network, side, pieces, rearranged),
-        };
+        let score = self.evaluator.evaluate(
+            position,
+            ply,
+            &self.changes[..],
+            &mut self.computed,
+            &mut self.threat_list,
+        );
         score.clamp(-MATE_BOUND + 1, MATE_BOUND - 1)
     }
 
