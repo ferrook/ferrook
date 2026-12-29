@@ -220,6 +220,11 @@ pub struct Layer<const H: usize>(pub [i16; H]);
 #[repr(C, align(64))]
 pub struct Layer8<const H: usize>(pub [i8; H]);
 
+/// The bytes that the small layers read: like [`Layer`]'s values, they begin
+/// where a cache line does.
+#[repr(C, align(64))]
+struct Bytes<const H: usize>([u8; H]);
+
 /// A row of weights as a network file holds it.
 ///
 /// # Safety
@@ -366,12 +371,12 @@ impl<const H: usize> Stacks<H> {
         bucket: usize,
     ) -> i32 {
         let bias = self.first_bias[16 * bucket..][..16].try_into();
-        let weights = &grouped.first[16 * H * bucket..][..16 * H];
-        let sums = simd::first_layer(input, weights, bias.expect("16"));
+        let sums = simd::first_layer(input, &grouped.first[bucket], bias.expect("16"));
         let mut first = [0; READ];
         self.activate_first(&sums, &mut first);
         let bias = self.second_bias[32 * bucket..][..32].try_into();
-        let weights = &grouped.second[32 * READ * bucket..][..32 * READ];
+        let blocks = 32 * READ / 64;
+        let weights = &grouped.second[blocks * bucket..][..blocks];
         let second = simd::second_layer(&first, weights, bias.expect("32")).map(simd::squared);
         let read = if self.skip { 32 + READ } else { 32 };
         let (weights, skipped) = self.output_weights[read * bucket..][..read].split_at(32);
@@ -425,14 +430,14 @@ fn dot(weights: &[i8], inputs: &[u8]) -> i32 {
 /// [`simd::first_layer`] and [`simd::second_layer`] take, per output
 /// bucket.
 struct Grouped {
-    first: Box<[i8]>,
-    second: Box<[i8]>,
+    first: Box<[simd::FirstWeights]>,
+    second: Box<[simd::Block]>,
 }
 
 /// `rows` (one row of `inputs` weights per neuron, `outputs` neurons per
 /// output bucket) in the order of [`simd::portable::dense`]: per output
 /// bucket, for each group of four inputs, the four weights of each neuron.
-fn grouped(rows: &[i8], inputs: usize, outputs: usize) -> Box<[i8]> {
+fn grouped(rows: &[i8], inputs: usize, outputs: usize) -> Vec<i8> {
     let mut grouped = Vec::with_capacity(rows.len());
     for bucket in rows.chunks_exact(inputs * outputs) {
         for group in 0..inputs / 4 {
@@ -441,7 +446,7 @@ fn grouped(rows: &[i8], inputs: usize, outputs: usize) -> Box<[i8]> {
             }
         }
     }
-    grouped.into_boxed_slice()
+    grouped
 }
 
 impl<const H: usize> Network<H> {
@@ -712,8 +717,11 @@ impl<const H: usize> Network<H> {
                 let output_weights = take(outputs * read_by_output);
                 let output_bias = words(&take(4 * outputs));
                 let grouped = ((first, second) == (16, 32)).then(|| Grouped {
-                    first: grouped(&first_weights, H, first),
-                    second: grouped(&second_weights, read_by_second, second),
+                    first: grouped(&first_weights, H, first)
+                        .chunks_exact(16 * H)
+                        .map(simd::FirstWeights::new)
+                        .collect(),
+                    second: simd::in_blocks(&grouped(&second_weights, read_by_second, second)),
                 });
                 Stacks {
                     grouped,
@@ -1190,7 +1198,8 @@ impl<const H: usize> Accumulator<H> {
         side: Color,
         bucket: usize,
     ) -> Score {
-        let mut input = [0u8; H];
+        let mut input = Bytes([0; H]);
+        let input = &mut input.0;
         for (half, side) in input.chunks_exact_mut(H / 2).zip([side, !side]) {
             let layer = &self.sides[side.index()];
             match sums {
@@ -1199,9 +1208,9 @@ impl<const H: usize> Accumulator<H> {
             }
         }
         let output = match &stacks.grouped {
-            Some(grouped) if stacks.dual => stacks.output_of::<32>(grouped, &input, bucket),
-            Some(grouped) => stacks.output_of::<16>(grouped, &input, bucket),
-            None => stacks.output_of_any(&input, bucket),
+            Some(grouped) if stacks.dual => stacks.output_of::<32>(grouped, input, bucket),
+            Some(grouped) => stacks.output_of::<16>(grouped, input, bucket),
+            None => stacks.output_of_any(input, bucket),
         };
         (i64::from(output) * i64::from(network.scale) / i64::from(QS)) as Score
     }
@@ -1236,7 +1245,10 @@ const _: () = assert!(MAX_INPUTS * 128 <= i16::MAX as i32 - 2 * QA);
 /// columns in 16 bits, which hold them whatever the weights are (see
 /// [`MAX_INPUTS`]), added to the piece-square layers at evaluation
 /// ([`Accumulator::evaluate_with`]). With stacks they stand at twice [`QA`].
+///
+/// They begin where a cache line does, so that no vector of them lies in two.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[repr(C, align(64))]
 pub struct ThreatSums<const H: usize = HIDDEN> {
     /// White's, then Black's.
     sides: [[i16; H]; 2],

@@ -421,63 +421,185 @@ const UNIT: i32 = QS / 127 * QS;
 const _: () = assert!(UNIT == 127 << 12);
 const _: () = assert!(((QS * QS + UNIT / 2) >> 12) * 16_514 < i32::MAX);
 
+/// 64 weights of a small layer, which begin where a cache line does, so that
+/// no vector of them lies in two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C, align(64))]
+pub struct Block([i8; 64]);
+
+/// `weights` in blocks.
+pub fn in_blocks(weights: &[i8]) -> Box<[Block]> {
+    let (blocks, rest) = weights.as_chunks();
+    assert!(rest.is_empty(), "a small layer's weights");
+    blocks.iter().map(|&weights| Block(weights)).collect()
+}
+
+/// The weights of `blocks` in a row.
+#[inline(always)]
+#[allow(unsafe_code)]
+fn in_a_row(blocks: &[Block]) -> &[i8] {
+    // SAFETY: a block is 64 weights and nothing else, so a slice of blocks is
+    // one of 64 times as many weights.
+    unsafe { std::slice::from_raw_parts(blocks.as_ptr().cast(), 64 * blocks.len()) }
+}
+
+/// The weights of a stack's first layer of 16 neurons, as [`first_layer`]
+/// takes them.
+pub struct FirstWeights {
+    /// For each group of four inputs, the four weights of each neuron in turn.
+    groups: Box<[Block]>,
+    /// What [`FirstWeights::new`] took off some of them.
+    rests: Box<[Rest]>,
+}
+
+/// A part of the weights for the group of four inputs with this number.
+struct Rest {
+    group: usize,
+    weights: Block,
+}
+
+/// Whether the vector versions multiply bytes as x86 did before VNNI: an
+/// unsigned with a signed one, two neighbouring products added in 16 bits.
+const ADDS_IN_16_BITS: bool = cfg!(target_arch = "x86_64")
+    && if cfg!(target_feature = "avx512bw") {
+        !cfg!(target_feature = "avx512vnni")
+    } else {
+        !cfg!(target_feature = "avxvnni")
+    };
+
+impl FirstWeights {
+    /// `weights`, in the order of [`portable::dense`].
+    ///
+    /// The inputs go up to 254 (see [`pairwise`]), so where two products are
+    /// added in 16 bits, two weights of one sign that are above 129 together
+    /// could be too much. Half of such a pair is kept by itself, and its
+    /// group of inputs is taken a second time. (There are few: 142 pairs of
+    /// 32,768 in the network of Ferrook 0.5.1. An input above 127 is in most
+    /// evaluations.)
+    pub fn new(weights: &[i8]) -> FirstWeights {
+        let mut groups = in_blocks(weights);
+        let mut rests = Vec::new();
+        if ADDS_IN_16_BITS {
+            for (group, block) in groups.iter_mut().enumerate() {
+                let mut rest = Block([0; 64]);
+                let pairs = block.0.as_chunks_mut::<2>().0.iter_mut();
+                for (pair, rest) in pairs.zip(rest.0.as_chunks_mut::<2>().0) {
+                    let fits = [1, -1].iter().all(|sign| {
+                        let sum: i32 = pair.iter().map(|&w| (sign * i32::from(w)).max(0)).sum();
+                        254 * sum <= i32::from(i16::MAX)
+                    });
+                    if !fits {
+                        *rest = pair.map(|weight| weight - weight / 2);
+                        *pair = pair.map(|weight| weight / 2);
+                    }
+                }
+                if rest.0 != [0; 64] {
+                    let weights = rest;
+                    rests.push(Rest { group, weights });
+                }
+            }
+        }
+        let rests = rests.into_boxed_slice();
+        FirstWeights { groups, rests }
+    }
+}
+
 /// A stack's first layer, of 16 neurons: for each, its bias plus half the
 /// products of `input`'s bytes with its weights ([`pairwise`]'s products
 /// stand at 254 per 1.0, the sums at 127 times the weights' scale), rounded
-/// to the nearest. See [`portable::dense`] for the order of `weights`. The
-/// vector versions skip the groups of four inputs that are all zero.
+/// to the nearest. The groups of four inputs that are all zero, as most are,
+/// are left out.
 #[inline]
-pub fn first_layer<const H: usize>(input: &[u8; H], weights: &[i8], bias: &[i32; 16]) -> [i32; 16] {
-    assert!(weights.len() == 16 * H, "a stack's first layer");
-    let mut sums = [0; 16];
-    first(input, weights, &bias.map(|bias| 2 * bias + 1), &mut sums);
+pub fn first_layer<const H: usize>(
+    input: &[u8; H],
+    weights: &FirstWeights,
+    bias: &[i32; 16],
+) -> [i32; 16] {
+    assert!(weights.groups.len() == H / 4, "a stack's first layer");
+    let mut sums = bias.map(|bias| 2 * bias + 1);
+    first(input, weights, &mut sums);
     sums.map(|sum| sum >> 1)
 }
 
 /// A stack's second layer, of 32 neurons on the 16 or 32 bytes that the
-/// first gives it: as [`first_layer`].
+/// first gives it: for each, its bias plus the products of `input`'s bytes,
+/// at most 127, with its weights, which `weights` holds in the order of
+/// [`portable::dense`].
 #[inline(always)]
 pub fn second_layer<const READ: usize>(
     input: &[u8; READ],
-    weights: &[i8],
+    weights: &[Block],
     bias: &[i32; 32],
 ) -> [i32; 32] {
     let mut sums = [0; 32];
-    second(input, weights, bias, &mut sums);
+    second(input, in_a_row(weights), bias, &mut sums);
     sums
 }
 
+/// Adds the products of [`first_layer`] to `sums`.
 #[inline(always)]
-fn first<const H: usize>(input: &[u8; H], weights: &[i8], bias: &[i32; 16], sums: &mut [i32; 16]) {
-    best!(sparse(input, weights, bias, sums))
+fn first<const H: usize>(input: &[u8; H], weights: &FirstWeights, sums: &mut [i32; 16]) {
+    best!(sparse(input, weights, sums))
 }
 
-/// [`first`] with some inputs above 127, as about one evaluation in seven has
-/// them: what lies above goes by itself. Without VNNI, the multiplications of
-/// bytes are exact only up to there: x86's add two products in 16 bits, and
-/// Arm's take signed bytes.
-#[cold]
-#[cfg_attr(
-    all(
-        target_arch = "x86_64",
-        any(target_feature = "avx512vnni", target_feature = "avxvnni")
-    ),
-    allow(dead_code)
-)]
-fn in_two_parts<const H: usize>(
-    input: &[u8; H],
-    weights: &[i8],
-    bias: &[i32; 16],
-    sums: &mut [i32; 16],
-) {
-    first(&input.map(|x| x.min(127)), weights, bias, sums);
-    let so_far = *sums;
-    first(
-        &input.map(|x| x.saturating_sub(127)),
-        weights,
-        &so_far,
-        sums,
-    );
+/// Numbers of groups of four inputs. Listed like this, one loop takes all the
+/// groups in use, and its end is the only branch that a CPU cannot foresee.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+type Numbers = [u8; MOST_UNITS / 4];
+
+/// Takes the next eight groups, for whose number `eights` lie before them:
+/// adds those whose bit is set in `marks`, the lowest for the first of them,
+/// to the `count` in `numbers`, and returns how many there are then. (The
+/// caller keeps the count: beside the numbers it would stay in memory with
+/// them, and each step would wait for the one before.)
+///
+/// # Safety
+///
+/// `eights` is below `MOST_UNITS / 32`, and `count` at most eight times as
+/// large.
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+))]
+#[inline(always)]
+#[allow(unsafe_code)]
+unsafe fn take_eight(eights: usize, marks: u8, numbers: &mut Numbers, count: usize) -> usize {
+    const { assert!(MOST_UNITS / 4 <= 256, "a group's number takes a byte") };
+    debug_assert!(eights < MOST_UNITS / 32 && count <= 8 * eights);
+    // For every byte the places of its bits, one to a byte, the lowest first.
+    // The last byte says how many they are, less one: where there are eight,
+    // this is the last place, too.
+    static PLACES: [u64; 256] = {
+        let mut table = [0; 256];
+        let mut marks = 0;
+        while marks < 256 {
+            let (mut places, mut count, mut place) = ([0; 8], 0, 0);
+            while place < 8 {
+                if marks >> place & 1 == 1 {
+                    places[count] = place;
+                    count += 1;
+                }
+                place += 1;
+            }
+            places[7] = (count as u8).wrapping_sub(1);
+            table[marks] = u64::from_le_bytes(places);
+            marks += 1;
+        }
+        table
+    };
+    let places = PLACES[usize::from(marks)];
+    // Every byte gets the groups that lie before. Only the last one of a mark
+    // without a bit overflows, and out of the word.
+    let eight = places.wrapping_add(0x0808_0808_0808_0808 * eights as u64);
+    // SAFETY: by the caller's word, the eight bytes end within the numbers.
+    unsafe {
+        let end = numbers.as_mut_ptr().add(count);
+        end.cast::<[u8; 8]>().write(eight.to_le_bytes());
+    }
+    count.wrapping_add_signed((places as i64 >> 56) as isize + 1)
 }
 
 #[inline(always)]
@@ -495,7 +617,7 @@ fn second(input: &[u8], weights: &[i8], bias: &[i32; 32], sums: &mut [i32; 32]) 
     allow(dead_code)
 )]
 pub mod portable {
-    use super::{Layer, Layer8, MAX_TERM, QA, STEP};
+    use super::{FirstWeights, Layer, Layer8, MAX_TERM, QA, STEP};
 
     /// How many output terms [`dot`] adds in 32 bits before moving the sum
     /// to 64: 256 terms of at most [`MAX_TERM`], 2,130,739,200, still fit.
@@ -559,8 +681,8 @@ pub mod portable {
         }
     }
 
-    /// See [`super::first_layer`]: for each neuron, its bias plus the
-    /// products of `input`'s bytes with its weights, into `sums`. `weights`
+    /// For each neuron, its bias plus the products of `input`'s bytes with its
+    /// weights, into `sums`. `weights`
     /// holds, for each group of four inputs in turn, the four weights of each
     /// neuron in turn, the order in which a vector takes one group for
     /// several neurons at once.
@@ -584,21 +706,16 @@ pub mod portable {
         }
     }
 
-    /// See [`super::first_layer`]: [`dense`] without the groups of four inputs
-    /// that are all zero, as most are.
-    pub fn sparse<const H: usize>(
-        input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
-        sums: &mut [i32; 16],
-    ) {
-        assert!(weights.len() == 16 * H);
-        *sums = *bias;
+    /// See [`super::first_layer`].
+    pub fn sparse<const H: usize>(input: &[u8; H], weights: &FirstWeights, sums: &mut [i32; 16]) {
         let groups = input.as_chunks::<4>().0;
-        for (group, block) in groups.iter().zip(weights.as_chunks::<64>().0) {
+        for (group, block) in groups.iter().zip(&weights.groups) {
             if *group != [0; 4] {
-                add_group(group, block, sums);
+                add_group(group, &block.0, sums);
             }
+        }
+        for rest in &weights.rests {
+            add_group(&groups[rest.group], &rest.weights.0, sums);
         }
     }
 
@@ -634,7 +751,10 @@ pub mod portable {
 mod avx512 {
     use core::arch::x86_64::*;
 
-    use super::{Layer, Layer8, MAX_TERM, MOST_UNITS, NO_COLUMN, QA, STEP, UNROLL, prefetch_next};
+    use super::{
+        Block, FirstWeights, Layer, Layer8, MAX_TERM, MOST_UNITS, NO_COLUMN, QA, STEP, UNROLL,
+        prefetch_next, take_eight,
+    };
 
     const WIDTH: usize = 32;
     const _: () = assert!(STEP.is_multiple_of(UNROLL * WIDTH));
@@ -872,76 +992,43 @@ mod avx512 {
         dense::<2, 2>(input, weights, bias, sums);
     }
 
-    /// [`super::first_layer`] skipping the groups of four inputs that are
-    /// all zero, as most are: the others are found as bits of a mask,
-    /// sixteen groups a vector, then taken in turn by two sets of sums.
+    /// See [`super::first_layer`]. One chain of sums is enough, as only the
+    /// addition waits for the one before.
     #[target_feature(enable = "avx512f,avx512bw")]
-    pub fn sparse<const H: usize>(
-        input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
-        sums: &mut [i32; 16],
-    ) {
-        assert!(weights.len() == 16 * H);
-        const { assert!(H.is_multiple_of(256) && H <= MOST_UNITS) };
-        let mut masks = [0u64; MOST_UNITS / 256];
-        let masks = &mut masks[..H / 256];
+    pub fn sparse<const H: usize>(input: &[u8; H], weights: &FirstWeights, sums: &mut [i32; 16]) {
+        assert!(weights.groups.len() == H / 4 && H <= MOST_UNITS);
         let groups = input.as_chunks::<4>().0;
+        let (mut used, mut count) = ([0; _], 0);
         // SAFETY: as in `update`; VNNI's instruction is used only when the
-        // build enables AVX512VNNI too. In the mask,
-        // each load of 64 input bytes is one of `input`'s chunks. A group's bit is
-        // set only for one of the H / 4 groups, whose 1 vectors of weights,
-        // at 64·g + 64·j, lie inside `weights`.
+        // build enables AVX512VNNI too. Each load of 64 input bytes is one of
+        // `input`'s chunks, whose sixteen groups follow those of the chunks
+        // before; so every number listed is below H / 4, the number of
+        // groups and of their blocks of 64 weights.
         unsafe {
-            let zero = _mm512_setzero_si512();
-            #[cfg(not(target_feature = "avx512vnni"))]
-            let mut any = zero;
-            // Each word of the mask is built in a register.
-            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
-                for (i, chunk) in quarter.as_chunks::<64>().0.iter().enumerate() {
-                    let bits = _mm512_loadu_si512(chunk.as_ptr().cast());
-                    #[cfg(not(target_feature = "avx512vnni"))]
-                    {
-                        any = _mm512_or_si512(any, bits);
-                    }
-                    let nonzero = _mm512_test_epi32_mask(bits, bits);
-                    *mask |= u64::from(nonzero) << (16 * i);
-                }
+            for (i, chunk) in input.as_chunks::<64>().0.iter().enumerate() {
+                let bits = _mm512_loadu_si512(chunk.as_ptr().cast());
+                let [low, high] = _mm512_test_epi32_mask(bits, bits).to_le_bytes();
+                count = take_eight(2 * i, low, &mut used, count);
+                count = take_eight(2 * i + 1, high, &mut used, count);
             }
-            #[cfg(not(target_feature = "avx512vnni"))]
-            if _mm512_movepi8_mask(any) != 0 {
-                return super::in_two_parts(input, weights, bias, sums);
+            let mut total = _mm512_loadu_si512(sums.as_ptr().cast());
+            let mut add = |group: &[u8; 4], block: &Block| {
+                let x = _mm512_set1_epi32(i32::from_le_bytes(*group));
+                let w = _mm512_loadu_si512(block.0.as_ptr().cast());
+                #[cfg(target_feature = "avx512vnni")]
+                let products = _mm512_dpbusd_epi32(_mm512_setzero_si512(), x, w);
+                #[cfg(not(target_feature = "avx512vnni"))]
+                let products = _mm512_madd_epi16(_mm512_maddubs_epi16(x, w), _mm512_set1_epi16(1));
+                total = _mm512_add_epi32(total, products);
+            };
+            for &g in used.get_unchecked(..count) {
+                let g = usize::from(g);
+                add(groups.get_unchecked(g), weights.groups.get_unchecked(g));
             }
-            #[cfg(not(target_feature = "avx512vnni"))]
-            let ones = _mm512_set1_epi16(1);
-            let mut sets = [[zero; 1]; 2];
-            for (word, &mask) in masks.iter().enumerate() {
-                let mut mask = mask;
-                'groups: loop {
-                    for set in &mut sets {
-                        if mask == 0 {
-                            break 'groups;
-                        }
-                        let g = 64 * word + mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let x = _mm512_set1_epi32(i32::from_le_bytes(groups[g]));
-                        for (j, sum) in set.iter_mut().enumerate() {
-                            let w =
-                                _mm512_loadu_si512(weights.as_ptr().add(64 * g + 64 * j).cast());
-                            #[cfg(target_feature = "avx512vnni")]
-                            {
-                                *sum = _mm512_dpbusd_epi32(*sum, x, w);
-                            }
-                            #[cfg(not(target_feature = "avx512vnni"))]
-                            {
-                                let pairs = _mm512_maddubs_epi16(x, w);
-                                *sum = _mm512_add_epi32(*sum, _mm512_madd_epi16(pairs, ones));
-                            }
-                        }
-                    }
-                }
+            for rest in &weights.rests {
+                add(&groups[rest.group], &rest.weights);
             }
-            finish(&sets, bias, sums);
+            _mm512_storeu_si512(sums.as_mut_ptr().cast(), total);
         }
     }
 
@@ -974,7 +1061,10 @@ mod avx512 {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use super::{Layer, Layer8, MAX_TERM, MOST_UNITS, NO_COLUMN, QA, STEP, UNROLL, prefetch_next};
+    use super::{
+        Block, FirstWeights, Layer, Layer8, MAX_TERM, MOST_UNITS, NO_COLUMN, QA, STEP, UNROLL,
+        prefetch_next, take_eight,
+    };
 
     const WIDTH: usize = 16;
     const _: () = assert!(STEP.is_multiple_of(UNROLL * WIDTH));
@@ -1213,77 +1303,52 @@ mod avx2 {
         dense::<4, 1>(input, weights, bias, sums);
     }
 
-    /// [`super::first_layer`] skipping the groups of four inputs that are
-    /// all zero, as most are: the others are found as bits of a mask,
-    /// eight groups a vector, then taken in turn by two sets of sums.
+    /// See [`super::first_layer`]. One chain of sums a vector is enough, as
+    /// only the addition waits for the one before.
     #[target_feature(enable = "avx2")]
-    pub fn sparse<const H: usize>(
-        input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
-        sums: &mut [i32; 16],
-    ) {
-        assert!(weights.len() == 16 * H);
-        const { assert!(H.is_multiple_of(256) && H <= MOST_UNITS) };
-        let mut masks = [0u64; MOST_UNITS / 256];
-        let masks = &mut masks[..H / 256];
+    pub fn sparse<const H: usize>(input: &[u8; H], weights: &FirstWeights, sums: &mut [i32; 16]) {
+        assert!(weights.groups.len() == H / 4 && H <= MOST_UNITS);
         let groups = input.as_chunks::<4>().0;
+        let (mut used, mut count) = ([0; _], 0);
         // SAFETY: as in `update`; AVX-VNNI's instruction is used only when
-        // the build enables `avxvnni` too. In the mask,
-        // each load of 32 input bytes is one of `input`'s chunks. A group's bit is
-        // set only for one of the H / 4 groups, whose 2 vectors of weights,
-        // at 64·g + 32·j, lie inside `weights`.
+        // the build enables `avxvnni` too. Each load of 32 input bytes is one
+        // of `input`'s chunks, whose eight groups follow those of the chunks
+        // before; so every number listed is below H / 4, the number of
+        // groups and of their blocks, whose vectors of weights, at 32·j, lie
+        // inside them. The 8 sums at 8·j lie inside `sums`.
         unsafe {
-            let zero = _mm256_setzero_si256();
-            #[cfg(not(target_feature = "avxvnni"))]
-            let mut any = zero;
-            // Each word of the mask is built in a register.
-            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
-                for (i, chunk) in quarter.as_chunks::<32>().0.iter().enumerate() {
-                    let bits = _mm256_loadu_si256(chunk.as_ptr().cast());
+            for (i, chunk) in input.as_chunks::<32>().0.iter().enumerate() {
+                let bits = _mm256_loadu_si256(chunk.as_ptr().cast());
+                let zero = _mm256_cmpeq_epi32(bits, _mm256_setzero_si256());
+                let marks = !_mm256_movemask_ps(_mm256_castsi256_ps(zero)) as u8;
+                count = take_eight(i, marks, &mut used, count);
+            }
+            let start = |j: usize| _mm256_loadu_si256(sums.as_ptr().add(8 * j).cast());
+            let mut totals = [start(0), start(1)];
+            let mut add = |group: &[u8; 4], block: &Block| {
+                let x = _mm256_set1_epi32(i32::from_le_bytes(*group));
+                for (j, total) in totals.iter_mut().enumerate() {
+                    let w = _mm256_loadu_si256(block.0.as_ptr().add(32 * j).cast());
+                    #[cfg(target_feature = "avxvnni")]
+                    let products = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x, w);
                     #[cfg(not(target_feature = "avxvnni"))]
-                    {
-                        any = _mm256_or_si256(any, bits);
-                    }
-                    let empty = _mm256_castsi256_ps(_mm256_cmpeq_epi32(bits, zero));
-                    let nonzero = !(_mm256_movemask_ps(empty) as u32) & 0xFF;
-                    *mask |= u64::from(nonzero) << (8 * i);
+                    let products = {
+                        let pairs = _mm256_maddubs_epi16(x, w);
+                        _mm256_madd_epi16(pairs, _mm256_set1_epi16(1))
+                    };
+                    *total = _mm256_add_epi32(*total, products);
                 }
+            };
+            for &g in used.get_unchecked(..count) {
+                let g = usize::from(g);
+                add(groups.get_unchecked(g), weights.groups.get_unchecked(g));
             }
-            #[cfg(not(target_feature = "avxvnni"))]
-            if _mm256_movemask_epi8(any) != 0 {
-                return super::in_two_parts(input, weights, bias, sums);
+            for rest in &weights.rests {
+                add(&groups[rest.group], &rest.weights);
             }
-            #[cfg(not(target_feature = "avxvnni"))]
-            let ones = _mm256_set1_epi16(1);
-            let mut sets = [[zero; 2]; 2];
-            for (word, &mask) in masks.iter().enumerate() {
-                let mut mask = mask;
-                'groups: loop {
-                    for set in &mut sets {
-                        if mask == 0 {
-                            break 'groups;
-                        }
-                        let g = 64 * word + mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let x = _mm256_set1_epi32(i32::from_le_bytes(groups[g]));
-                        for (j, sum) in set.iter_mut().enumerate() {
-                            let w =
-                                _mm256_loadu_si256(weights.as_ptr().add(64 * g + 32 * j).cast());
-                            #[cfg(target_feature = "avxvnni")]
-                            {
-                                *sum = _mm256_dpbusd_avx_epi32(*sum, x, w);
-                            }
-                            #[cfg(not(target_feature = "avxvnni"))]
-                            {
-                                let pairs = _mm256_maddubs_epi16(x, w);
-                                *sum = _mm256_add_epi32(*sum, _mm256_madd_epi16(pairs, ones));
-                            }
-                        }
-                    }
-                }
+            for (j, total) in totals.into_iter().enumerate() {
+                _mm256_storeu_si256(sums.as_mut_ptr().add(8 * j).cast(), total);
             }
-            finish(&sets, bias, sums);
         }
     }
 
@@ -1317,7 +1382,9 @@ mod avx2 {
 mod sse41 {
     use core::arch::x86_64::*;
 
-    use super::{Layer, Layer8, MOST_UNITS, QA, STEP, prefetch_next};
+    use super::{
+        Block, FirstWeights, Layer, Layer8, MOST_UNITS, QA, STEP, prefetch_next, take_eight,
+    };
 
     const WIDTH: usize = 8;
     const _: () = assert!(STEP.is_multiple_of(WIDTH));
@@ -1443,7 +1510,8 @@ mod sse41 {
 
     /// `sum` plus the products of four inputs, repeated in `x`, with the weights
     /// of four neurons. The 16-bit pair sums cannot saturate: the inputs are at
-    /// most 127, so a pair is at most 2·127·128 = 32,512 in size.
+    /// most 127, so a pair is at most 2·127·128 = 32,512 in size, or the
+    /// weights are such that they cannot (see [`FirstWeights::new`]).
     #[inline]
     #[target_feature(enable = "sse4.1,ssse3")]
     fn add_products(sum: __m128i, w: __m128i, x: __m128i) -> __m128i {
@@ -1477,62 +1545,44 @@ mod sse41 {
         }
     }
 
-    /// [`super::first_layer`] skipping the groups of four inputs that are
-    /// all zero, as most are: the others are found as bits of a mask, four
-    /// groups a vector, then taken in turn by two sets of sums.
+    /// See [`super::first_layer`].
     #[target_feature(enable = "sse4.1,ssse3")]
-    pub fn sparse<const H: usize>(
-        input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
-        sums: &mut [i32; 16],
-    ) {
-        assert!(weights.len() == 16 * H);
-        const { assert!(H.is_multiple_of(256) && H <= MOST_UNITS) };
-        let mut masks = [0u64; MOST_UNITS / 256];
-        let masks = &mut masks[..H / 256];
+    pub fn sparse<const H: usize>(input: &[u8; H], weights: &FirstWeights, sums: &mut [i32; 16]) {
+        assert!(weights.groups.len() == H / 4 && H <= MOST_UNITS);
         let groups = input.as_chunks::<4>().0;
-        // SAFETY: as in `update`. In the mask, each load of 16 input bytes is
-        // one of `input`'s chunks. A group's bit is set only for one of the
-        // H / 4 groups, whose 4 vectors of weights, at 64·g + 16·j, lie
-        // inside `weights`. The 4 biases or sums at 4·j lie inside `bias` or
-        // `sums`.
+        let (mut used, mut count) = ([0; _], 0);
+        // SAFETY: as in `update`. The two loads of 16 input bytes lie in one
+        // of `input`'s chunks, whose eight groups follow those of the chunks
+        // before; so every number listed is below H / 4, the number of
+        // groups and of their blocks, whose vectors of weights, at 16·j, lie
+        // inside them. The 4 sums at 4·j lie inside `sums`.
         unsafe {
-            let zero = _mm_setzero_si128();
-            let mut any = zero;
-            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
-                for (i, chunk) in quarter.as_chunks::<16>().0.iter().enumerate() {
-                    let bits = _mm_loadu_si128(chunk.as_ptr().cast());
-                    any = _mm_or_si128(any, bits);
-                    let empty = _mm_castsi128_ps(_mm_cmpeq_epi32(bits, zero));
-                    let nonzero = !(_mm_movemask_ps(empty) as u32) & 0xF;
-                    *mask |= u64::from(nonzero) << (4 * i);
+            for (i, chunk) in input.as_chunks::<32>().0.iter().enumerate() {
+                let zero = |at: usize| {
+                    let bits = _mm_loadu_si128(chunk.as_ptr().add(at).cast());
+                    _mm_cmpeq_epi32(bits, _mm_setzero_si128())
+                };
+                let zero = _mm_packs_epi32(zero(0), zero(16));
+                let marks = !_mm_movemask_epi8(_mm_packs_epi16(zero, zero)) as u8;
+                count = take_eight(i, marks, &mut used, count);
+            }
+            let start = |j: usize| _mm_loadu_si128(sums.as_ptr().add(4 * j).cast());
+            let mut totals = [start(0), start(1), start(2), start(3)];
+            let mut add = |group: &[u8; 4], block: &Block| {
+                let x = _mm_set1_epi32(i32::from_le_bytes(*group));
+                for (j, total) in totals.iter_mut().enumerate() {
+                    let w = _mm_loadu_si128(block.0.as_ptr().add(16 * j).cast());
+                    *total = add_products(*total, w, x);
                 }
+            };
+            for &g in used.get_unchecked(..count) {
+                let g = usize::from(g);
+                add(groups.get_unchecked(g), weights.groups.get_unchecked(g));
             }
-            if _mm_movemask_epi8(any) != 0 {
-                return super::in_two_parts(input, weights, bias, sums);
+            for rest in &weights.rests {
+                add(&groups[rest.group], &rest.weights);
             }
-            let mut sets = [[zero; 4]; 2];
-            for (word, &mask) in masks.iter().enumerate() {
-                let mut mask = mask;
-                'groups: loop {
-                    for set in &mut sets {
-                        if mask == 0 {
-                            break 'groups;
-                        }
-                        let g = 64 * word + mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let x = _mm_set1_epi32(i32::from_le_bytes(groups[g]));
-                        for (j, sum) in set.iter_mut().enumerate() {
-                            let w = _mm_loadu_si128(weights.as_ptr().add(64 * g + 16 * j).cast());
-                            *sum = add_products(*sum, w, x);
-                        }
-                    }
-                }
-            }
-            for j in 0..4 {
-                let start = _mm_loadu_si128(bias.as_ptr().add(4 * j).cast());
-                let total = _mm_add_epi32(start, _mm_add_epi32(sets[0][j], sets[1][j]));
+            for (j, total) in totals.into_iter().enumerate() {
                 _mm_storeu_si128(sums.as_mut_ptr().add(4 * j).cast(), total);
             }
         }
@@ -1545,7 +1595,10 @@ mod sse41 {
 mod neon {
     use core::arch::aarch64::*;
 
-    use super::{Layer, Layer8, MAX_TERM, MOST_UNITS, QA, STEP, UNROLL, prefetch_next};
+    use super::{
+        Block, FirstWeights, Layer, Layer8, MAX_TERM, MOST_UNITS, Numbers, QA, STEP, UNROLL,
+        prefetch_next, take_eight,
+    };
 
     const WIDTH: usize = 8;
     const _: () = assert!(STEP.is_multiple_of(UNROLL * WIDTH));
@@ -1742,31 +1795,24 @@ mod neon {
     }
 
     /// See [`super::first_layer`].
-    pub fn sparse<const H: usize>(
-        input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
-        sums: &mut [i32; 16],
-    ) {
-        assert!(weights.len() == 16 * H);
+    pub fn sparse<const H: usize>(input: &[u8; H], weights: &FirstWeights, sums: &mut [i32; 16]) {
         if super::has_dot_product() {
             // SAFETY: the CPU has the dot product.
-            unsafe { sparse_with_dot(input, weights, bias, sums) }
+            unsafe { sparse_with_dot(input, weights, sums) }
         } else {
             // SAFETY: without `DOT` nothing is asked of the CPU.
-            unsafe { sparse_by::<false, H>(input, weights, bias, sums) }
+            unsafe { sparse_by::<false, H>(input, weights, sums) }
         }
     }
 
     #[target_feature(enable = "dotprod")]
     fn sparse_with_dot<const H: usize>(
         input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
+        weights: &FirstWeights,
         sums: &mut [i32; 16],
     ) {
         // SAFETY: this function's caller sees to the dot product.
-        unsafe { sparse_by::<true, H>(input, weights, bias, sums) }
+        unsafe { sparse_by::<true, H>(input, weights, sums) }
     }
 
     /// See [`super::first_layer`], with `V` vectors of 4 neurons and `S`
@@ -1805,9 +1851,30 @@ mod neon {
         }
     }
 
-    /// [`super::first_layer`] skipping the groups of four inputs that are
-    /// all zero, as most are: the others are found as bits of a mask,
-    /// four groups a vector, then taken in turn by two sets of sums.
+    /// Adds to the `totals` of 16 neurons the products of four inputs, repeated
+    /// in `x` and at most 127, with the weights of a [`Block`].
+    ///
+    /// # Safety
+    ///
+    /// The CPU must have the dot product if `DOT`.
+    #[inline(always)]
+    unsafe fn add_block<const DOT: bool>(
+        totals: &mut [int32x4_t; 4],
+        block: &Block,
+        x: uint8x16_t,
+    ) {
+        for (total, weights) in totals.iter_mut().zip(block.0.as_chunks::<16>().0) {
+            // SAFETY: the load is of 16 weights, and the rest is the caller's
+            // part.
+            unsafe {
+                let w = vld1q_s8(weights.as_ptr());
+                *total = add_products::<DOT>(*total, w, vreinterpretq_s8_u8(x));
+            }
+        }
+    }
+
+    /// See [`super::first_layer`]. The multiplications take signed bytes, so
+    /// what an input has above 127, as few have, is multiplied by itself.
     ///
     /// # Safety
     ///
@@ -1815,55 +1882,61 @@ mod neon {
     #[inline(always)]
     unsafe fn sparse_by<const DOT: bool, const H: usize>(
         input: &[u8; H],
-        weights: &[i8],
-        bias: &[i32; 16],
+        weights: &FirstWeights,
         sums: &mut [i32; 16],
     ) {
-        assert!(weights.len() == 16 * H);
-        const { assert!(H.is_multiple_of(256) && H <= MOST_UNITS) };
-        let mut masks = [0u64; MOST_UNITS / 256];
-        let masks = &mut masks[..H / 256];
+        assert!(weights.groups.len() == H / 4 && H <= MOST_UNITS);
+        debug_assert!(weights.rests.is_empty());
         let groups = input.as_chunks::<4>().0;
-        // SAFETY: as in `update`; the caller sees to the dot product. In the mask,
-        // each load of 16 input bytes is one of `input`'s chunks, and the
-        // bit weights an array of four. A group's bit is
-        // set only for one of the H / 4 groups, whose 4 vectors of weights,
-        // at 64·g + 16·j, lie inside `weights`.
+        let (mut used, mut count): (Numbers, usize) = ([0; _], 0);
+        let (mut large, mut many): (Numbers, usize) = ([0; _], 0);
+        // SAFETY: as in `update`; the caller sees to the dot product. The two
+        // loads of 16 input bytes lie in one of `input`'s chunks, whose eight
+        // groups follow those of the chunks before; so every number listed is
+        // below H / 4, the number of groups and of their blocks. `large`
+        // never holds more numbers than there are groups.
         unsafe {
-            let zero = vdupq_n_s32(0);
-            let bit = vld1q_u32([1, 2, 4, 8].as_ptr());
-            let mut any = vdupq_n_u32(0);
-            // Each word of the mask is built in a register.
-            for (mask, quarter) in masks.iter_mut().zip(input.as_chunks::<256>().0) {
-                for (i, chunk) in quarter.as_chunks::<16>().0.iter().enumerate() {
-                    let bits = vreinterpretq_u32_u8(vld1q_u8(chunk.as_ptr()));
-                    any = vorrq_u32(any, bits);
-                    let nonzero = vaddvq_u32(vandq_u32(vtstq_u32(bits, bits), bit));
-                    *mask |= u64::from(nonzero) << (4 * i);
+            let bit = vld1q_u16([1, 2, 4, 8, 16, 32, 64, 128].as_ptr());
+            for (i, chunk) in input.as_chunks::<32>().0.iter().enumerate() {
+                let any = |at: usize| {
+                    let bits = vreinterpretq_u32_u8(vld1q_u8(chunk.as_ptr().add(at)));
+                    vreinterpretq_u16_u32(vtstq_u32(bits, bits))
+                };
+                let any = vuzp1q_u16(any(0), any(16));
+                let marks = vaddvq_u16(vandq_u16(any, bit)) as u8;
+                count = take_eight(i, marks, &mut used, count);
+            }
+            let most = vdupq_n_u8(127);
+            // Two chains of sums take the groups in turn, so that a
+            // multiply-add need not wait for the one before.
+            let mut sets = [[vdupq_n_s32(0); 4]; 2];
+            let mut take = |number: u8| {
+                let g = usize::from(number);
+                let group = u32::from_le_bytes(*groups.get_unchecked(g));
+                *large.get_unchecked_mut(many) = number;
+                many += usize::from(group & 0x8080_8080 != 0);
+                let x = vminq_u8(vreinterpretq_u8_u32(vdupq_n_u32(group)), most);
+                (weights.groups.get_unchecked(g), x)
+            };
+            let (pairs, last) = used.get_unchecked(..count).as_chunks::<2>();
+            for pair in pairs {
+                for (totals, &number) in sets.iter_mut().zip(pair) {
+                    let (block, x) = take(number);
+                    add_block::<DOT>(totals, block, x);
                 }
             }
-            if vmaxvq_u8(vreinterpretq_u8_u32(any)) > 127 {
-                return super::in_two_parts(input, weights, bias, sums);
+            for &number in last {
+                let (block, x) = take(number);
+                add_block::<DOT>(&mut sets[0], block, x);
             }
-            let mut sets = [[zero; 4]; 2];
-            for (word, &mask) in masks.iter().enumerate() {
-                let mut mask = mask;
-                'groups: loop {
-                    for set in &mut sets {
-                        if mask == 0 {
-                            break 'groups;
-                        }
-                        let g = 64 * word + mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        let x = vreinterpretq_s8_u32(vdupq_n_u32(u32::from_le_bytes(groups[g])));
-                        for (j, sum) in set.iter_mut().enumerate() {
-                            let w = vld1q_s8(weights.as_ptr().add(64 * g + 16 * j));
-                            *sum = add_products::<DOT>(*sum, w, x);
-                        }
-                    }
-                }
+            for &number in large.get_unchecked(..many) {
+                let g = usize::from(number);
+                let group = u32::from_le_bytes(*groups.get_unchecked(g));
+                let x = vqsubq_u8(vreinterpretq_u8_u32(vdupq_n_u32(group)), most);
+                add_block::<DOT>(&mut sets[0], weights.groups.get_unchecked(g), x);
             }
-            finish(&sets, bias, sums);
+            let bias = *sums;
+            finish(&sets, &bias, sums);
         }
     }
 
@@ -1904,6 +1977,11 @@ mod tests {
         /// without Arm's dot product. A build for newer CPUs only stays with
         /// its version.
         pub(super) static OLDER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// `count` rounds of a test, or a fiftieth of them under Miri.
+    fn rounds(count: usize) -> usize {
+        if cfg!(miri) { count / 50 } else { count }
     }
 
     /// Runs `check` with each version that the build may choose on this CPU.
@@ -1949,7 +2027,7 @@ mod tests {
 
     fn check_updates_match_the_portable_version<const H: usize>() {
         let mut rng = SplitMix64::new(1);
-        for _ in 0..200 {
+        for _ in 0..rounds(200) {
             let from = layer(&mut rng, any);
             let columns: Vec<Layer<H>> = (0..4).map(|_| layer(&mut rng, any)).collect();
             for subtracted in 0..=2 {
@@ -1987,7 +2065,7 @@ mod tests {
                 stored
             })
             .collect();
-        for round in 0..600 {
+        for round in 0..rounds(600) {
             let from: [i16; H] = std::array::from_fn(|_| any(&mut rng));
             // Lists of every length up to 20, now and then the same column
             // twice or on both sides, as a move can list it.
@@ -2027,7 +2105,7 @@ mod tests {
 
     fn check_sums_match_the_portable_version<const H: usize>() {
         let mut rng = SplitMix64::new(2);
-        for round in 0..2_000 {
+        for round in 0..rounds(2_000) {
             let values = if round % 2 == 0 { any } else { near_activation };
             let layer_: Layer<H> = layer(&mut rng, values);
             let weights: Layer<H> = layer(&mut rng, output_weight);
@@ -2048,7 +2126,7 @@ mod tests {
         // Any 16-bit values and shifts, so that many additions saturate, and
         // values and shifts around the activation's range.
         let mut rng = SplitMix64::new(6);
-        for round in 0..1_000 {
+        for round in 0..rounds(1_000) {
             let pick = if round % 2 == 0 { any } else { near_activation };
             let values: Layer<H> = layer(&mut rng, pick);
             let shifts: Layer<H> = layer(&mut rng, pick);
@@ -2079,7 +2157,7 @@ mod tests {
 
     fn check_sums_over_parts_add_up_to_the_whole<const H: usize>() {
         let mut rng = SplitMix64::new(4);
-        for round in 0..500 {
+        for round in 0..rounds(500) {
             let values = if round % 2 == 0 { any } else { near_activation };
             let layer_: Layer<H> = layer(&mut rng, values);
             let weights: Layer<H> = layer(&mut rng, output_weight);
@@ -2106,7 +2184,7 @@ mod tests {
 
     fn check_pairwise_products_match_the_portable_version<const H: usize>() {
         let mut rng = SplitMix64::new(3);
-        for round in 0..2_000 {
+        for round in 0..rounds(2_000) {
             let values = if round % 2 == 0 { any } else { near_activation };
             let layer_: Layer<H> = layer(&mut rng, values);
             let shifts: [i16; H] = std::array::from_fn(|_| values(&mut rng));
@@ -2170,7 +2248,8 @@ mod tests {
         let weights = &weights[..32 * READ];
         let mut expected = [0; 32];
         portable::dense(input, weights, bias, &mut expected);
-        assert_eq!(second_layer(input, weights, bias), expected, "{READ}");
+        let sums = second_layer(input, &in_blocks(weights), bias);
+        assert_eq!(sums, expected, "{READ}");
     }
 
     #[test]
@@ -2183,14 +2262,14 @@ mod tests {
         let mut rng = SplitMix64::new(4);
         let weight = |rng: &mut SplitMix64| rng.below(256) as u8 as i8;
         let bias = |rng: &mut SplitMix64| rng.below(8_001) as i32 - 3_000;
-        for round in 0..600 {
+        for round in 0..rounds(600) {
             // The first layer's inputs go up to 254, those of the second to 127.
             let most = if round % 2 == 0 { 254 } else { 127 };
             let input: [u8; H] = core::array::from_fn(|_| stack_input(&mut rng, most));
             let weights: Vec<i8> = (0..16 * H).map(|_| weight(&mut rng)).collect();
             let biases: [i32; 16] = core::array::from_fn(|_| bias(&mut rng));
             assert_eq!(
-                first_layer(&input, &weights, &biases),
+                first_layer(&input, &FirstWeights::new(&weights), &biases),
                 first_by_definition(&input, &weights, &biases),
                 "first, round {round}"
             );
@@ -2212,9 +2291,66 @@ mod tests {
         ] {
             let weights = vec![weight; 16 * H];
             let sum = i32::from(input) * i32::from(weight) * H as i32 / 2;
-            let sums = first_layer(&[input; H], &weights, &[5; 16]);
+            let sums = first_layer(&[input; H], &FirstWeights::new(&weights), &[5; 16]);
             assert_eq!(sums, [sum + 5; 16], "inputs {input}, weights {weight}");
         }
+    }
+
+    #[cfg(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_feature = "neon")
+    ))]
+    #[test]
+    fn groups_in_use_are_listed_in_order() {
+        let check = |marks: [u8; MOST_UNITS / 32]| {
+            let (mut numbers, mut count) = ([0; _], 0);
+            for (i, &marks) in marks.iter().enumerate() {
+                // SAFETY: each of the steps before adds at most eight.
+                #[allow(unsafe_code)]
+                unsafe {
+                    count = take_eight(i, marks, &mut numbers, count);
+                }
+            }
+            let marked = |&n: &usize| marks[n / 8] >> (n % 8) & 1 == 1;
+            let expected: Vec<usize> = (0..MOST_UNITS / 4).filter(marked).collect();
+            let listed: Vec<usize> = numbers[..count].iter().map(|&n| n.into()).collect();
+            assert_eq!(listed, expected, "{marks:?}");
+        };
+        // Every byte in every place, among others that are empty or full.
+        let step = if cfg!(miri) { 51 } else { 1 };
+        for byte in (0..=u8::MAX).step_by(step) {
+            for rest in [0, u8::MAX] {
+                for place in 0..MOST_UNITS / 32 {
+                    let mut marks = [rest; _];
+                    marks[place] = byte;
+                    check(marks);
+                }
+            }
+        }
+        let mut rng = SplitMix64::new(7);
+        for _ in 0..rounds(1000) {
+            check(core::array::from_fn(|_| rng.next_u64() as u8));
+        }
+    }
+
+    #[test]
+    fn pairs_of_weights_at_the_edge_are_exact() {
+        // The largest inputs on pairs of weights whose products are the last
+        // that fit 16 bits together, or the first that do not.
+        with_each_version(|| {
+            for sum in 127..=132_i16 {
+                for one in [sum - 127, sum / 2] {
+                    for pair in [[one, sum - one], [-one, one - sum]] {
+                        let pair = pair.map(|weight| weight as i8);
+                        let weights = [pair; 8 * HIDDEN].concat();
+                        let sums =
+                            first_layer(&[254; HIDDEN], &FirstWeights::new(&weights), &[7; 16]);
+                        let expected = first_by_definition(&[254; HIDDEN], &weights, &[7; 16]);
+                        assert_eq!(sums, expected, "{pair:?}");
+                    }
+                }
+            }
+        });
     }
 
     #[test]
@@ -2227,8 +2363,8 @@ mod tests {
         // Inputs whose groups of four are zero with every probability from
         // none to all, the skipped groups' weights large.
         let mut rng = SplitMix64::new(6);
-        for round in 0..400 {
-            let zero_in_8 = round % 9;
+        for round in 0..rounds(400) {
+            let zero_in_8 = round as u64 % 9;
             let mut input = [0u8; H];
             let most = if round % 2 == 0 { 254 } else { 127 };
             for group in input.as_chunks_mut::<4>().0 {
@@ -2239,7 +2375,7 @@ mod tests {
             let weights: Vec<i8> = (0..16 * H).map(|_| (rng.below(9) as i8) - 4).collect();
             let bias: [i32; 16] = core::array::from_fn(|_| rng.below(8_001) as i32 - 3_000);
             assert_eq!(
-                first_layer(&input, &weights, &bias),
+                first_layer(&input, &FirstWeights::new(&weights), &bias),
                 first_by_definition(&input, &weights, &bias),
                 "round {round}"
             );
@@ -2266,8 +2402,9 @@ mod tests {
         let layer_: Layer<HIDDEN> = layer(&mut rng, near_activation);
         let input: [u8; HIDDEN] = core::array::from_fn(|_| stack_input(&mut rng, 127));
         let first: Vec<i8> = (0..16 * HIDDEN).map(|_| (rng.below(9) as i8) - 4).collect();
-        let first = first.as_slice();
+        let first = &FirstWeights::new(&first);
         let second: [i8; 32 * 32] = core::array::from_fn(|_| (rng.below(81) as i8) - 40);
+        let second = in_blocks(&second);
         let bias16 = [100i32; 16];
         let bias32 = [100i32; 32];
         let small: [u8; 32] = core::array::from_fn(|_| stack_input(&mut rng, 127));
@@ -2305,7 +2442,7 @@ mod tests {
         });
         time("second layer on 16 values", &mut || {
             let input: &[u8; 16] = std::hint::black_box(&small).first_chunk().unwrap();
-            std::hint::black_box(second_layer(input, &second[..32 * 16], &bias32));
+            std::hint::black_box(second_layer(input, &second[..8], &bias32));
             0
         });
         time("second layer on 32 values", &mut || {
