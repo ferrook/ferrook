@@ -1405,14 +1405,16 @@ impl<'a> Search<'a> {
             return (hit.score * blend + beta * (64 - blend)) / 64;
         }
 
-        // Razoring: an evaluation this far below alpha, by the square of the
-        // depth (as in Stockfish, Reckless, Hobbes and Pawnocchio), is unlikely
-        // to be lifted by a quiet move, so the quiescence search decides alone
-        // (CPW, "Razoring").
+        // Razoring: an evaluation this far below alpha for each ply of depth is
+        // unlikely to be lifted by a quiet move, so the quiescence search decides
+        // alone (CPW, "Razoring"), but only where every move is expected to fail.
+        // This condition and the even margin are as in Stockfish since September
+        // 2026.
         if let Some(eval) = node_eval
             && excluded.is_none()
             && alpha.abs() < MATE_BOUND
-            && eval + tune::razor_quadratic() * depth * depth < alpha
+            && !cut_node
+            && eval + tune::razor_linear() * depth < alpha
         {
             let score = self.quiescence(position, ply, alpha, alpha + 1);
             if self.aborted {
@@ -1480,6 +1482,12 @@ impl<'a> Search<'a> {
                 // A mate found after passing is not a proof of mate.
                 return if score >= MATE_BOUND { beta } else { score };
             }
+            // Had passing failed by much, the node would need its full depth. This
+            // close to beta one of the moves should reach it, and a ply less will
+            // do to find it (as in Anvil, and in Stockfish since November 2026).
+            if score < beta && score > beta - tune::null_near() {
+                depth = (depth - 1).max(1);
+            }
         }
 
         // A side whose evaluation already reaches beta counts as improving from
@@ -1489,6 +1497,24 @@ impl<'a> Search<'a> {
             .first
             .filter(|_| root && self.left_out.is_empty())
             .or_else(|| hit.and_then(|hit| hit.best_move));
+
+        // Internal iterative reduction: without a move from the table, the
+        // moves are searched in a poorer order, and the node is searched one
+        // ply shallower instead of first searching to find a good move
+        // (CPW, "Internal Iterative Reductions"). Not at the root, nor in check,
+        // nor along the last iteration's line, nor where every move is expected
+        // to fail; and before ProbCut, whose search is then shallower, too (all
+        // five as in Stockfish).
+        let all_node = !pv_node && !cut_node;
+        if table_move.is_none()
+            && !root
+            && !all_node
+            && !in_check
+            && !self.led[ply].follows
+            && depth >= tune::iir_depth()
+        {
+            depth -= 1;
+        }
 
         // ProbCut: a capture that wins enough material to lift the evaluation
         // past a raised beta, or that the table names, and that a quiescence
@@ -1580,23 +1606,6 @@ impl<'a> Search<'a> {
             && hit.score.abs() < MATE_BOUND
         {
             return far;
-        }
-
-        // Internal iterative reduction: without a move from the table, the
-        // moves are searched in a poorer order, and the node is searched one
-        // ply shallower instead of first searching to find a good move
-        // (CPW, "Internal Iterative Reductions"). Not at the root, nor in check,
-        // nor along the last iteration's line, nor where every move is expected
-        // to fail (all four as in Stockfish).
-        let all_node = !pv_node && !cut_node;
-        if table_move.is_none()
-            && !root
-            && !all_node
-            && !in_check
-            && !self.led[ply].follows
-            && depth >= tune::iir_depth()
-        {
-            depth -= 1;
         }
 
         // The table's move, unless it is one of another position with the same
@@ -1899,8 +1908,10 @@ impl<'a> Search<'a> {
                 }
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, all_node)
             } else {
-                // Lines may be searched deeper than the iteration only so far.
-                let within = !root && (ply as i32) < 2 * self.root_depth;
+                // Lines may be searched deeper than the iteration only so far. The
+                // root's late moves may go deeper, too (as in Stockfish since
+                // September 2024).
+                let within = (ply as i32) < 2 * self.root_depth;
                 // Late-move reduction: by the depth, the move's number, and all
                 // that is summed here. Rounded only once summed, small parts of it
                 // count together.

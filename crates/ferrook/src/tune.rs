@@ -88,8 +88,8 @@ tunables! {
     /// By how much less a ply the evaluation must beat beta at a node that the
     /// table does not hold.
     rfp_fresh = "RfpFresh": 13 in -60..=60;
-    /// Razoring's margin for the square of the depth.
-    razor_quadratic = "RazorQuadratic": 200 in -100..=900;
+    /// Razoring's margin for each ply of depth.
+    razor_linear = "RazorLinear": 250 in 0..=900;
     /// The share of a malus that the continuation histories take, against that
     /// of a bonus, in 64ths.
     continuation_malus = "ContinuationMalus": 71 in 0..=256;
@@ -600,6 +600,8 @@ tunables! {
     rfp_worsening = "RfpWorsening": 2 in 0..=100;
     /// How much lower the bar for a null move lies for a side that is improving.
     null_improving = "NullImproving": 30 in 0..=200;
+    /// A null move that fails by less than this takes a ply off the node's depth.
+    null_near = "NullNear": 45 in 0..=300;
     /// The least depth at which a null move's cutoff is confirmed by a search.
     null_verify = "NullVerify": 15 in 6..=60;
     /// How many plies less deep ProbCut searches for a side that is improving.
