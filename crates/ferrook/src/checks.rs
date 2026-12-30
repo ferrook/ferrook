@@ -4,9 +4,10 @@
 
 //! Whether a move gives check, told from what is found once for a position:
 //! the squares from which each kind of piece would attack the enemy king, and
-//! the pieces that hide him from a slider of their own side (CPW, "Check" and
-//! "Discovered Check"; Stockfish keeps the same for each position, as the
-//! twelfth clean-room report of M7 found).
+//! the pieces that hide him from a slider of their own side (CPW, "Check",
+//! "Discovered Check" and "Checks and Pinned Pieces (Bitboards)"; Stockfish
+//! keeps the same for each position, as the twelfth clean-room report of M7
+//! found).
 
 use ferrook_core::attacks::{
     between, bishop_attacks, knight_attacks, line, pawn_attacks, rook_attacks,
@@ -37,8 +38,10 @@ impl Checks {
         squares[PieceKind::Bishop.index()] = slanting;
         squares[PieceKind::Rook.index()] = straight;
         squares[PieceKind::Queen.index()] = straight | slanting;
-        // Sliders that see the king once the side's pieces next to him on their
-        // lines are gone.
+        // A shield is to this side what a pinned piece is to the other, and is
+        // found in the same way (the wiki's page on pinned pieces): without this
+        // side's first piece on each line one of its sliders may reach the king,
+        // and that piece was what kept it from him.
         let own = position.by_color(us);
         let sliders = |kind| own & (position.by_kind(kind) | position.by_kind(PieceKind::Queen));
         let mut shields = Bitboard::EMPTY;

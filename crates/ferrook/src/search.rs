@@ -1908,8 +1908,9 @@ impl<'a> Search<'a> {
                 }
                 -self.negamax(&child, new_depth, ply + 1, -beta, -alpha, all_node)
             } else {
-                // Lines may be searched deeper than the iteration only so far. The
-                // root's late moves may go deeper, too (as in Stockfish since
+                // Lines may be searched deeper than the iteration only so far (as in
+                // Stockfish since September 2026, there for the reductions alone).
+                // The root's late moves may go deeper, too (as there since
                 // September 2024).
                 let within = (ply as i32) < 2 * self.root_depth;
                 // Late-move reduction: by the depth, the move's number, and all
