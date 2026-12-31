@@ -89,7 +89,7 @@ tunables! {
     /// table does not hold.
     rfp_fresh = "RfpFresh": 13 in -60..=60;
     /// Razoring's margin for each ply of depth.
-    razor_linear = "RazorLinear": 250 in 0..=900;
+    razor_linear = "RazorLinear": 226 in 0..=900;
     /// The share of a malus that the continuation histories take, against that
     /// of a bonus, in 64ths.
     continuation_malus = "ContinuationMalus": 71 in 0..=256;
@@ -151,6 +151,13 @@ tunables! {
     /// The greatest depth at which futility pruning applies: for a quiet move
     /// the depth that it would be searched to.
     futility_depth = "FutilityDepth": 12 in 2..=16;
+    /// What a quiet move's margin gains by the size of the correction, in 1/64.
+    fut_doubt = "FutDoubt": 32 in 0..=128;
+    /// How much more is allowed to one that attacks a greater piece.
+    fut_attacks = "FutAttacks": 60 in 0..=400;
+    /// How much of a quiet move's margin a capture that loses material stands by, in
+    /// 1/64.
+    losing_fut = "LosingFut": 58 in 0..=128;
     /// Futility pruning's margin at depth 0, in centipawns.
     futility_base = "FutilityBase": 96 in 0..=300;
     /// Futility pruning's margin per ply of depth, in centipawns.
@@ -273,48 +280,48 @@ tunables! {
     /// How far above beta ProbCut's raised beta lies, in centipawns.
     probcut_margin = "ProbcutMargin": 150 in 100..=500;
     /// How many moves the clock is planned to last, if the GUI does not say.
-    time_horizon = "TimeHorizon": 24 in 12..=60;
+    time_horizon = "TimeHorizon": 21 in 12..=60;
     /// How much of a move each one after the next counts for in the plan, in
     /// hundredths, with a number of moves to go.
-    time_to_go = "TimeToGo": 70 in 20..=200;
+    time_to_go = "TimeToGo": 71 in 20..=200;
     /// The hard limit, in hundredths of the soft one.
-    time_hard = "TimeHard": 930 in 150..=1200;
+    time_hard = "TimeHard": 998 in 150..=1200;
     /// How many moves' delays the clock keeps back where no increment pays for
     /// them.
     time_unpaid = "TimeUnpaid": 17 in 0..=60;
     /// How much more time a move gets for a lead on the clock, in per cent
     /// for a lead of all of it.
-    time_lead = "TimeLead": 95 in 0..=150;
+    time_lead = "TimeLead": 102 in 0..=150;
     /// The most that a lead or a deficit on the clock changes, in per cent.
-    time_lead_most = "TimeLeadMost": 33 in 0..=60;
+    time_lead_most = "TimeLeadMost": 30 in 0..=60;
     /// An iteration starts only if it should end within this many hundredths
     /// of the scaled soft limit.
-    time_most = "TimeMost": 550 in 100..=600;
+    time_most = "TimeMost": 577 in 100..=600;
     /// How much of the soft limit a best move that has just changed gets, in
     /// hundredths.
-    time_changed = "TimeChanged": 190 in 80..=300;
+    time_changed = "TimeChanged": 194 in 80..=300;
     /// The same for one kept once.
-    time_kept_once = "TimeKeptOnce": 140 in 60..=250;
+    time_kept_once = "TimeKeptOnce": 133 in 60..=250;
     /// The same for one kept twice.
-    time_kept_twice = "TimeKeptTwice": 110 in 50..=200;
+    time_kept_twice = "TimeKeptTwice": 97 in 50..=200;
     /// The same for one kept three times.
-    time_kept_thrice = "TimeKeptThrice": 120 in 40..=180;
+    time_kept_thrice = "TimeKeptThrice": 126 in 40..=180;
     /// The same for one kept longer.
-    time_settled = "TimeSettled": 75 in 30..=150;
+    time_settled = "TimeSettled": 79 in 30..=150;
     /// The share of a move's time that it gets where the opponent played the
     /// reply that the last search expected.
-    time_predicted = "TimePredicted": 88 in 40..=100;
+    time_predicted = "TimePredicted": 89 in 40..=100;
     /// How much each centipawn that the score fell adds to the time, in
     /// 1/15,000.
-    time_drop = "TimeDrop": 120 in 0..=400;
+    time_drop = "TimeDrop": 117 in 0..=400;
     /// How strongly the best move's share of the nodes changes the time, in
     /// hundredths.
-    time_effort = "TimeEffort": 225 in 0..=400;
+    time_effort = "TimeEffort": 232 in 0..=400;
     /// The share at which it does not, in hundredths.
-    time_usual_effort = "TimeUsualEffort": 71 in 30..=100;
+    time_usual_effort = "TimeUsualEffort": 74 in 30..=100;
     /// How much a score two pawns away from the root's evaluation adds to the
     /// time against one that agrees with it, in hundredths.
-    time_doubt = "TimeDoubt": 25 in 0..=150;
+    time_doubt = "TimeDoubt": 17 in 0..=150;
     /// How much of the quiet moves' scores by their squares is lost before each
     /// search, in 1/64; the other histories lose nothing.
     main_keep_less = "MainKeepLess": 21 in 0..=60;
@@ -386,15 +393,9 @@ tunables! {
     /// The weight of the correction by the last move after the one four plies
     /// back, in 1/64.
     correction_fourth = "CorrectionFourth": 16 in 0..=128;
-    /// How far above its old lower end the root's window ends after a score below
-    /// it, in 1/64 of its old width.
-    root_share = "RootShare": 4 in 4..=48;
     /// How much more, in centipawns, a capture with the best history may lose,
     /// and one with the worst less.
     see_cap_hist = "SeeCapHist": 200 in 0..=250;
-    /// From which depth on the table's result ends a node also where the other
-    /// one was expected.
-    cut_anyway = "CutAnyway": 5 in 0..=127;
     /// How much less a move is reduced for each move before it, in 1/1024 ply,
     /// beside the product of logarithms.
     lmr_linear = "LmrLinear": 22 in -128..=256;
@@ -601,7 +602,7 @@ tunables! {
     /// How much lower the bar for a null move lies for a side that is improving.
     null_improving = "NullImproving": 30 in 0..=200;
     /// A null move that fails by less than this takes a ply off the node's depth.
-    null_near = "NullNear": 45 in 0..=300;
+    null_near = "NullNear": 70 in 0..=300;
     /// The least depth at which a null move's cutoff is confirmed by a search.
     null_verify = "NullVerify": 15 in 6..=60;
     /// How many plies less deep ProbCut searches for a side that is improving.
@@ -639,6 +640,9 @@ tunables! {
     /// alpha are searched less deep.
     raise_from = "RaiseFrom": 4 in 1..=12;
     raise_to = "RaiseTo": 10 in 3..=40;
+    /// How much more than others a capture with the best history may lose in
+    /// quiescence, and one with the worst less.
+    qs_trust = "QsTrust": 120 in 0..=400;
     /// How many moves quiescence looks at out of check, beside those of special
     /// kinds.
     qs_moves = "QsMoves": 2 in 1..=12;
@@ -667,7 +671,7 @@ tunables! {
     record_taken = "RecordTaken": 530 in 0..=2_048;
     record_capture = "RecordCapture": 18 in 0..=128;
     /// From how many men on the root's board the network for many men is used.
-    many_from = "ManyFrom": 18 in 2..=33;
+    many_from = "ManyFrom": 12 in 2..=33;
     /// How many milliseconds a move must have for it, all threads together: it
     /// judges a position better, but lets the search see fewer of them.
     many_time = "ManyTime": 0 in 0..=10_000;

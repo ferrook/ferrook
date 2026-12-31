@@ -92,6 +92,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI16, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use ferrook_core::attacks::{bishop_attacks, knight_attacks, pawn_attacks, rook_attacks};
 use ferrook_core::syzygy::{Tablebases, Wdl};
 use ferrook_core::{Attacked, Bitboard, Color, List, Move, MoveList, PieceKind, Position};
 use ferrook_core::{cycles, threats};
@@ -961,14 +962,14 @@ impl<'a> Search<'a> {
     /// iterations before it, the wider the further that lies from zero: large
     /// scores change more from one iteration to the next. A score at or below
     /// the window's lower end moves that end down past it, and the upper end
-    /// down towards it; a score at or above the upper end moves that end up
-    /// past it, and the next search is a ply shallower, by a few plies in a row
-    /// at most: the move that did better than expected is then likely to be
-    /// played, and the next iteration searches it in full (the M4 clean-room
-    /// report found this in Stockfish, Reckless, Viridithas, Ethereal and
-    /// Weiss). Each failure widens the next step, until the score lies inside.
-    /// The helper threads open wider windows, by their numbers, up to almost
-    /// twice the main thread's (the third clean-room report of M7 found this in
+    /// down to it; a score at or above the upper end moves that end up past it,
+    /// and the next search is a ply shallower, by a few plies in a row at most:
+    /// the move that did better than expected is then likely to be played, and
+    /// the next iteration searches it in full (the M4 clean-room report found
+    /// this in Stockfish, Reckless, Viridithas, Ethereal and Weiss). Each
+    /// failure widens the next step, until the score lies inside. The helper
+    /// threads open wider windows, by their numbers, up to almost twice the
+    /// main thread's (the third clean-room report of M7 found this in
     /// Stockfish).
     fn aspiration(&mut self, root: &Position, depth: i32, guess: Score) -> Score {
         if depth < ASPIRATION_MIN_DEPTH || guess.abs() >= MATE_BOUND {
@@ -987,11 +988,11 @@ impl<'a> Search<'a> {
                 return score;
             }
             if score <= alpha {
-                // The upper end comes down near to the old lower one (as in
-                // Reckless from November 2025 to May 2026, and in Stockfish for
-                // two weeks of August 2025).
-                beta = alpha + ((beta - alpha) * tune::root_share() / 64).max(1);
+                // The score is no less than the true one, so there is little to
+                // look for above it: the new window ends there, a step above its
+                // lower end (Reckless since May 2026).
                 alpha = (score - delta).max(-INFINITY);
+                beta = (alpha + delta).max(alpha + 1);
                 shallower = 0;
             } else if score >= beta {
                 // The lower end follows to a step below the old upper one (as
@@ -1146,12 +1147,11 @@ impl<'a> Search<'a> {
             && position.halfmove_clock() < TABLE_CUTOFF_MAX_CLOCK
         {
             let high = hit.score >= beta;
-            // Near the horizon it does not where the node was expected to end
-            // the other way: the reductions that led here went by that
-            // expectation, so a search is worth more than the entry (as in
-            // Stockfish and Reckless; Obsidian has it at every depth, and so have
-            // Berserk, Hobbes and Stormphrax for fail-highs alone).
-            let unexpected = high != cut_node && depth < tune::cut_anyway();
+            // One above beta does not where the node was expected to stay below
+            // it: the reductions that led here went by that expectation, so a
+            // search is worth more than the entry (as in Ethereal, Berserk, Hobbes
+            // and Stormphrax; near the horizon in Stockfish and Reckless, too).
+            let unexpected = high && !cut_node;
             // A score above beta needs an entry a ply deeper than the node (as
             // in Stockfish since version 17; the third clean-room report of M7
             // found this in Caissa, Obsidian, PlentyChess and Viridithas).
@@ -1822,13 +1822,35 @@ impl<'a> Search<'a> {
             if skips
                 && !spared
                 && let Some(hope) = self.hope(planned, eval_here, alpha, ply, known_taking)
-                && let most = hope + worth(taken(position, mv) + promoted(mv))
+                // More where the evaluation needed a large correction.
+                && let doubt = tune::fut_doubt() * correction.abs() * i32::from(quiet) / 64
+                && let most = hope + doubt + worth(taken(position, mv) + promoted(mv))
                 && most <= alpha
                 && !checking()
+                // And a little more for a quiet move that attacks something greater
+                // (Reckless orders such moves earlier).
+                && !(quiet
+                    && most + tune::fut_attacks() > alpha
+                    && attacks_more(position, mv))
             {
                 if quiet && best_score.abs() < tablebase::WIN {
                     best_score = best_score.max(most);
                 }
+                continue;
+            }
+            // A capture that the order puts among the losing ones stands by a quiet
+            // move's margin, whatever it takes: little of that will stay won (the
+            // third clean-room report of M7 found this in Quanticade, Sirius,
+            // Reckless and Hobbes).
+            if skips
+                && !spared
+                && mv.is_capture()
+                && order < 0
+                && depth <= tune::futility_depth()
+                && let Some(eval) = eval_here
+                && eval + futility_margin(depth) * tune::losing_fut() / 64 <= alpha
+                && !checking()
+            {
                 continue;
             }
             // What is left to do before the move is made takes about as long as
@@ -2114,12 +2136,17 @@ impl<'a> Search<'a> {
         };
         // The result corrects the static evaluation of positions that share
         // the pawns, pieces or last moves when it says something about it:
-        // out of check, with neither a capture nor a promotion as the best
-        // move, without a mate score, and only in the direction its bound
-        // allows.
+        // out of check, where the best move, if there is one, is quiet or a
+        // capture that loses material, without a mate score, and only in the
+        // direction its bound allows.
         if let (Some(eval), Some(places)) = (eval_here, places)
             && !restricted
-            && best_move.is_none_or(is_quiet)
+            && best_move.is_none_or(|mv| {
+                // A capture that loses material and is still the best move says that
+                // the evaluation was wrong, not that something hung (Viridithas,
+                // Caissa, Hobbes and Pawnocchio).
+                is_quiet(mv) || mv.is_capture() && !see::reaches(position, mv, 0)
+            })
             && best_score.abs() < MATE_BOUND
             && match bound {
                 Bound::Exact => true,
@@ -2306,7 +2333,11 @@ impl<'a> Search<'a> {
                 if hope.is_some() && seen > tune::qs_moves() {
                     continue;
                 }
-                let (bar, without) = quiet_enough(position, mv, hope, alpha);
+                // It may lose the more the better its history is (Reckless).
+                let known = &self.histories.capture[capture_index(position, mv)];
+                let known = Score::from(known.load(Ordering::Relaxed));
+                let trust = known * tune::qs_trust() / HISTORY_MAX;
+                let (bar, without) = quiet_enough(position, mv, hope, alpha, trust);
                 if !see::reaches(position, mv, bar) {
                     best_score = best_score.max(without);
                     continue;
@@ -3419,16 +3450,17 @@ fn worth(won: Score) -> Score {
 
 /// What the capture `mv` has to win by exchanges to be searched in quiescence,
 /// and what the node's score may count on without it. Where the evaluation
-/// tells nothing of the move, it may lose a little, and leaves nothing. Else
-/// `hope`, what the evaluation may come to without it, and all that it wins must
-/// lie above `alpha`.
+/// tells nothing of the move, that is nothing, and the move may lose a little,
+/// the more the higher `trust` in it is. Else `hope`, what the evaluation may
+/// come to without it, and all that it wins must lie above `alpha`.
 fn quiet_enough(
     position: &Position,
     mv: Move,
     hope: Option<Score>,
     alpha: Score,
+    trust: Score,
 ) -> (Score, Score) {
-    let small_loss = -tune::qs_bar_base();
+    let small_loss = -tune::qs_bar_base() - trust;
     let Some(hope) = hope else {
         return (small_loss, -INFINITY);
     };
@@ -3698,6 +3730,28 @@ fn escape(position: &Position, threats: &Threats, mv: Move) -> Score {
         .map_or((Bitboard::EMPTY, 0), |piece| threats[piece.kind().index()]);
     let threatened = |square| Score::from(by_lesser.contains(square));
     worth * (threatened(mv.from()) - threatened(mv.to()))
+}
+
+/// Whether the quiet move `mv` of `position` attacks, from where it goes, a piece
+/// of the opponent that is worth more than the one that moves. The square that it
+/// leaves still counts as taken: what lies behind that it attacked before, too.
+fn attacks_more(position: &Position, mv: Move) -> bool {
+    let Some(piece) = position.piece_at(mv.from()) else {
+        return false;
+    };
+    let (us, to) = (piece.color(), mv.to());
+    let of = |kind| position.pieces(!us, kind);
+    let (rooks, queens) = (of(PieceKind::Rook), of(PieceKind::Queen));
+    let minors = of(PieceKind::Knight) | of(PieceKind::Bishop);
+    let occupied = position.occupied();
+    let attacked = match piece.kind() {
+        PieceKind::Pawn => pawn_attacks(us, to) & (minors | rooks | queens),
+        PieceKind::Knight => knight_attacks(to) & (rooks | queens),
+        PieceKind::Bishop => bishop_attacks(to, occupied) & (rooks | queens),
+        PieceKind::Rook => rook_attacks(to, occupied) & queens,
+        PieceKind::Queen | PieceKind::King => return false,
+    };
+    !attacked.is_empty()
 }
 
 /// The ordering score of the table's move, above every other.
