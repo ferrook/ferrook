@@ -9,10 +9,11 @@
 //! the UCI option `SyzygyPath`; CI has no tables, so there they pass
 //! without checking anything. The comparison with python-chess also needs
 //! `FERROOK_SYZYGY_EXPECTED`: a file of lines `fen;wdl;dtz;tag` that
-//! python-chess's `probe_wdl` and `probe_dtz` produced (the script that
-//! writes it is kept with the tables, outside the repository). Lines
-//! tagged `root` are followed by `child` lines for the position after each
-//! legal move, from which the expected root ranks follow.
+//! python-chess's `probe_wdl` and `probe_dtz` produced (the scripts that
+//! write it are kept with the tables, outside the repository). The DTZ field
+//! is `-` where a table that its value needs was missing: then only the WDL
+//! value counts. Lines tagged `root` are followed by `child` lines for the
+//! position after each legal move, from which the expected root ranks follow.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::{env, fs, thread};
@@ -322,7 +323,7 @@ fn probes_agree_across_threads() {
 struct Expected {
     fen: String,
     wdl: i32,
-    dtz: i32,
+    dtz: Option<i32>,
     tag: String,
 }
 
@@ -342,7 +343,7 @@ fn expected() -> Option<Vec<Expected>> {
             Expected {
                 fen: fields[0].to_string(),
                 wdl: fields[1].parse().expect(line),
-                dtz: fields[2].parse().expect(line),
+                dtz: (fields[2] != "-").then(|| fields[2].parse().expect(line)),
                 tag: fields[3].to_string(),
             }
         })
@@ -375,12 +376,13 @@ fn compare(tables: &Tablebases, expected: &[Expected], step: usize) -> Vec<Strin
         if wdl != Some(line.wdl) {
             count[1] += 1;
         }
-        if dtz != Some(line.dtz) {
+        let dtz_differs = line.dtz.is_some() && dtz != line.dtz;
+        if dtz_differs {
             count[2] += 1;
         }
-        if wdl != Some(line.wdl) || dtz != Some(line.dtz) {
+        if wdl != Some(line.wdl) || dtz_differs {
             mismatches.push(format!(
-                "{} ({}): WDL {:?}, DTZ {:?}; python-chess {}, {}",
+                "{} ({}): WDL {:?}, DTZ {:?}; python-chess {}, {:?}",
                 line.fen, line.tag, wdl, dtz, line.wdl, line.dtz
             ));
         }
@@ -471,7 +473,7 @@ fn root_ranks_agree_with_python_chess() {
     let Some(expected) = expected() else { return };
     let values: HashMap<String, (i32, i32)> = expected
         .iter()
-        .map(|line| (without_counters(&line.fen), (line.wdl, line.dtz)))
+        .filter_map(|line| Some((without_counters(&line.fen), (line.wdl, line.dtz?))))
         .collect();
     let roots: Vec<&Expected> = expected.iter().filter(|line| line.tag == "root").collect();
     // Debug builds check one root in eight.
