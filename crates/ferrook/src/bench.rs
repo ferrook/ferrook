@@ -85,6 +85,8 @@ fn measure() -> (u64, u128) {
         depth: Some(DEPTH),
         ..Limits::default()
     };
+    // The networks are made ready first: a part of no search.
+    let _ = (crate::nnue::current(), crate::nnue::for_many());
     let start = Instant::now();
     let mut nodes = 0;
     for fen in POSITIONS {

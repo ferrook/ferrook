@@ -154,13 +154,15 @@ impl BuiltIn {
 }
 
 /// How many 16-byte lanes the registers have in which the engine adds up threat
-/// columns: `simd::lanes`, as far as the build decides it.
+/// columns: `simd::lanes`. A build for x86-64 CPUs of any age takes AVX2's two,
+/// as nearly every CPU that it meets today has AVX2; on one without it the
+/// engine changes the order when it starts.
 fn lanes() -> usize {
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let has = |name: &str| features.split(',').any(|feature| feature == name);
     if has("avx512bw") {
         4
-    } else if has("avx2") {
+    } else if env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "x86_64") {
         2
     } else {
         1
