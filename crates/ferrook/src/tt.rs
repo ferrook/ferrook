@@ -23,10 +23,10 @@
 //! in Stockfish). A position new to the bucket takes the place of the entry
 //! worth least, by its depth and by how many searches ago it was written. There
 //! are many times more results of the quiescence search than others, so they
-//! mostly replace each other. Mate scores are stored relative to the node rather
-//! than the root, so that they stay right when the same position is reached at
-//! another distance from the root. An entry also keeps the position's static
-//! evaluation, so that a position met again needs no second one.
+//! mostly replace each other. A mate is kept as so many plies from this
+//! position, not from the root: a shorter or longer way here changes nothing
+//! about it. An entry also keeps the position's static evaluation, so that a
+//! position met again needs no second one.
 //!
 //! Several search threads share the table without locks (CPW, "Shared Hash
 //! Table"). An entry's data (move, score, depth, flags and evaluation) is one

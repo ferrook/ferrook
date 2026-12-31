@@ -11,8 +11,8 @@ use ferrook_core::{Color, PieceKind, Position, Square};
 /// A score in centipawns, from the side to move's point of view.
 pub type Score = i32;
 
-/// Whether neither side can possibly mate: no pawns, rooks or queens, and
-/// at most one knight or bishop on the board.
+/// True for bare kings, and for kings with a single knight or bishop between
+/// them: from such a position no line of legal moves ends in mate.
 pub fn is_insufficient_material(position: &Position) -> bool {
     let heavy = position.by_kind(PieceKind::Pawn)
         | position.by_kind(PieceKind::Rook)

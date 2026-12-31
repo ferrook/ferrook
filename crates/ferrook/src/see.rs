@@ -2,10 +2,10 @@
 // Copyright (C) 2026 The Ferrook developers
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-//! Static exchange evaluation: what a move wins or loses on its destination
-//! square once both sides have recaptured there for as long as it pays them
-//! (CPW, "Static Exchange Evaluation"; the list of gains follows CPW, "SEE -
-//! The Swap Algorithm").
+//! The balance of an exchange: the material that has changed hands on the
+//! square a move goes to when no recapture is left there that would pay (CPW,
+//! "Static Exchange Evaluation"; the list of gains follows CPW, "SEE - The Swap
+//! Algorithm").
 //!
 //! Each side recaptures with its least valuable piece, and a piece behind a
 //! recapturing one joins in once the line opens. Either side may stop
