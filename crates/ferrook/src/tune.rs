@@ -99,45 +99,47 @@ tunables! {
     /// The largest change that counts, in centipawns.
     teach_most = "TeachMost": 160 in 8..=400;
     /// How much shallower the search after a null move is, in 1/1024 ply.
-    null_move_base = "NullMoveBase": 5900 in 1024..=8192;
+    null_move_base = "NullMoveBase": 5570 in 1024..=8192;
     /// The same per ply of depth.
     null_move_per_depth = "NullMovePerDepth": 330 in 64..=768;
     /// How many centipawns of the evaluation above beta make it a ply more.
-    null_move_lead = "NullMoveLead": 140 in 40..=800;
+    null_move_lead = "NullMoveLead": 180 in 40..=800;
     /// The least depth at which a node without a move from the table is searched
     /// one ply shallower.
     iir_depth = "IirDepth": 5 in 2..=12;
+    /// Up to how many plies of reduction of the last move.
+    iir_fresh = "IirFresh": 3 in 0..=8;
     /// The least depth at which late moves are reduced.
     lmr_depth = "LmrDepth": 2 in 2..=8;
     /// The index, counting from 0, of the first move that may be reduced.
     lmr_index = "LmrIndex": 1 in 1..=8;
     /// The constant term of the late-move reduction, in 1/1024 ply.
-    lmr_base = "LmrBase": 1300 in -512..=4096;
+    lmr_base = "LmrBase": 1266 in -512..=4096;
     /// The late-move reduction is ln(depth) * ln(move number) divided by
     /// this, in hundredths.
-    lmr_divisor = "LmrDivisor": 210 in 100..=600;
+    lmr_divisor = "LmrDivisor": 200 in 100..=600;
     /// How much less a late move is reduced on the principal variation, in
     /// 1/1024 ply.
-    lmr_pv = "LmrPv": 4300 in -1024..=9000;
+    lmr_pv = "LmrPv": 4325 in -1024..=9000;
     /// The same there again, in proportion to the part of the root's window
     /// that is left.
-    lmr_window = "LmrWindow": 640 in 0..=3072;
+    lmr_window = "LmrWindow": 504 in 0..=3072;
     /// The history score that changes a late capture's reduction by one ply.
-    lmr_capture_divisor = "LmrCaptureDivisor": 15000 in 1024..=32768;
+    lmr_capture_divisor = "LmrCaptureDivisor": 15449 in 1024..=32768;
     /// How much more a late move is reduced at an expected cut node, in
     /// 1/1024 ply.
-    lmr_cut_node = "LmrCutNode": 3400 in 0..=9000;
+    lmr_cut_node = "LmrCutNode": 3900 in 0..=9000;
     /// The same where the table's move is a capture.
-    lmr_table_capture = "LmrTableCapture": 500 in -2048..=3072;
+    lmr_table_capture = "LmrTableCapture": 898 in -2048..=3072;
     /// The same at an expected cut node without a move from the table.
-    lmr_no_move = "LmrNoMove": 810 in -2048..=3072;
+    lmr_no_move = "LmrNoMove": 907 in -2048..=3072;
     /// The same where the nodes one ply on keep failing high.
-    lmr_cutoffs = "LmrCutoffs": 610 in -2048..=3072;
+    lmr_cutoffs = "LmrCutoffs": 1260 in -2048..=3072;
     /// How many cutoffs one ply on count as many.
-    many_cutoffs = "ManyCutoffs": 3 in 0..=10;
+    many_cutoffs = "ManyCutoffs": 2 in 0..=10;
     /// A late move that beats the best score by less than this is searched
     /// again one ply shallower, in centipawns.
-    lmr_shallower_margin = "LmrShallowerMargin": 8 in 0..=40;
+    lmr_shallower_margin = "LmrShallowerMargin": 6 in 0..=40;
     /// The weight of threats by lesser pieces in a quiet move's ordering
     /// score, in 1/64.
     threat_order_weight = "ThreatOrderWeight": 64 in 0..=256;
@@ -267,11 +269,11 @@ tunables! {
     se_table_depth = "SeTableDepth": 3 in 1..=6;
     /// How far below the table's score, per ply of depth, the singular
     /// extension's window lies, in 1/64 centipawn.
-    se_margin = "SeMargin": 72 in 0..=640;
+    se_margin = "SeMargin": 49 in 0..=640;
     /// The depth of the singular extension's search, in 1/64 of the node's.
     /// At the least depth of such a node it must not be none, as the
     /// quiescence search does not leave the table's move out.
-    se_depth = "SeDepth": 25 in 13..=52;
+    se_depth = "SeDepth": 32 in 13..=52;
     /// The least depth at which ProbCut is tried.
     probcut_depth = "ProbcutDepth": 3 in 3..=12;
     /// How many plies shallower than a normal child ProbCut's confirming search
@@ -336,7 +338,7 @@ tunables! {
     rfp_correction = "RfpCorrection": 60 in -128..=192;
     /// The evaluation from which on a null move is tried: at depth 0, in
     /// centipawns above beta.
-    null_line_base = "NullLineBase": 200 in 0..=500;
+    null_line_base = "NullLineBase": 260 in 0..=500;
     /// How many centipawns lower it lies for each ply of depth.
     null_line_ply = "NullLinePly": 12 in -10..=40;
     /// How many centipawns lower ProbCut's raised beta is for an improving
@@ -344,17 +346,17 @@ tunables! {
     prob_improving = "ProbImproving": 43 in -100..=100;
     /// How much less late moves are reduced where the table remembers the
     /// principal variation, in 1/1024 ply.
-    lmr_marked = "LmrMarked": 3300 in -2048..=9000;
+    lmr_marked = "LmrMarked": 3563 in -2048..=9000;
     /// How much of that is taken back if the table's score lies at or below
     /// alpha.
-    lmr_marked_low = "LmrMarkedLow": 1500 in -2048..=3072;
+    lmr_marked_low = "LmrMarkedLow": 1022 in -2048..=3072;
     /// How much less yet if the table's entry is as deep as the node.
-    lmr_marked_deep = "LmrMarkedDeep": 990 in -2048..=3072;
+    lmr_marked_deep = "LmrMarkedDeep": 876 in -2048..=3072;
     /// How much less yet at an expected cut node.
-    lmr_marked_cut = "LmrMarkedCut": 500 in -2048..=3072;
+    lmr_marked_cut = "LmrMarkedCut": 438 in -2048..=3072;
     /// What each 16 centipawns of the evaluation's correction take off the
     /// reductions, in 1/1024 ply.
-    lmr_correction = "LmrCorrection": 82 in -512..=1024;
+    lmr_correction = "LmrCorrection": 115 in -512..=1024;
     /// LmrBase in the reduction that the pruning of single moves goes by.
     prune_base = "PruneBase": 1700 in -512..=4096;
     /// LmrDivisor in it.
@@ -367,7 +369,7 @@ tunables! {
     cap_taken = "CapTaken": 1700 in -2048..=3072;
     /// By how many centipawns a reduced move must beat the best score so far for
     /// a second search a ply deeper than the move would get unreduced.
-    deeper_from = "DeeperFrom": 39 in 0..=300;
+    deeper_from = "DeeperFrom": 38 in 0..=300;
     /// How much more it gets if the score lies `PriorBelowFrom` below the
     /// evaluation.
     prior_below = "PriorBelow": 73 in -64..=256;
@@ -398,10 +400,10 @@ tunables! {
     see_cap_hist = "SeeCapHist": 200 in 0..=250;
     /// How much less a move is reduced for each move before it, in 1/1024 ply,
     /// beside the product of logarithms.
-    lmr_linear = "LmrLinear": 22 in -128..=256;
+    lmr_linear = "LmrLinear": 64 in -128..=256;
     /// How much more a move is reduced after two cutoffs one ply on, in 1/1024
     /// ply.
-    lmr_cutoffs_two = "LmrCutoffsTwo": 320 in -1024..=2048;
+    lmr_cutoffs_two = "LmrCutoffsTwo": 315 in -1024..=2048;
     /// The weight of what followed the side's own move three turns ago, in
     /// 1/64.
     order_sixth = "OrderSixth": 78 in 0..=128;
@@ -419,7 +421,7 @@ tunables! {
     teach_by_pawns = "TeachByPawns": 51 in 0..=64;
     /// How many plies shallower the rest of a node is searched after a move that
     /// raised alpha, at the depths from `RaiseFrom` to `RaiseTo`.
-    raise_less = "RaiseLess": 2 in 0..=3;
+    raise_less = "RaiseLess": 3 in 0..=3;
     /// How much of a stand-pat score's lead over beta is kept, in 1/64.
     qs_pat_share = "QsPatShare": 21 in 0..=64;
     /// The most that a change of the evaluation for the worse teaches.
@@ -433,7 +435,7 @@ tunables! {
     /// What a quiet move gains in the order that gives check at no great cost.
     check_order = "CheckOrder": 5800 in 0..=40000;
     /// How much of a move's record takes a ply off its reduction.
-    lmr_three = "LmrThree": 6900 in 256..=20_000;
+    lmr_three = "LmrThree": 5526 in 256..=20_000;
     /// The share of a bonus that the history by the pawns' structure takes, in
     /// 1/64,
     pawns_bonus = "PawnsBonus": 56 in 0..=256;
@@ -473,7 +475,7 @@ tunables! {
     cont_lift = "ContLift": 29 in 0..=256;
     /// What a move that beats alpha in a reduced search gains in the histories
     /// after earlier moves, in the units of a cutoff's bonus.
-    reduced_gain = "ReducedGain": 5400 in 0..=8_000;
+    reduced_gain = "ReducedGain": 4423 in 0..=8_000;
     /// The most that a cutoff by the table teaches.
     table_lesson_most = "TableLessonMost": 1200 in 200..=4_000;
     /// What each ply of depth adds to the share of the move that led to a
@@ -527,7 +529,7 @@ tunables! {
     /// A quiet move is skipped if its histories after the last two moves and
     /// that share of the one with these pawns lie together below minus this for
     /// each ply of the node's depth.
-    history_own = "HistoryOwn": 3400 in 0..=20_000;
+    history_own = "HistoryOwn": 2645 in 0..=20_000;
     /// The futility margin's extra where the evaluation lies above alpha.
     fut_above = "FutAbove": 71 in 0..=400;
     /// How much of the product of the logarithms a late move is reduced by more
@@ -535,13 +537,13 @@ tunables! {
     not_improving_share = "NotImprovingShare": 440 in 0..=1_024;
     /// More reduction at an expected all node where more than one cutoff was
     /// counted a ply on, in 1/1024 ply.
-    lmr_cutoffs_all = "LmrCutoffsAll": 1800 in -2_048..=4_096;
+    lmr_cutoffs_all = "LmrCutoffsAll": 1418 in -2_048..=4_096;
     /// By what share, divided by the depth plus one, a reduction grows at an
     /// expected all node, in 1/1024.
-    lmr_all_grows = "LmrAllGrows": 620 in 0..=4_096;
+    lmr_all_grows = "LmrAllGrows": 965 in 0..=4_096;
     /// More reduction of a quiet move for each unit that the evaluation lies
     /// below alpha, in 1/65536 ply.
-    lmr_gap = "LmrGap": 230 in 0..=1_024;
+    lmr_gap = "LmrGap": 256 in 0..=1_024;
     /// How many plies beyond the full depth a late move may go when its
     /// reduction is negative.
     lmr_deeper_most = "LmrDeeperMost": 2 in 0..=2;
@@ -549,21 +551,24 @@ tunables! {
     pawns_start = "PawnsStart": -2600 in -8_192..=4_096;
     /// How many plies deeper a node must be for a singular test where it is, or
     /// was, on the principal variation.
-    se_marked_later = "SeMarkedLater": 2 in 0..=4;
+    se_marked_later = "SeMarkedLater": 1 in 0..=4;
+    /// How far below alpha the evaluation must lie for an extension without that test,
+    /// nearer the horizon.
+    se_low = "SeLow": 20 in 0..=300;
     /// By how much the record of how often the table's move turns out best
     /// lowers the bar of a singular move's second ply, at the record's end.
-    se_habit = "SeHabit": 45 in 0..=400;
+    se_habit = "SeHabit": 76 in 0..=400;
     /// What that record gains where the table's move was the best, loses where
     /// another was, and loses at a multi-cut, with so much more for each ply of
     /// the node's depth.
-    habit_gain = "HabitGain": 2200 in 0..=16_384;
-    habit_loss = "HabitLoss": 1600 in 0..=16_384;
-    habit_multi = "HabitMulti": 1100 in 0..=16_384;
+    habit_gain = "HabitGain": 1800 in 0..=16_384;
+    habit_loss = "HabitLoss": 1400 in 0..=16_384;
+    habit_multi = "HabitMulti": 800 in 0..=16_384;
     /// How much lower the bar of the second ply lies beyond the iteration's
     /// depth.
-    se_beyond_two = "SeBeyondTwo": 30 in 0..=200;
+    se_beyond_two = "SeBeyondTwo": 35 in 0..=200;
     /// The same for the third ply.
-    se_beyond_three = "SeBeyondThree": 32 in 0..=200;
+    se_beyond_three = "SeBeyondThree": 38 in 0..=200;
     /// Futility pruning of a capture: what the evaluation may lack for alpha
     /// beside all that it takes, at depth 0 and for each ply.
     cap_fut_base = "CapFutBase": 190 in 0..=800;
@@ -574,7 +579,7 @@ tunables! {
     /// The lessons of the history by squares, in 1/64.
     quiet_lesson = "QuietLesson": 82 in 16..=256;
     /// Added to the bars of a singular move's second and third ply.
-    se_shift = "SeShift": 2 in -200..=200;
+    se_shift = "SeShift": 9 in -200..=200;
     /// From which sum on the first move off the principal variation is
     /// searched a ply less deep, in 1/1024 ply.
     first_less = "FirstLess": 3700 in 0..=20000;
@@ -585,7 +590,7 @@ tunables! {
     first_named = "FirstNamed": 2600 in 0..=8192;
     /// The most that an evaluation below alpha adds to a reduction, in 1/1024
     /// ply.
-    lmr_gap_most = "LmrGapMost": 430 in 0..=4096;
+    lmr_gap_most = "LmrGapMost": 236 in 0..=4096;
     /// The reduction, in plies, from which on the node after a move is searched
     /// a ply deeper if the move did its own side no harm, and from which on a
     /// ply less deep if it did much.
@@ -594,41 +599,44 @@ tunables! {
     /// The least depth at which the entry of the position after the table's move
     /// must agree with the table's cutoff.
     dispute_depth = "DisputeDepth": 10 in 2..=40;
+    /// How far above beta a score from the table must lie for its entry to end a node
+    /// of its own depth.
+    equal_deep = "EqualDeep": 100 in 1..=1_000;
     /// The least depth at which an entry that says nothing here loses a ply.
     weaken_depth = "WeakenDepth": 6 in 2..=40;
     /// How much smaller reverse futility pruning's margin is where the opponent's
     /// last move left it worse off, in centipawns.
     rfp_worsening = "RfpWorsening": 2 in 0..=100;
     /// How much lower the bar for a null move lies for a side that is improving.
-    null_improving = "NullImproving": 30 in 0..=200;
+    null_improving = "NullImproving": 33 in 0..=200;
     /// A null move that fails by less than this takes a ply off the node's depth.
     null_near = "NullNear": 70 in 0..=300;
     /// The least depth at which a null move's cutoff is confirmed by a search.
-    null_verify = "NullVerify": 15 in 6..=60;
+    null_verify = "NullVerify": 16 in 6..=60;
     /// How many plies less deep ProbCut searches for a side that is improving.
     probcut_improving = "ProbcutImproving": 3 in 0..=4;
     /// By how many plies an entry far above beta may be too shallow.
     table_far_depth = "TableFarDepth": 4 in 1..=10;
     /// How much wider the margin of a singular extension is where the table
     /// remembers the principal variation.
-    se_margin_marked = "SeMarginMarked": 89 in -160..=400;
+    se_margin_marked = "SeMarginMarked": 58 in -160..=400;
     /// How much a large correction adds to what the other moves fall short, in
     /// 1/64 of it.
-    se_correction = "SeCorrection": 35 in 0..=192;
+    se_correction = "SeCorrection": 43 in 0..=192;
     /// By how much the other moves must fall short for a second ply and for a
     /// third: of a quiet move and of a capture, on the principal variation and
     /// off it; and how much more for the third where the table remembers it.
-    se_pv_quiet_two = "SePvQuietTwo": 110 in -300..=400;
-    se_pv_quiet_three = "SePvQuietThree": 250 in -300..=600;
-    se_pv_capture_two = "SePvCaptureTwo": 260 in -300..=600;
-    se_pv_capture_three = "SePvCaptureThree": 460 in -300..=900;
-    se_quiet_two = "SeQuietTwo": -180 in -400..=400;
-    se_quiet_three = "SeQuietThree": -61 in -400..=400;
-    se_capture_two = "SeCaptureTwo": -14 in -400..=400;
-    se_capture_three = "SeCaptureThree": 59 in -400..=400;
-    se_marked_three = "SeMarkedThree": 45 in -100..=300;
+    se_pv_quiet_two = "SePvQuietTwo": 40 in -300..=400;
+    se_pv_quiet_three = "SePvQuietThree": 190 in -300..=600;
+    se_pv_capture_two = "SePvCaptureTwo": 170 in -300..=600;
+    se_pv_capture_three = "SePvCaptureThree": 370 in -300..=900;
+    se_quiet_two = "SeQuietTwo": -130 in -400..=400;
+    se_quiet_three = "SeQuietThree": -99 in -400..=400;
+    se_capture_two = "SeCaptureTwo": 0 in -400..=400;
+    se_capture_three = "SeCaptureThree": 56 in -400..=400;
+    se_marked_three = "SeMarkedThree": 66 in -100..=300;
     /// What a multi-cut takes from the record of the table's moves for each ply.
-    habit_multi_ply = "HabitMultiPly": 280 in 0..=2_000;
+    habit_multi_ply = "HabitMultiPly": 200 in 0..=2_000;
     /// The planned depth below which a capture may be futile, and what its
     /// history counts for there, in centipawns.
     cap_fut_depth = "CapFutDepth": 7 in 2..=20;
@@ -639,7 +647,7 @@ tunables! {
     /// The depths from which and up to which the moves after one that raised
     /// alpha are searched less deep.
     raise_from = "RaiseFrom": 4 in 1..=12;
-    raise_to = "RaiseTo": 10 in 3..=40;
+    raise_to = "RaiseTo": 11 in 3..=40;
     /// How much more than others a capture with the best history may lose in
     /// quiescence, and one with the worst less.
     qs_trust = "QsTrust": 120 in 0..=400;
@@ -655,7 +663,7 @@ tunables! {
     shuffle_clock = "ShuffleClock": 12 in 4..=60;
     /// How much an evaluation above alpha can lower a quiet move's reduction, in
     /// 1/1024 ply.
-    lmr_gap_least = "LmrGapLeast": 340 in 0..=4_096;
+    lmr_gap_least = "LmrGapLeast": 180 in 0..=4_096;
     /// How much of what a capture takes it may lose and still stand among the good
     /// ones, in 1/64.
     taken_trust = "TakenTrust": 9 in 0..=64;

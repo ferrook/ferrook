@@ -349,10 +349,11 @@ pub struct Histories {
 }
 
 /// Where the errors of one position's evaluation are kept: by its pawns, each
-/// side's other pieces and both sides' minor pieces, and after its last moves.
+/// side's other pieces and both sides' minor pieces, each with the sign that the
+/// arrangement has there (see [`signed_place`]), and after its last moves.
 #[derive(Clone, Copy)]
 struct ErrorPlaces<'a> {
-    by_men: [&'a AtomicI16; 4],
+    by_men: [(&'a AtomicI16, Score); 4],
     after_moves: [Option<&'a AtomicI16>; 2],
 }
 
@@ -391,19 +392,22 @@ impl Corrections {
             && self.moves.iter().all(|e| e.load(Ordering::Relaxed) == 0)
     }
 
-    /// The entries for `position` itself: its pawn structure's, White's and
-    /// Black's pieces' and the minor pieces'.
-    fn entries(&self, position: &Position) -> [&AtomicI16; 4] {
+    /// The entries for `position` itself, with their signs: its pawn structure's,
+    /// White's and Black's pieces' and the minor pieces'.
+    fn entries(&self, position: &Position) -> [(&AtomicI16, Score); 4] {
         let side = position.side_to_move().index() * CORRECTION_SIZE;
         let pieces = |owner: Color| {
             let table = 2 * owner.index() * CORRECTION_SIZE + side;
-            &self.pieces[table + nonpawn_index(position, owner)]
+            let (place, sign) = nonpawn_index(position, owner);
+            (&self.pieces[table + place], sign)
         };
+        let (pawns, pawns_sign) = pawn_index(position);
+        let (minor, minor_sign) = minor_index(position);
         [
-            &self.pawns[side + pawn_index(position)],
+            (&self.pawns[side + pawns], pawns_sign),
             pieces(Color::White),
             pieces(Color::Black),
-            &self.minor[side + minor_index(position)],
+            (&self.minor[side + minor], minor_sign),
         ]
     }
 }
@@ -1042,6 +1046,8 @@ impl<'a> Search<'a> {
         if self.should_abort() {
             return 0;
         }
+        // By how many plies the move that led here was reduced.
+        let parent_reduced = self.reduced[ply];
         let root = ply == 0;
         if root {
             self.root_width = beta - alpha;
@@ -1154,8 +1160,11 @@ impl<'a> Search<'a> {
             let unexpected = high && !cut_node;
             // A score above beta needs an entry a ply deeper than the node (as
             // in Stockfish since version 17; the third clean-room report of M7
-            // found this in Caissa, Obsidian, PlentyChess and Viridithas).
-            let too_shallow = hit.score > beta && i32::from(hit.depth) == depth;
+            // found this in Caissa, Obsidian, PlentyChess and Viridithas), unless
+            // it lies clearly above beta (Caissa).
+            let too_shallow = i32::from(hit.depth) == depth
+                && hit.score > beta
+                && hit.score < beta + tune::equal_deep();
             // Further from the horizon the entry of the position after the
             // table's move, if there is one, must agree (as in Stockfish).
             let disputed = |search: &Search<'_>| {
@@ -1504,7 +1513,8 @@ impl<'a> Search<'a> {
         // (CPW, "Internal Iterative Reductions"). Not at the root, nor in check,
         // nor along the last iteration's line, nor where every move is expected
         // to fail; and before ProbCut, whose search is then shallower, too (all
-        // five as in Stockfish).
+        // five as in Stockfish). Nor where the last move was much reduced: the node
+        // is shallow enough by that (Stockfish until May 2026).
         let all_node = !pv_node && !cut_node;
         if table_move.is_none()
             && !root
@@ -1512,6 +1522,7 @@ impl<'a> Search<'a> {
             && !in_check
             && !self.led[ply].follows
             && depth >= tune::iir_depth()
+            && parent_reduced <= tune::iir_fresh()
         {
             depth -= 1;
         }
@@ -1692,6 +1703,19 @@ impl<'a> Search<'a> {
         if extension > 0 {
             depth += 1;
             extension -= 1;
+        }
+        // Too near the horizon for that test, three signs together stand in for it: the
+        // table's move held, the evaluation puts the side at least a little below alpha,
+        // and it is not in check (Koivisto's idea, in Renegade, Horsie, Stormphrax, Hobbes
+        // and Quanticade, too; Reckless has another form of it).
+        if !root
+            && excluded.is_none()
+            && table_move_here.is_some()
+            && depth < tune::se_min_depth() + tune::se_marked_later() * i32::from(was_pv)
+            && hit.is_some_and(|hit| hit.bound == Bound::Lower && hit.score.abs() < MATE_BOUND)
+            && eval_here.is_some_and(|eval| eval <= alpha - tune::se_low())
+        {
+            extension = 1;
         }
 
         // The squares the opponent attacks: moving away from one, or onto
@@ -2502,7 +2526,7 @@ impl<'a> Search<'a> {
     /// [`Search::correction`].
     fn correction_at(&self, places: &ErrorPlaces<'_>) -> Score {
         let load = |entry: &AtomicI16| Score::from(entry.load(Ordering::Relaxed));
-        let [pawns, white, black, minor] = places.by_men.map(load);
+        let [pawns, white, black, minor] = places.by_men.map(|(entry, sign)| sign * load(entry));
         let [moves, fourth] = places.after_moves.map(|entry| entry.map_or(0, load));
         let sum = tune::correction_pawns() * pawns
             + tune::correction_pieces() * (white + black)
@@ -2517,7 +2541,7 @@ impl<'a> Search<'a> {
     #[inline]
     fn ask_for_errors(&self, position: &Position, ply: usize) {
         let corrections = &self.histories.corrections;
-        for entry in corrections.entries(position) {
+        for (entry, _) in corrections.entries(position) {
             crate::simd::prefetch(std::ptr::from_ref(entry).cast());
         }
         for index in [2, 4].map(|back| self.move_correction_index(ply, back)) {
@@ -2670,8 +2694,8 @@ impl<'a> Search<'a> {
         // Each table has a step of its own (as in Stockfish, Pawnocchio and
         // Hobbes).
         let (pieces, minor) = (tune::corr_rate_pieces(), tune::corr_rate_minor());
-        for (entry, rate) in places.by_men.into_iter().zip([64, pieces, pieces, minor]) {
-            learn(entry, step * rate / 64, limit);
+        for ((entry, sign), rate) in places.by_men.into_iter().zip([64, pieces, pieces, minor]) {
+            learn(entry, sign * (step * rate / 64), limit);
         }
         for entry in places.after_moves.into_iter().flatten() {
             learn(entry, step, Score::from(i16::MAX));
@@ -3338,21 +3362,32 @@ fn officers(position: &Position) -> Score {
         + 9 * count(PieceKind::Queen)
 }
 
-/// The slot of `position`'s pawn structure in the correction history: the
-/// top bits of a multiplicative hash of both sides' pawns.
-fn pawn_index(position: &Position) -> usize {
+/// The slot in a correction history that a multiplicative hash of an arrangement
+/// gives, its top bits, and by the next bit a sign: an arrangement with a minus keeps
+/// its errors there turned round. Two that share a slot then do not always push it
+/// the same way (Viridithas; the signed hashes of Weinberger, Dasgupta, Attenberg,
+/// Langford and Smola, "Feature Hashing for Large Scale Multitask Learning", 2009).
+fn signed_place(hash: u64) -> (usize, Score) {
+    let place = hash >> (64 - CORRECTION_SIZE.trailing_zeros());
+    let turned = hash >> (63 - CORRECTION_SIZE.trailing_zeros()) & 1 != 0;
+    (place as usize, if turned { -1 } else { 1 })
+}
+
+/// The slot of `position`'s pawn structure in the correction history, and its
+/// sign, by a hash of both sides' pawns: see [`signed_place`].
+fn pawn_index(position: &Position) -> (usize, Score) {
     let white = position.pieces(Color::White, PieceKind::Pawn).0;
     let black = position.pieces(Color::Black, PieceKind::Pawn).0;
     let hash = white
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add(black.wrapping_mul(0xD6E8_FEB8_6659_FD93));
-    (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
+    signed_place(hash)
 }
 
 /// The slot of `owner`'s pieces other than pawns, king included, in its
-/// correction history: the top bits of a multiplicative hash of their
-/// bitboards.
-fn nonpawn_index(position: &Position, owner: Color) -> usize {
+/// correction history, and its sign, by a hash of their bitboards: see
+/// [`signed_place`].
+fn nonpawn_index(position: &Position, owner: Color) -> (usize, Score) {
     const KINDS: [(PieceKind, u64); 5] = [
         (PieceKind::Knight, 0x9E37_79B9_7F4A_7C15),
         (PieceKind::Bishop, 0xBF58_476D_1CE4_E5B9),
@@ -3363,13 +3398,13 @@ fn nonpawn_index(position: &Position, owner: Color) -> usize {
     let hash = KINDS.iter().fold(0u64, |hash, &(kind, multiplier)| {
         hash.wrapping_add(position.pieces(owner, kind).0.wrapping_mul(multiplier))
     });
-    (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
+    signed_place(hash)
 }
 
 /// The slot of both sides' knights and bishops, kings included, in their
-/// correction history: the top bits of a multiplicative hash of their
-/// bitboards.
-fn minor_index(position: &Position) -> usize {
+/// correction history, and its sign, by a hash of their bitboards: see
+/// [`signed_place`].
+fn minor_index(position: &Position) -> (usize, Score) {
     const PIECES: [(Color, PieceKind, u64); 6] = [
         (Color::White, PieceKind::Knight, 0x9E37_79B9_7F4A_7C15),
         (Color::White, PieceKind::Bishop, 0xBF58_476D_1CE4_E5B9),
@@ -3383,7 +3418,7 @@ fn minor_index(position: &Position) -> usize {
         .fold(0u64, |hash, &(color, kind, multiplier)| {
             hash.wrapping_add(position.pieces(color, kind).0.wrapping_mul(multiplier))
         });
-    (hash >> (64 - CORRECTION_SIZE.trailing_zeros())) as usize
+    signed_place(hash)
 }
 
 // At the least depth of a singular extension, the search without the table's
@@ -3625,7 +3660,7 @@ const PAWN_SCORES: usize = 12 * 64;
 
 /// Which of the pawn history's structures `position` has.
 fn pawn_structure(position: &Position) -> usize {
-    pawn_index(position) % PAWN_STRUCTURES
+    pawn_index(position).0 % PAWN_STRUCTURES
 }
 
 /// What the histories hold for a quiet move: by its squares, and by its piece
